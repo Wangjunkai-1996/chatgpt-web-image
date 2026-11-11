@@ -4,7 +4,7 @@ from mcp.server.fastmcp import FastMCP
 
 from cgimg.types import DECK_THINKING, RefMode, Style, Thinking
 
-mcp = FastMCP("ai-slides")
+mcp = FastMCP("chatgpt-web-image")
 
 
 @mcp.tool()

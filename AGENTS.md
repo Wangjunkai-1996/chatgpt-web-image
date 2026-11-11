@@ -1,11 +1,11 @@
-# AGENTS.md - guidance for AI agents working on (or with) ai-slides-mcp
+# AGENTS.md - guidance for AI agents working on (or with) chatgpt-web-image
 
 Single source of truth for any AI tool (Claude Code, Codex, Cursor, ...) working
 on this repo. `CLAUDE.md` just points here. Read this before editing.
 
 ## What this is
 
-`ai-slides-mcp` is an MCP server + CLI that generates images through the **ChatGPT
+`chatgpt-web-image` (CLI `cgimg`, MCP server `cgimg-mcp`) generates images through the **ChatGPT
 web backend** (no API key - it drives a logged-in ChatGPT account over OAuth) and
 assembles them into full-bleed PowerPoint decks (plain, brand-aware, or
 reference-styled).

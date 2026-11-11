@@ -4,7 +4,7 @@ def test_server_imports_and_registers_tools():
     # FastMCP stores registered tools; verify our 4 tool names are present.
     # The exact accessor can vary by mcp version; this asserts the module
     # imports cleanly and the FastMCP instance exists.
-    assert server.mcp.name == "ai-slides"
+    assert server.mcp.name == "chatgpt-web-image"
 
 
 def test_login_status_tool_callable():

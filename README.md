@@ -1,6 +1,6 @@
-# ai-slides-mcp
+# chatgpt-web-image
 
-An MCP server (and CLI) that generates images through the ChatGPT web backend and assembles them into full-bleed PowerPoint decks (brand-aware and reference-styled).
+Generate images through the ChatGPT web backend with logged-in (free) ChatGPT accounts, no API key, and assemble them into full-bleed PowerPoint decks (brand-aware and reference-styled). Ships a CLI (`cgimg`) and an MCP server (`cgimg-mcp`).
 
 ## ⚠️ Disclaimer
 
@@ -48,8 +48,8 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 After cloning, run the installer — it installs `uv` if missing, syncs deps, walks you through login, and registers the MCP server:
 
 ```bash
-git clone https://github.com/vuhai2002/ai-slides-mcp.git
-cd ai-slides-mcp
+git clone https://github.com/vuhai2002/chatgpt-web-image.git
+cd chatgpt-web-image
 ```
 ```powershell
 # Windows (PowerShell) — or right-click install.ps1 -> Run with PowerShell
@@ -63,8 +63,8 @@ bash install.sh
 ### Manual install
 
 ```bash
-git clone https://github.com/vuhai2002/ai-slides-mcp.git
-cd ai-slides-mcp
+git clone https://github.com/vuhai2002/chatgpt-web-image.git
+cd chatgpt-web-image
 uv sync
 uv run cgimg login
 # A browser opens -> log into ChatGPT -> you land on a platform.openai.com page (it may say "Oops").
@@ -85,7 +85,7 @@ The config is the **same shape for Claude Code, Codex, and Antigravity**:
 ```json
 {
   "mcpServers": {
-    "ai-slides": {
+    "chatgpt-web-image": {
       "command": "uv",
       "args": ["run", "cgimg-mcp"],
       "cwd": "<absolute path to the cloned repo>"
@@ -94,10 +94,10 @@ The config is the **same shape for Claude Code, Codex, and Antigravity**:
 }
 ```
 
-Replace `cwd` with the absolute path where you cloned the repo (e.g. `D:\\ai-slides-mcp` on Windows — note the doubled backslashes in JSON). For Claude Code you can instead run:
+Replace `cwd` with the absolute path where you cloned the repo (e.g. `D:\\chatgpt-web-image` on Windows — note the doubled backslashes in JSON). For Claude Code you can instead run:
 
 ```bash
-claude mcp add ai-slides -s user -- uv run --directory "<absolute path to the cloned repo>" cgimg-mcp
+claude mcp add chatgpt-web-image -s user -- uv run --directory "<absolute path to the cloned repo>" cgimg-mcp
 ```
 
 `-s user` makes the server available in every folder; `--directory` lets `uv` find the project from any working directory. In PowerShell, quote the separator as `'--'` (PowerShell strips a bare `--` before native commands).

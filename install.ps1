@@ -64,7 +64,7 @@ $cwdJson = $repo -replace '\\', '\\'
 $config = @"
 {
   "mcpServers": {
-    "ai-slides": {
+    "chatgpt-web-image": {
       "command": "uv",
       "args": ["run", "cgimg-mcp"],
       "cwd": "$cwdJson"
@@ -80,7 +80,7 @@ if ($addCC -match '^[Yy]') {
     try {
         # -s user: available in every folder; --directory: uv must run inside the repo.
         # '--' is quoted because PowerShell strips a bare -- before native commands.
-        claude mcp add ai-slides -s user '--' uv run --directory "$repo" cgimg-mcp
+        claude mcp add chatgpt-web-image -s user '--' uv run --directory "$repo" cgimg-mcp
         Ok "Registered with Claude Code. Restart Claude Code to load it."
     } catch {
         Warn "Could not run 'claude mcp add'. Add the JSON above to your MCP config manually."
