@@ -24,7 +24,7 @@ def generate_images(payload) -> list[dict[str, str]]:
     data: list[dict[str, str]] = []
     image_thinking.set_thinking("auto")
     # This HTTP transport returns base64 only; do not create unused URL copies.
-    # The caller holds the process-wide generation lock for this temporary hook.
+    # The HTTP dispatcher gives each job its own process for this temporary hook.
     save_image_bytes = conversation.save_image_bytes
     conversation.save_image_bytes = lambda *_args, **_kwargs: ""
     try:

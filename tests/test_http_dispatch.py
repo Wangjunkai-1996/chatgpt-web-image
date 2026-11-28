@@ -1,0 +1,186 @@
+"""Account scheduling checks with controlled concurrency and no upstream calls."""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from threading import Event, Lock
+
+import pytest
+
+from cgimg.http_api import ImageRequest
+from cgimg.http_dispatch import CapacityError, Dispatcher
+
+
+def accounts(count):
+    return [{"_cgimg_http_id": str(i), "user_id": f"user-{i}",
+             "email": f"user-{i}@example.test", "access_token": f"token-{i}"}
+            for i in range(count)]
+
+
+def payload(n=1):
+    return ImageRequest(prompt="Draw a tree", n=n)
+
+
+def image(account_id):
+    return [{"b64_json": account_id}]
+
+
+class BlockingRunner:
+    def __init__(self, goal):
+        self.goal = goal
+        self.entered, self.release = Event(), Event()
+        self.lock, self.active, self.calls = Lock(), set(), []
+        self.peak = 0
+
+    def __call__(self, account_id, request):
+        assert request.n == 1
+        with self.lock:
+            assert account_id not in self.active, "same account ran concurrently"
+            self.active.add(account_id)
+            self.calls.append(account_id)
+            self.peak = max(self.peak, len(self.active))
+            if len(self.calls) >= self.goal:
+                self.entered.set()
+        try:
+            assert self.release.wait(5), "test did not release worker"
+            return image(account_id)
+        finally:
+            with self.lock:
+                self.active.remove(account_id)
+
+
+@pytest.fixture
+def make_dispatcher():
+    created = []
+
+    def make(rows, run, limit=4):
+        dispatcher = Dispatcher(max_concurrency=limit, run_image=run,
+                                load_accounts=lambda: rows)
+        created.append(dispatcher)
+        return dispatcher
+
+    yield make
+    for dispatcher in created:
+        dispatcher.close()
+
+
+def test_one_four_image_request_runs_four_accounts_simultaneously(make_dispatcher):
+    run = BlockingRunner(4)
+    dispatcher = make_dispatcher(accounts(4), run)
+    with ThreadPoolExecutor(max_workers=1) as callers:
+        future = callers.submit(dispatcher.generate, payload(4))
+        try:
+            assert run.entered.wait(5), "four independent images did not start"
+            assert dispatcher.active_count == 4
+            assert run.peak == 4 and len(set(run.calls)) == 4
+        finally:
+            run.release.set()
+        assert len(future.result(timeout=5)) == 4
+    assert dispatcher.active_count == 0
+
+
+def test_separate_requests_run_on_different_accounts(make_dispatcher):
+    run = BlockingRunner(2)
+    dispatcher = make_dispatcher(accounts(2), run)
+    with ThreadPoolExecutor(max_workers=2) as callers:
+        futures = [callers.submit(dispatcher.generate, payload()) for _ in range(2)]
+        try:
+            assert run.entered.wait(5)
+            assert len(set(run.calls)) == 2 and run.peak == 2
+        finally:
+            run.release.set()
+        assert all(len(f.result(timeout=5)) == 1 for f in futures)
+
+
+@pytest.mark.parametrize("case", ["single", "limit", "user_id", "email", "access_token"])
+def test_busy_or_duplicate_accounts_cannot_exceed_capacity(make_dispatcher, case):
+    rows = accounts(1 if case == "single" else 2)
+    if case in {"user_id", "email", "access_token"}:
+        rows[1][case] = rows[0][case].upper() if case == "email" else rows[0][case]
+    run = BlockingRunner(1)
+    dispatcher = make_dispatcher(rows, run, limit=1 if case == "limit" else 4)
+    with ThreadPoolExecutor(max_workers=1) as callers:
+        first = callers.submit(dispatcher.generate, payload())
+        try:
+            assert run.entered.wait(5)
+            with pytest.raises(CapacityError):
+                dispatcher.generate(payload())
+            assert len(run.calls) == 1 and dispatcher.active_count == 1
+        finally:
+            run.release.set()
+        assert len(first.result(timeout=5)) == 1
+    assert len(dispatcher.generate(payload())) == 1
+
+
+def test_future_quota_reset_is_skipped_without_probing(make_dispatcher):
+    rows, calls = accounts(2), []
+    rows[0]["restore_at"] = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+
+    def run(account_id, request):
+        calls.append(account_id)
+        return image(account_id)
+
+    dispatcher = make_dispatcher(rows, run)
+    assert dispatcher.generate(payload()) == image("1")
+    assert calls == ["1"]
+
+
+def test_failure_releases_account_and_global_slot(make_dispatcher):
+    calls = []
+
+    def run(account_id, request):
+        calls.append(account_id)
+        if len(calls) == 1:
+            raise RuntimeError("simulated upstream failure")
+        return image(account_id)
+
+    dispatcher = make_dispatcher(accounts(1), run, limit=1)
+    with pytest.raises(RuntimeError):
+        dispatcher.generate(payload())
+    assert dispatcher.active_count == 0
+    assert dispatcher.generate(payload()) == image("0")
+    assert calls == ["0", "0"]
+
+
+def test_partial_failure_keeps_images_without_retrying_failed_work(make_dispatcher):
+    calls, guard = [], Lock()
+
+    def run(account_id, request):
+        with guard:
+            calls.append(account_id)
+        if account_id == "0":
+            raise RuntimeError("simulated upstream failure")
+        return image(account_id)
+
+    dispatcher = make_dispatcher(accounts(3), run)
+    results = dispatcher.generate(payload(3))
+    assert {item["b64_json"] for item in results} == {"1", "2"}
+    assert sorted(calls) == ["0", "1", "2"]
+    assert dispatcher.active_count == 0
+
+
+def test_one_account_completes_four_images_sequentially(make_dispatcher):
+    calls = []
+
+    def run(account_id, request):
+        assert request.n == 1
+        calls.append(account_id)
+        return image(account_id)
+
+    dispatcher = make_dispatcher(accounts(1), run)
+    assert len(dispatcher.generate(payload(4))) == 4
+    assert calls == ["0"] * 4
+    assert dispatcher.active_count == 0
+
+
+def test_malformed_refresh_error_hint_does_not_leak_reservations(make_dispatcher):
+    rows, calls = accounts(2), []
+    rows[1]["refresh_error_at"] = {"invalid": "timestamp"}
+
+    def run(account_id, request):
+        calls.append(account_id)
+        return image(account_id)
+
+    dispatcher = make_dispatcher(rows, run)
+    result = dispatcher.generate(payload(2))
+    assert 1 <= len(result) <= 2
+    assert calls and set(calls) == {"0"}
+    assert dispatcher.active_count == 0

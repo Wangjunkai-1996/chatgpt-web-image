@@ -1,10 +1,10 @@
-"""Private OpenAI Images adapter for a trusted gateway (one uvicorn worker)."""
+"""Private OpenAI Images gateway with isolated concurrent image workers."""
 from __future__ import annotations
 
 import os
 import secrets
-import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
@@ -13,7 +13,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from cgimg.auth.store import load_accounts
+from cgimg.http_accounts import load_dispatch_accounts
+from cgimg.http_dispatch import CapacityError, Dispatcher
 from cgimg.sizes import resolve_size
 
 
@@ -51,15 +52,19 @@ def failure(status: int, code: str, message: str, **headers: str) -> HTTPExcepti
     return HTTPException(status, {"code": code, "message": message}, headers)
 
 
-def create_app(api_key: str) -> FastAPI:
+def create_app(api_key: str, max_concurrency: int = 4) -> FastAPI:
     if len(api_key) < 24:
         raise RuntimeError("CGIMG_API_KEY_FILE must contain a key of at least 24 characters")
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    from cgimg.http_generate import generate_images
-    app.state.generate = generate_images
-    app.state.accounts = load_accounts
-    # ponytail: the upstream pool/model are global; scale only after isolating them.
-    generation_lock = threading.Lock()
+    dispatcher = Dispatcher(max_concurrency=max_concurrency)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        yield
+        dispatcher.close()
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.state.generate = dispatcher.generate
+    app.state.accounts = load_dispatch_accounts
 
     def authenticate(request: Request) -> None:
         actual = request.headers.get("authorization", "").encode()
@@ -95,6 +100,7 @@ def create_app(api_key: str) -> FastAPI:
         if not count:
             raise failure(503, "upstream_not_configured", "Import a ChatGPT account first.")
         return {"status": "configured", "accounts": count,
+                "max_concurrency": max_concurrency, "active_images": dispatcher.active_count,
                 "note": "Local account presence only; upstream quota is not probed."}
 
     @app.get("/v1/models", dependencies=[Depends(authenticate)])
@@ -104,23 +110,20 @@ def create_app(api_key: str) -> FastAPI:
 
     @app.post("/v1/images/generations", dependencies=[Depends(authenticate)])
     def generate(payload: ImageRequest):
-        if not generation_lock.acquire(blocking=False):
-            raise failure(429, "server_busy", "One image request is already running.",
-                          **{"Retry-After": "10"})
+        if not app.state.accounts():
+            raise failure(503, "upstream_not_configured", "Import a ChatGPT account first.")
         try:
-            if not app.state.accounts():
-                raise failure(503, "upstream_not_configured", "Import a ChatGPT account first.")
-            try:
-                data = app.state.generate(payload)
-            except Exception:
-                # Upstream exceptions can contain tokens, account names or prompts.
-                raise failure(502, "image_generation_failed",
-                              "Image generation failed; check account access and quota.") from None
-            if not data:
-                raise failure(502, "image_generation_failed", "No image was returned.")
-            return {"created": int(time.time()), "data": data[:payload.n]}
-        finally:
-            generation_lock.release()
+            data = app.state.generate(payload)
+        except CapacityError:
+            raise failure(429, "server_busy", "Image workers or eligible accounts are busy.",
+                          **{"Retry-After": "10"}) from None
+        except Exception:
+            # Upstream exceptions can contain tokens, account names or prompts.
+            raise failure(502, "image_generation_failed",
+                          "Image generation failed; check account access and quota.") from None
+        if not data:
+            raise failure(502, "image_generation_failed", "No image was returned.")
+        return {"created": int(time.time()), "data": data[:payload.n]}
 
     return app
 
@@ -128,4 +131,5 @@ def create_app(api_key: str) -> FastAPI:
 def application() -> FastAPI:
     """Uvicorn factory; keep the gateway key outside the image and environment."""
     key_path = os.environ.get("CGIMG_API_KEY_FILE", "/run/secrets/cgimg_api_key")
-    return create_app(Path(key_path).read_text(encoding="utf-8").strip())
+    return create_app(Path(key_path).read_text(encoding="utf-8").strip(),
+                      max_concurrency=int(os.environ.get("CGIMG_MAX_CONCURRENCY", "4")))

@@ -14,7 +14,7 @@
 | 平台 / 类型 | OpenAI / API Key（内部值 `apikey`） |
 | Base URL | `http://chatgpt-web-image:8080/v1（按服务在共享网络中的实际名称调整）` |
 | API Key | 部署目录下 `secrets/api-key` 的文件内容 |
-| 并发 | `1` |
+| 并发 | `4`（与服务 `CGIMG_MAX_CONCURRENCY` 一致） |
 | 模型映射 / 白名单 | `gpt-image-2` → `gpt-image-2` |
 | 透传 / 账号代理 | 关闭 / 不设置代理（服务同机内网） |
 | 分组 | 选择启用图片生成的目标 OpenAI 分组 |
@@ -30,7 +30,8 @@ HTTP 支持 `GET /v1/models` 和 `POST /v1/images/generations`，需要 Bearer K
 `quality=auto/low/medium/high`；响应固定 PNG `b64_json`，`stream=false`。
 尺寸与质量由 ChatGPT 网页后端按提示解释，不承诺精确像素尺寸。
 不支持 edits、参考图片、URL 输出、流式输出、文字接口或异步 `/images/batches`。
-未知参数返回 400；忙时返回 429。建议每次一张、由调用方顺序提交任务。
+未知参数返回 400；执行槽或可用账号全忙时返回 429。可以并发提交单张请求；
+`n=4` 也会拆成单张任务，在有足够空闲账号时并行处理。
 多张请求中断时返回已经成功生成的图片，以实际 `data` 数组长度为准。
 不编造 token usage。保留上游项目自身重试逻辑；适配器不额外重试。
 
@@ -66,7 +67,20 @@ mode `0600` 后启动。不要直接导入其他 OAuth 客户端的 refresh toke
 
 在 Compose 文件所在目录管理服务，并使用与 Sub2API 共享的 Docker 网络。没有 host port。唯一持久化目录是 `data`，保存账号凭据。
 镜像以源码提交标记并固定 ID，本机构建、归档校验后上传；生产不构建。
-运行用户 UID/GID `10030`、只读根文件系统、2 GiB 内存上限、单 worker、串行生成。
+运行用户 UID/GID `10030`、只读根文件系统、2 GiB 内存上限。
+一个 HTTP 调度进程默认调度最多 4 个独立生图子进程；每个进程只看到一个账号，
+同一账号同时最多一个任务。账号总量不受 4 限制，调度器会轮换使用空闲账号。
+可用账号少于并发上限时，以实际空闲账号数为准；只有一个账号时仍然串行。
+共享凭据通过文件锁逐账号更新，避免不同任务覆盖彼此刷新后的 Token 和额度。
+重复账号按 ID、邮箱和 Token 身份去重；近期有效额度提示可复用，避免每张都探测。
+
+调整并发时，在 `.env` 设置 `CGIMG_MAX_CONCURRENCY=8` 等值（允许 1–32），
+然后只重建本服务，同时把 Sub2API 上游账号并发调成相同值。
+上调前结合实际内存、账号额度和失败率验证，默认 2 GiB 内存限制不会自动提高。
+`CGIMG_TASK_TIMEOUT` 默认每张 900 秒，超时会结束该生图进程，不自动重提任务。
+开始执行前会持久化账号占用期限；正常完成后释放，超时/强制终止/重启则保留到期，
+默认最长 30 分钟，避免结果不确定时重复派发。已经刷新的凭据即时保存，不依赖任务结束。
+不要提高 uvicorn 的 `--workers`：账号排他调度由唯一 HTTP 进程负责。
 健康检查 `/healthz` 只检查进程。受保护的 `/readyz` 只核对本地账号是否存在，
 不会探测上游；账号为空时 503 属于待配置状态。不要循环调用上游账号探测。
 
@@ -83,7 +97,7 @@ sudo docker compose exec -T chatgpt-web-image /app/.venv/bin/python -c 'import j
 ## 定向验证
 
 ```sh
-uv run --frozen pytest -q tests/test_http_api.py tests/test_http_generate.py
+uv run --frozen pytest -q tests/test_http_api.py tests/test_http_dispatch.py tests/test_http_accounts.py tests/test_http_generate.py
 git diff --check
 ```
 

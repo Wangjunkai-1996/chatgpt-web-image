@@ -1,7 +1,4 @@
 """HTTP adapter contract checks; all upstream work is replaced locally."""
-from concurrent.futures import ThreadPoolExecutor
-from threading import Event
-
 import pytest
 from fastapi.testclient import TestClient
 
@@ -116,7 +113,7 @@ def test_partial_generation_keeps_completed_images(api):
     assert response.json()["data"] == [IMAGE]
 
 
-def test_engine_error_is_redacted_and_releases_lock(api):
+def test_engine_error_is_redacted_and_next_request_can_succeed(api):
     app, client = api
 
     def fail(payload):
@@ -131,27 +128,15 @@ def test_engine_error_is_redacted_and_releases_lock(api):
     assert post(client).status_code == 200
 
 
-def test_concurrent_generation_is_rejected_without_second_engine_call(api):
-    app, client = api
-    entered, release = Event(), Event()
-    calls = []
+def test_exhausted_dispatch_capacity_returns_retryable_error(api):
+    from cgimg.http_dispatch import CapacityError
 
+    app, client = api
     def generate(payload):
-        calls.append(payload)
-        entered.set()
-        assert release.wait(5), "test did not release first request"
-        return [dict(IMAGE)]
+        raise CapacityError("private account details")
 
     app.state.generate = generate
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        first = executor.submit(post, client)
-        try:
-            assert entered.wait(5), "first request did not enter engine"
-            response = post(client)
-            assert_error(response, 429)
-            assert response.headers["Retry-After"] == "10"
-            assert len(calls) == 1
-        finally:
-            release.set()
-        assert first.result(timeout=5).status_code == 200
-    assert post(client).status_code == 200
+    response = post(client)
+    assert_error(response, 429)
+    assert response.headers["Retry-After"] == "10"
+    assert "private account" not in response.text
