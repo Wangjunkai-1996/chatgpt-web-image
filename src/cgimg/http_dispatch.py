@@ -51,8 +51,8 @@ def run_image(account_id, payload):
 class Dispatcher:
     def __init__(self, max_concurrency=4, run_image=run_image,
                  load_accounts=load_dispatch_accounts):
-        if not 1 <= max_concurrency <= 32:
-            raise ValueError("CGIMG_MAX_CONCURRENCY must be between 1 and 32")
+        if not 1 <= max_concurrency <= 128:
+            raise ValueError("CGIMG_MAX_CONCURRENCY must be between 1 and 128")
         self.max_concurrency = max_concurrency
         self._run = run_image
         self._load = load_accounts

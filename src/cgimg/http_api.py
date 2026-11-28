@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
+import anyio.to_thread
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -59,14 +60,21 @@ def create_app(api_key: str, max_concurrency: int = 4) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app):
-        yield
-        dispatcher.close()
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        previous_tokens = limiter.total_tokens
+        # Blocking generation requests must not exhaust the framework's default 40.
+        limiter.total_tokens = max_concurrency + 8
+        try:
+            yield
+        finally:
+            dispatcher.close()
+            limiter.total_tokens = previous_tokens
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.generate = dispatcher.generate
     app.state.accounts = load_dispatch_accounts
 
-    def authenticate(request: Request) -> None:
+    async def authenticate(request: Request) -> None:
         actual = request.headers.get("authorization", "").encode()
         expected = ("Bearer " + api_key).encode()
         if not secrets.compare_digest(actual, expected):
@@ -91,7 +99,7 @@ def create_app(api_key: str, max_concurrency: int = 4) -> FastAPI:
                             status_code=400)
 
     @app.get("/healthz")
-    def health():
+    async def health():
         return {"status": "ok"}
 
     @app.get("/readyz", dependencies=[Depends(authenticate)])
@@ -104,7 +112,7 @@ def create_app(api_key: str, max_concurrency: int = 4) -> FastAPI:
                 "note": "Local account presence only; upstream quota is not probed."}
 
     @app.get("/v1/models", dependencies=[Depends(authenticate)])
-    def models():
+    async def models():
         return {"object": "list", "data": [{"id": "gpt-image-2", "object": "model",
                 "created": 0, "owned_by": "chatgpt-web-image"}]}
 
@@ -123,7 +131,8 @@ def create_app(api_key: str, max_concurrency: int = 4) -> FastAPI:
                           "Image generation failed; check account access and quota.") from None
         if not data:
             raise failure(502, "image_generation_failed", "No image was returned.")
-        return {"created": int(time.time()), "data": data[:payload.n]}
+        # Encode image base64 in this worker thread, keeping the event loop free.
+        return JSONResponse({"created": int(time.time()), "data": data[:payload.n]})
 
     return app
 

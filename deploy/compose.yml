@@ -8,13 +8,18 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    mem_limit: 2g
-    cpus: 2
-    pids_limit: 128
+    mem_limit: ${CGIMG_MEMORY_LIMIT:-16g}
+    memswap_limit: ${CGIMG_MEMORY_LIMIT:-16g}
+    cpus: ${CGIMG_CPU_LIMIT:-4}
+    pids_limit: 1088
+    ulimits:
+      nofile:
+        soft: 8192
+        hard: 8192
     environment:
       APPDATA: /data/config
       CGIMG_API_KEY_FILE: /run/secrets/cgimg_api_key
-      CGIMG_MAX_CONCURRENCY: ${CGIMG_MAX_CONCURRENCY:-4}
+      CGIMG_MAX_CONCURRENCY: ${CGIMG_MAX_CONCURRENCY:-128}
       CGIMG_TASK_TIMEOUT: ${CGIMG_TASK_TIMEOUT:-900}
     volumes:
       - ./data:/data
