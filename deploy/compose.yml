@@ -1,0 +1,38 @@
+services:
+  chatgpt-web-image:
+    image: ${CGIMG_IMAGE:?Set the immutable image tag}
+    container_name: kkai-chatgpt-web-image
+    restart: unless-stopped
+    init: true
+    user: "10030:10030"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 2g
+    cpus: 2
+    pids_limit: 128
+    environment:
+      APPDATA: /data/config
+      CGIMG_API_KEY_FILE: /run/secrets/cgimg_api_key
+    volumes:
+      - ./data:/data
+      - ./secrets/api-key:/run/secrets/cgimg_api_key:ro
+    tmpfs:
+      - /tmp:size=134217728,uid=10030,gid=10030,mode=1770
+      - /app/src/cgimg/_vendor/data:size=67108864,uid=10030,gid=10030,mode=0700
+    networks: [frontend]
+    healthcheck:
+      test: [CMD, /app/.venv/bin/python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+networks:
+  frontend:
+    external: true
+    name: kkai_frontend

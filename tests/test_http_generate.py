@@ -1,0 +1,147 @@
+"""Check the real HTTP image conversion without accounts or network calls."""
+import base64
+import io
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image
+
+from cgimg import http_generate as adapter
+from cgimg.http_api import ImageRequest
+from services.config import config
+
+
+def encoded_image(fmt="PNG"):
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 6), color=(12, 45, 78)).save(buffer, format=fmt)
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def result(*encoded):
+    return SimpleNamespace(kind="result", data=[{"b64_json": item} for item in encoded])
+
+
+def assert_png(item):
+    raw = base64.b64decode(item["b64_json"], validate=True)
+    assert raw.startswith(b"\x89PNG\r\n\x1a\n")
+    with Image.open(io.BytesIO(raw)) as image:
+        image.load()
+        assert image.format == "PNG"
+        assert image.size == (8, 6)
+
+
+@pytest.fixture(autouse=True)
+def restore_thinking(monkeypatch):
+    monkeypatch.setattr(adapter.image_thinking, "_level", None)
+
+
+@pytest.mark.parametrize("fmt", ["JPEG", "PNG"])
+def test_parameters_and_valid_png_without_changing_driving_model(monkeypatch, fmt):
+    seen = []
+    monkeypatch.setitem(config.data, "default_upstream_model_name", "gpt-6")
+
+    def outputs(request):
+        seen.append(request)
+        assert config.default_upstream_model_name == "gpt-6"
+        yield result(encoded_image(fmt), encoded_image(fmt))
+
+    monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", outputs)
+    data = adapter.generate_images(ImageRequest(
+        prompt="Draw a tree", model="gpt-image-2", size="16:9", quality="high", n=2,
+    ))
+    assert len(data) == 2
+    for item in data:
+        assert_png(item)
+    assert seen[0].model == "gpt-image-2"
+    assert seen[0].prompt == "Draw a tree"
+    assert seen[0].size == "1920x1080"
+    assert seen[0].quality == "high"
+    assert seen[0].n == 2
+    assert seen[0].response_format == "b64_json"
+    assert config.default_upstream_model_name == "gpt-6"
+
+
+def test_stops_at_n_even_when_backend_returns_extra_images(monkeypatch):
+    advanced = []
+
+    def outputs(request):
+        yield result(encoded_image(), encoded_image(), encoded_image())
+        advanced.append(True)
+
+    monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", outputs)
+    data = adapter.generate_images(ImageRequest(prompt="Draw", n=2))
+    assert len(data) == 2
+    assert not advanced
+
+
+def test_messages_and_empty_results_do_not_become_images(monkeypatch):
+    outputs = [SimpleNamespace(kind="message", text="No image yet"),
+               SimpleNamespace(kind="progress", text="Working"),
+               SimpleNamespace(kind="result", data=[{}, {"b64_json": ""}])]
+    monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", lambda request: iter(outputs))
+    assert adapter.generate_images(ImageRequest(prompt="Draw")) == []
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_engine_failure_propagates_only_before_first_completed_image(monkeypatch, partial):
+    original_save = adapter.conversation.save_image_bytes
+
+    def outputs(request):
+        if partial:
+            yield result(encoded_image())
+        adapter.image_thinking.set_thinking("extended")
+        raise RuntimeError("upstream stopped")
+
+    monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", outputs)
+    payload = ImageRequest(prompt="Draw", n=2)
+    if partial:
+        data = adapter.generate_images(payload)
+        assert len(data) == 1
+        assert_png(data[0])
+    else:
+        with pytest.raises(RuntimeError, match="upstream stopped"):
+            adapter.generate_images(payload)
+    assert adapter.image_thinking.current() is None
+    assert adapter.conversation.save_image_bytes is original_save
+
+
+def test_thinking_resets_before_generation_and_after_early_success(monkeypatch):
+    adapter.image_thinking.set_thinking("max")
+
+    def outputs(request):
+        assert adapter.image_thinking.current() is None
+        adapter.image_thinking.set_thinking("extended")
+        yield result(encoded_image())
+
+    monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", outputs)
+    assert len(adapter.generate_images(ImageRequest(prompt="Draw"))) == 1
+    assert adapter.image_thinking.current() is None
+
+
+@pytest.mark.parametrize("encoded", ["not-valid-base64!", "bm90IGFuIGltYWdl"])
+def test_corrupt_images_are_rejected(monkeypatch, encoded):
+    monkeypatch.setattr(adapter, "stream_image_outputs_with_pool",
+                        lambda request: iter([result(encoded)]))
+    with pytest.raises(Exception):
+        adapter.generate_images(ImageRequest(prompt="Draw"))
+    assert adapter.image_thinking.current() is None
+
+
+def test_base64_transport_does_not_save_unused_url_copies(monkeypatch):
+    def forbidden_save(*args, **kwargs):
+        pytest.fail("HTTP transport must not persist an unused URL image copy")
+
+    monkeypatch.setattr(adapter.conversation, "save_image_bytes", forbidden_save)
+
+    def outputs(request):
+        formatted = adapter.conversation.format_image_result(
+            [{"b64_json": encoded_image()}], request.prompt, request.response_format,
+        )
+        assert formatted["data"][0]["url"] == ""
+        yield SimpleNamespace(kind="result", data=formatted["data"])
+
+    monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", outputs)
+    data = adapter.generate_images(ImageRequest(prompt="Draw"))
+    assert len(data) == 1
+    assert_png(data[0])
+    assert adapter.conversation.save_image_bytes is forbidden_save

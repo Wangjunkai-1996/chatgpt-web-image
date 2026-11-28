@@ -1,0 +1,90 @@
+# Sub2API 内网图片上游
+
+上游来源：`vuhai2002/chatgpt-web-image`，原始提交
+`966aa87f3cf9d6263a25b963fed48f2a78683bd3`。
+本地增加薄 HTTP 适配器，保留原 CLI/MCP。无需网页、域名或公网端口。
+
+## Sub2API 配置
+
+在图片分组新增账号，导入 ChatGPT 账号完成后再启用：
+
+| 字段 | 值 |
+| --- | --- |
+| 名称 | `chatgpt-web-image` |
+| 平台 / 类型 | OpenAI / API Key（内部值 `apikey`） |
+| Base URL | `http://chatgpt-web-image:8080/v1（按服务在共享网络中的实际名称调整）` |
+| API Key | 部署目录下 `secrets/api-key` 的文件内容 |
+| 并发 | `1` |
+| 模型映射 / 白名单 | `gpt-image-2` → `gpt-image-2` |
+| 透传 / 账号代理 | 关闭 / 不设置代理（服务同机内网） |
+| 分组 | 选择启用图片生成的目标 OpenAI 分组 |
+
+独立 API Key 是网关访问密钥，不是 ChatGPT access token。用自己的终端读取：
+
+```sh
+ssh deploy-host.example 'cd /opt/chatgpt-web-image && sudo cat secrets/api-key'
+```
+
+HTTP 支持 `GET /v1/models` 和 `POST /v1/images/generations`，需要 Bearer Key。
+生成参数：`model=gpt-image-2`、`prompt`、`n=1..4`、`size=auto/比例/WxH`、
+`quality=auto/low/medium/high`；响应固定 PNG `b64_json`，`stream=false`。
+尺寸与质量由 ChatGPT 网页后端按提示解释，不承诺精确像素尺寸。
+不支持 edits、参考图片、URL 输出、流式输出、文字接口或异步 `/images/batches`。
+未知参数返回 400；忙时返回 429。建议每次一张、由调用方顺序提交任务。
+多张请求中断时返回已经成功生成的图片，以实际 `data` 数组长度为准。
+不编造 token usage。保留上游项目自身重试逻辑；适配器不额外重试。
+
+## 导入 ChatGPT 账号
+
+账号由用户自行登录。SSH 到部署主机，进入 Compose 文件所在目录。请替换示例主机名和目录：
+
+```sh
+ssh deploy-host.example
+cd /opt/chatgpt-web-image
+sudo docker compose stop chatgpt-web-image
+sudo docker compose run --rm --no-deps chatgpt-web-image /app/.venv/bin/cgimg login
+```
+
+在自己的浏览器打开打印的 OpenAI 授权链接并登录。跳到
+`https://platform.openai.com/auth/callback?...`（页面可能显示错误）后复制完整地址。
+在同一个 SSH 终端执行下面命令，通过隐藏输入提交地址，避免写入 shell 历史或进程参数：
+
+```sh
+sudo docker compose run --rm --no-deps chatgpt-web-image /app/.venv/bin/python -c 'import getpass; from cgimg.auth.oauth_login import complete; complete(getpass.getpass("Paste full callback URL: ")); print("Account imported")'
+sudo docker compose up -d --no-deps --no-build --pull never chatgpt-web-image
+```
+
+重复流程可增加其他账号。每次先停服务，完成导入后启动，避免账号文件并发修改并确保重载账号池。
+不要在聊天或工单里粘贴回调 URL、账号 Token。此流程保留原项目的 OAuth 行为，
+仅通过 SSH 向管理员开放；没有新增公网登录端点。
+
+已有本项目 `auth.json` 时，也可先停服务，经 SSH 安全复制到
+部署目录下的 `data/config/cgimg/auth.json`，设置 owner `10030:10030`、
+mode `0600` 后启动。不要直接导入其他 OAuth 客户端的 refresh token；其 client ID 可能不同。
+
+## 运维
+
+在 Compose 文件所在目录管理服务，并使用与 Sub2API 共享的 Docker 网络。没有 host port。唯一持久化目录是 `data`，保存账号凭据。
+镜像以源码提交标记并固定 ID，本机构建、归档校验后上传；生产不构建。
+运行用户 UID/GID `10030`、只读根文件系统、2 GiB 内存上限、单 worker、串行生成。
+健康检查 `/healthz` 只检查进程。受保护的 `/readyz` 只核对本地账号是否存在，
+不会探测上游；账号为空时 503 属于待配置状态。不要循环调用上游账号探测。
+
+```sh
+sudo docker compose ps
+sudo docker compose logs --tail 30 chatgpt-web-image
+sudo docker compose exec -T chatgpt-web-image /app/.venv/bin/python -c 'import json,pathlib,urllib.request; k=pathlib.Path("/run/secrets/cgimg_api_key").read_text().strip(); r=urllib.request.Request("http://127.0.0.1:8080/readyz",headers={"Authorization":"Bearer "+k}); print(urllib.request.urlopen(r).read().decode())'
+```
+
+回退本次首次部署只需 `sudo docker compose stop chatgpt-web-image`；保留 data/secrets。
+后续升级在同一目录保留旧 `.env` 和精确镜像 ID，以旧镜像重建本服务即可回退。
+不运行其他应用的 Compose，不修改 Edge 或 Sub2API 蓝绿配置。
+
+## 定向验证
+
+```sh
+uv run --frozen pytest -q tests/test_http_api.py tests/test_http_generate.py
+git diff --check
+```
+
+验证只使用模拟上游，不消耗 ChatGPT 配额。首次真实生图由用户导入账号后验收。
