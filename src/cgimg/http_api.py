@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from cgimg.http_accounts import load_dispatch_accounts
 from cgimg.http_dispatch import CapacityError, Dispatcher
+from cgimg.http_edits import MAX_REFERENCE_IMAGES, read_edit_request, validate_reference_sources
 from cgimg import http_dispatch, http_management_api
 from cgimg.http_maintenance import Maintenance
 from cgimg.http_image_models import ImageModel, IMPLEMENTED_WEB_MODELS, MAX_GIF_FRAMES, MAX_GIF_PIXELS
@@ -66,6 +67,12 @@ class ImageRequest(BaseModel):
         return value
 
 
+class ImageEditRequest(ImageRequest):
+    reference_images: tuple[str, ...] = Field(min_length=1, max_length=MAX_REFERENCE_IMAGES)
+
+    _valid_references = field_validator("reference_images")(validate_reference_sources)
+
+
 def failure(status: int, code: str, message: str, **headers: str) -> HTTPException:
     return HTTPException(status, {"code": code, "message": message}, headers)
 
@@ -95,6 +102,7 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.generate = dispatcher.generate
     app.state.accounts = load_dispatch_accounts
+    edit_uploads = anyio.CapacityLimiter(1)
 
     async def authenticate(request: Request) -> None:
         actual = request.headers.get("authorization", "").encode()
@@ -155,6 +163,19 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
             raise failure(502, "image_generation_failed", "No image was returned.")
         # Encode image base64 in this worker thread, keeping the event loop free.
         return JSONResponse({"created": int(time.time()), "data": data[:payload.n]})
+
+    @app.post("/v1/images/edits", dependencies=[Depends(authenticate)])
+    async def edit(request: Request):
+        try:
+            edit_uploads.acquire_nowait()
+        except anyio.WouldBlock:
+            raise failure(429, "server_busy", "Reference upload validation is busy.",
+                          **{"Retry-After": "10"}) from None
+        try:
+            payload = await read_edit_request(request, ImageEditRequest)
+        finally:
+            edit_uploads.release()
+        return await anyio.to_thread.run_sync(generate, payload)
 
     if management:
         http_management_api.mount(app, management, api_key, http_dispatch.cancel_managed)

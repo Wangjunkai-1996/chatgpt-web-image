@@ -10,6 +10,7 @@ from cgimg.engine.upstream_model import use_upstream_model
 from cgimg.http_image_output import InvalidImageOutput, checked_image
 from cgimg.http_image_models import IMPLEMENTED_WEB_MODELS
 from cgimg.http_web_gif import use_gif_results
+from cgimg.http_web_edit import use_edit_uploads
 from cgimg.sizes import resolve_size
 from services.protocol import conversation
 from services.protocol.conversation import ConversationRequest, stream_image_outputs_with_pool
@@ -25,7 +26,9 @@ def generate_images(payload, work=None) -> list[dict[str, str]]:
     # both web requests by the existing driver override. Legacy Image 2 keeps its
     # configured driver. Each HTTP job owns its process and restores these hooks.
     model = None if payload.model == "gpt-image-2" else payload.model
-    with use_upstream_model(model), (use_gif_results() if payload.output_format == "gif" else nullcontext()):
+    references = getattr(payload, "reference_images", ())
+    with (use_upstream_model(model), (use_edit_uploads() if references else nullcontext()),
+          (use_gif_results() if payload.output_format == "gif" else nullcontext())):
         return _generate_images(payload, work)
 
 
@@ -43,6 +46,7 @@ def _web_prompt(payload):
 
 def _generate_images(payload, work=None):
     request = ConversationRequest(model="gpt-image-2", prompt=_web_prompt(payload),
+                                  images=list(getattr(payload, "reference_images", ())),
                                   size=resolve_size(payload.size), n=payload.n,
                                   quality=payload.quality, response_format="b64_json")
     data: list[dict[str, str]] = []

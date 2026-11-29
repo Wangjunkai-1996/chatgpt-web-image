@@ -15,11 +15,13 @@ def main():
             return
     else:
         bind_account(sys.argv[1])
-    from cgimg.http_api import ImageRequest
+    from cgimg.http_api import ImageEditRequest, ImageRequest
     from cgimg.http_generate import generate_images
     if work is None:
         seed_pool_hint()
-    payload = ImageRequest.model_validate(json.load(sys.stdin))
+    raw = json.load(sys.stdin)
+    request_type = ImageEditRequest if isinstance(raw, dict) and "reference_images" in raw else ImageRequest
+    payload = request_type.model_validate(raw)
     if payload.n != 1:
         raise ValueError("a worker handles exactly one image")
     print(json.dumps({"data": generate_images(payload, work=work)}))

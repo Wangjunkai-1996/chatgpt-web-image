@@ -25,7 +25,7 @@
 ssh deploy-host.example 'cd /opt/chatgpt-web-image && sudo cat secrets/api-key'
 ```
 
-HTTP 支持 `GET /v1/models` 和 `POST /v1/images/generations`，需要 Bearer Key。
+HTTP 支持 `GET /v1/models`、`POST /v1/images/generations` 和 `POST /v1/images/edits`，需要 Bearer Key。
 生成参数：`prompt`、`n=1..4`、`size=auto/比例/WxH`、
 `quality=auto/low/medium/high`；响应为 `b64_json`，`stream=false`。
 `output_format` 默认 `png`，也支持 `jpeg`、`webp`。
@@ -57,7 +57,10 @@ GIF 请求：
 每帧至多 20MP、累计至多 160MP、图像文件至多 64MiB；这些不是上游额度说明。
 GIF 输出校验会验证完整帧数据，保留原始动画字节、循环和帧时长，拒绝静态或截断结果。
 原网页路径的尺寸与质量按提示解释，不承诺精确像素尺寸。
-不支持 edits、参考图片、URL 输出、流式输出、文字接口或异步 `/images/batches`。
+参考图编辑使用 `multipart/form-data`，传入 `model`、`prompt` 及 1–8 个 `image` 或
+`image[]` 文件，按上传顺序交给网页绘图工具。参考图支持静态 PNG、JPEG 和 WebP，
+单图上限 32 MiB，合计上限 64 MiB。编辑与生成均返回 `data[].b64_json`。
+不支持遮罩、远程参考图 URL、URL 输出、流式输出、文字接口或异步 `/images/batches`。
 未知参数返回 400；执行槽或可用账号全忙时返回 429。可以并发提交单张请求；
 `n=4` 也会拆成单张任务，在有足够空闲账号时并行处理。
 多张请求中断时返回已经成功生成的图片，以实际 `data` 数组长度为准。

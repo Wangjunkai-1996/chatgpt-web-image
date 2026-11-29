@@ -110,6 +110,8 @@ def _endpoint(url):
         return "generate", "web_generation"
     if path == "/backend-api/f/conversation":
         return "generate", "web_generation"
+    if path == "/backend-api/files" or (path.startswith("/backend-api/files/") and path.endswith("/uploaded")):
+        return "generate", "web_generation"
     if path.startswith(("/backend-api/conversation/", "/backend-api/conversations",
                         "/backend-api/tasks/", "/backend-api/image_gen/")):
         return "poll", "web_poll"
