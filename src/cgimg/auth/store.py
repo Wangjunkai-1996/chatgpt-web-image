@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import os
+import fcntl
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -20,6 +22,7 @@ from typing import Any, Optional
 from cgimg.auth import tokens
 
 CURRENT_VERSION = 2
+_corrupt_paths: set[Path] = set()
 
 # Documented account record shape. The hint fields (last_quota, restore_at,
 # probed_at) are OPTIONAL - absent on a freshly migrated / just-logged-in
@@ -53,8 +56,12 @@ def _read_raw() -> Optional[dict[str, Any]]:
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
+        _corrupt_paths.add(p)
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        _corrupt_paths.add(p)
+        return None
+    return data
 
 
 def _migrate_if_legacy(raw: Optional[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
@@ -95,15 +102,34 @@ def save_accounts(accounts: list[dict[str, Any]]) -> None:
     the sequential-generation guard, raced) mid-write.
     """
     p = _auth_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
+    if p in _corrupt_paths and p.exists():
+        raise RuntimeError("auth store is corrupt; preserve it for repair")
+    p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     payload = {"version": CURRENT_VERSION, "accounts": list(accounts)}
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, p)  # atomic on the same filesystem
+    lock_fd = os.open(p.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    with os.fdopen(lock_fd, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        fd, name = tempfile.mkstemp(prefix=".auth-", dir=p.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                os.chmod(name, 0o600)
+                json.dump(payload, handle, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(name, p)
+            try:
+                directory_fd = os.open(p.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            except OSError:
+                pass
+        finally:
+            try:
+                os.unlink(name)
+            except FileNotFoundError:
+                pass
 
 
 def upsert_account(acc: dict[str, Any]) -> None:

@@ -8,18 +8,38 @@ import hashlib
 import json
 import math
 import os
+from pathlib import Path
+import tempfile
 import time
 import uuid
 
 from cgimg.auth import reset_at, store
 
 ID_FIELD = "_cgimg_http_id"
-_save_all = store.save_accounts
+MANAGED_FIELD = "_cgimg_managed"
+
+
+class StoreUnavailable(RuntimeError):
+    """The canonical HTTP account file could not be used safely."""
+
+
+def _path():
+    directory = os.environ.get("CGIMG_HTTP_ACCOUNT_DIR")
+    return Path(directory) / "auth.json" if directory else store._auth_path()
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
 
 
 @contextmanager
 def _locked():
-    path = store._auth_path().with_suffix(".lock")
+    path = _path().with_suffix(".lock")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     with os.fdopen(fd, "a") as handle:
@@ -30,13 +50,50 @@ def _locked():
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def _read_all() -> list[dict]:
-    # Avoid load_accounts' legacy migration invoking the worker's patched save.
-    data, migrated = store._migrate_if_legacy(store._read_raw())
-    accounts = data["accounts"]
-    if migrated:
-        _save_all(accounts)
-    return accounts
+def _read_all(*, migrate=True) -> list[dict]:
+    path = _path()
+    try:
+        with path.open(encoding="utf-8") as handle:
+            raw = json.load(handle, object_pairs_hook=_unique_object)
+        if not isinstance(raw, dict):
+            raise ValueError
+        if "version" not in raw and isinstance(raw.get("access_token"), str) and raw["access_token"]:
+            accounts = store._migrate_if_legacy(raw)[0]["accounts"]
+            if migrate:
+                _save_all(accounts)
+            return accounts
+        if type(raw.get("version")) is not int or raw["version"] != store.CURRENT_VERSION:
+            raise ValueError
+        accounts = raw["accounts"]
+        if not isinstance(accounts, list) or any(not isinstance(row, dict) for row in accounts):
+            raise ValueError
+        if any(MANAGED_FIELD in row for row in accounts):
+            from cgimg.http_managed import validate_records
+            validate_records(accounts)
+        return accounts
+    except FileNotFoundError:
+        return []
+    except (ValueError, OSError, KeyError, TypeError, RecursionError):
+        raise StoreUnavailable("HTTP account store unavailable") from None
+
+
+def _save_all(accounts: list[dict]) -> None:
+    path = _path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".auth-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"version": store.CURRENT_VERSION, "accounts": accounts}, handle, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(name, path)
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 
 def load_dispatch_accounts() -> list[dict]:
@@ -46,6 +103,9 @@ def load_dispatch_accounts() -> list[dict]:
         ready, seen, changed = [], set(), False
         for account in accounts:
             if not isinstance(account, dict) or not str(account.get("access_token") or "").strip():
+                continue
+            managed = account.get(MANAGED_FIELD)
+            if managed and managed["state"] != "ready":
                 continue
             identity = account.get(ID_FIELD)
             if not isinstance(identity, str) or not identity.strip() or identity in seen:
@@ -129,6 +189,8 @@ def bind_account(account_id: str) -> None:
     """
     with _locked():
         _, original = _find(_read_all(), account_id)
+        if MANAGED_FIELD in original:
+            raise RuntimeError("Managed accounts require a versioned lease")
         expected = _credentials(original)
         if not isinstance(expected[0], str) or not expected[0].strip():
             raise RuntimeError("Reserved account has no access token")
@@ -157,7 +219,9 @@ def bind_account(account_id: str) -> None:
         with _locked():
             all_accounts = _read_all()
             index, _ = checked(all_accounts)
-            all_accounts[index] = dict(accounts[-1])
+            preserved = all_accounts[index]
+            fields = {*store.ACCOUNT_FIELDS, "fingerprint"}
+            preserved.update({key: value for key, value in accounts[-1].items() if key in fields})
             _save_all(all_accounts)
             expected = _credentials(accounts[-1])
 

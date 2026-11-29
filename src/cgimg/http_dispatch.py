@@ -12,6 +12,59 @@ import time
 from cgimg.auth import reset_at
 from cgimg.http_accounts import account_aliases, cooldown_account, load_dispatch_accounts
 from cgimg.http_leases import busy_aliases, claim_account, release_account
+from cgimg import http_managed
+
+_processes = {}
+_process_lock = threading.Lock()
+
+
+def cancel_managed(account_id, lease_id):
+    with _process_lock:
+        process = _processes.get((account_id, lease_id))
+        if process is not None and process.poll() is None:
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass
+
+
+def run_managed(work, payload=None, timeout=240):
+    args = [sys.executable, "-m", "cgimg.http_worker", work.account_id, work.lease_id]
+    if work.purpose != "generate":
+        args.append("--maintenance")
+    uncertain = False
+    try:
+        # Registration and cancellation are ordered. Check after registration so a
+        # pause racing with process creation still stops the just-started worker.
+        with _process_lock:
+            process = subprocess.Popen(args, stdin=subprocess.PIPE, text=True,
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            _processes[(work.account_id, work.lease_id)] = process
+        if not http_managed.can_finish(work):
+            process.terminate()
+        try:
+            stdout, _ = process.communicate(payload.model_dump_json() if payload else "", timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            uncertain = True
+            raise RuntimeError("Managed worker deadline exceeded") from None
+        if process.returncode:
+            uncertain = process.returncode < 0 or http_managed.may_have_submitted(work)
+            raise RuntimeError("Managed worker failed")
+        if work.purpose != "generate":
+            return None
+        if not http_managed.can_finish(work):
+            raise RuntimeError("Managed worker lease was revoked")
+        result = json.loads(stdout)["data"]
+        if not result or not isinstance(result[0].get("b64_json"), str):
+            raise RuntimeError("Managed worker returned no image")
+        return result[:1]
+    finally:
+        with _process_lock:
+            _processes.pop((work.account_id, work.lease_id), None)
+        if not uncertain:
+            http_managed.release(work)
 
 
 class CapacityError(RuntimeError):
@@ -21,6 +74,9 @@ class CapacityError(RuntimeError):
 def run_image(account_id, payload):
     # Account credentials stay in the locked store, never in argv or stdout.
     timeout = int(os.environ.get("CGIMG_TASK_TIMEOUT", "900"))
+    managed_work = http_managed.claim_generation(account_id, timeout + 900)
+    if managed_work is not None:
+        return run_managed(managed_work, payload, timeout)
     lease = claim_account(account_id, seconds=timeout + 900)
     uncertain = False
     try:

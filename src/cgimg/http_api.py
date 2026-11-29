@@ -16,6 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from cgimg.http_accounts import load_dispatch_accounts
 from cgimg.http_dispatch import CapacityError, Dispatcher
+from cgimg import http_dispatch, http_management_api
+from cgimg.http_maintenance import Maintenance
 from cgimg.sizes import resolve_size
 
 
@@ -53,10 +55,11 @@ def failure(status: int, code: str, message: str, **headers: str) -> HTTPExcepti
     return HTTPException(status, {"code": code, "message": message}, headers)
 
 
-def create_app(api_key: str, max_concurrency: int = 4) -> FastAPI:
+def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> FastAPI:
     if len(api_key) < 24:
         raise RuntimeError("CGIMG_API_KEY_FILE must contain a key of at least 24 characters")
     dispatcher = Dispatcher(max_concurrency=max_concurrency)
+    maintenance = Maintenance() if management else None
 
     @asynccontextmanager
     async def lifespan(app):
@@ -64,9 +67,13 @@ def create_app(api_key: str, max_concurrency: int = 4) -> FastAPI:
         previous_tokens = limiter.total_tokens
         # Blocking generation requests must not exhaust the framework's default 40.
         limiter.total_tokens = max_concurrency + 8
+        if maintenance:
+            maintenance.start()
         try:
             yield
         finally:
+            if maintenance:
+                maintenance.close()
             dispatcher.close()
             limiter.total_tokens = previous_tokens
 
@@ -134,6 +141,8 @@ def create_app(api_key: str, max_concurrency: int = 4) -> FastAPI:
         # Encode image base64 in this worker thread, keeping the event loop free.
         return JSONResponse({"created": int(time.time()), "data": data[:payload.n]})
 
+    if management:
+        http_management_api.mount(app, management, api_key, http_dispatch.cancel_managed)
     return app
 
 
@@ -141,4 +150,5 @@ def application() -> FastAPI:
     """Uvicorn factory; keep the gateway key outside the image and environment."""
     key_path = os.environ.get("CGIMG_API_KEY_FILE", "/run/secrets/cgimg_api_key")
     return create_app(Path(key_path).read_text(encoding="utf-8").strip(),
-                      max_concurrency=int(os.environ.get("CGIMG_MAX_CONCURRENCY", "4")))
+                      max_concurrency=int(os.environ.get("CGIMG_MAX_CONCURRENCY", "4")),
+                      management=http_management_api.Settings.from_env())

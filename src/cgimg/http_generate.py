@@ -17,7 +17,7 @@ from services.protocol.conversation import ConversationRequest, stream_image_out
 logging.getLogger("chatgpt2api").disabled = True
 
 
-def generate_images(payload) -> list[dict[str, str]]:
+def generate_images(payload, work=None) -> list[dict[str, str]]:
     request = ConversationRequest(model=payload.model, prompt=payload.prompt,
                                   size=resolve_size(payload.size), n=payload.n,
                                   quality=payload.quality, response_format="b64_json")
@@ -28,7 +28,12 @@ def generate_images(payload) -> list[dict[str, str]]:
     save_image_bytes = conversation.save_image_bytes
     conversation.save_image_bytes = lambda *_args, **_kwargs: ""
     try:
-        for output in stream_image_outputs_with_pool(request):
+        if work is not None:
+            from cgimg.http_upstream import outputs
+            stream = outputs(work, request)
+        else:
+            stream = stream_image_outputs_with_pool(request)
+        for output in stream:
             if output.kind != "result":
                 continue
             for item in output.data:
@@ -43,6 +48,10 @@ def generate_images(payload) -> list[dict[str, str]]:
                     img.save(png, format="PNG")
                 data.append({"b64_json": base64.b64encode(png.getvalue()).decode("ascii")})
                 if len(data) >= payload.n:
+                    if work is not None:
+                        from cgimg import http_managed
+                        http_managed.generated(work)
+                        stream.close()
                     return data
     except Exception:
         # Preserve already generated images if the account runs out mid-request.

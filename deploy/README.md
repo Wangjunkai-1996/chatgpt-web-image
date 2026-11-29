@@ -35,6 +35,25 @@ HTTP 支持 `GET /v1/models` 和 `POST /v1/images/generations`，需要 Bearer K
 多张请求中断时返回已经成功生成的图片，以实际 `data` 数组长度为准。
 不编造 token usage。保留上游项目自身重试逻辑；适配器不额外重试。
 
+### AUTH 托管交付（可选）
+
+未设置 `CGIMG_SOURCE_INSTANCE` 和 `CGIMG_TARGET_INSTANCE` 时，私有托管路由
+不会挂载。启用时在容器内配置独立的管理密钥和摘要密钥
+（`CGIMG_MANAGEMENT_KEY_FILE`、`CGIMG_MANAGEMENT_DIGEST_KEY_FILE`）；Compose
+通过 `CGIMG_MANAGEMENT_KEY_HOST_FILE` 和
+`CGIMG_MANAGEMENT_DIGEST_KEY_HOST_FILE` 映射宿主密钥文件。AUTH 使用为其配置的私有入口
+调用 `PUT /internal/accounts/{source_instance}/{account_id}` 及鉴权的点查/列表
+GET。摘要密钥缺失时仍可读状态，但写入返回固定错误。公共图片 Key 不能访问
+这些路由，公网代理也不能转发 `/internal/`。
+
+使用 `-f deploy/compose.yml -f deploy/compose.management.yml` 启用该覆盖；基础
+Compose 不映射宿主端口，也不挂载管理密钥。
+首次启用前停服务，将现有普通账号文件备份并迁移到 `data/http/auth.json`。
+保持目录权限 `0700`、文件权限 `0600`，owner 为 `10030:10030`。覆盖配置把托管池与
+CLI/MCP 的 `data/config/cgimg/auth.json` 分开。回退旧镜像时保留托管文件，旧服务只
+加载普通账号备份。启用前先验证一个真实网页授权的个人工作区、Free 套餐、额度、
+出图和刷新轮换。
+
 ## 导入 ChatGPT 账号
 
 账号由用户自行登录。SSH 到部署主机，进入 Compose 文件所在目录。请替换示例主机名和目录：
@@ -65,7 +84,9 @@ mode `0600` 后启动。不要直接导入其他 OAuth 客户端的 refresh toke
 
 ## 运维
 
-在 Compose 文件所在目录管理服务，并使用与 Sub2API 共享的 Docker 网络。没有 host port。唯一持久化目录是 `data`，保存账号凭据。
+在 Compose 文件所在目录管理服务，并使用与 Sub2API 共享的 Docker 网络。普通部署没有 host port。启用 AUTH 托管交付时，Compose
+仅映射配置的回环管理端口（默认 `127.0.0.1:18080`），仍须使用独立管理密钥。
+唯一持久化目录是 `data`，保存账号凭据。
 镜像以源码提交标记并固定 ID，本机构建、归档校验后上传；生产不构建。
 运行用户 UID/GID `10030`、只读根文件系统、16 GiB 内存上限（不额外使用 swap）、4 核 CPU 配额；
 PID/thread 总上限 1088、nofile 8192。内存与 CPU 可由

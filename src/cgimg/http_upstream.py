@@ -1,0 +1,145 @@
+"""Managed upstream account checks, rotation, and image execution."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import logging
+import math
+import time
+
+from cgimg import http_managed as managed
+from cgimg.auth import reset_at, tokens
+from cgimg.http_upstream_transport import _safe_json, classify, install_hooks
+
+Issue = managed.UpstreamIssue
+logging.getLogger("chatgpt2api").disabled = True
+
+
+@dataclass(frozen=True)
+class Proof:
+    user_id: str
+    email: str
+    workspace_id: str
+    remaining: int
+    reset: str | None
+
+
+def _new_backend(access_token, work):
+    import cgimg._vendor_path  # noqa: F401
+    from services.openai_backend_api import OpenAIBackendAPI
+    # Account lookup only supplies optional transport hints. It must never select,
+    # refresh, or fall back to another account for managed work.
+    return install_hooks(OpenAIBackendAPI(access_token=access_token), work)
+
+
+def parse_proof(me, account, init):
+    if (not isinstance(me, dict) or not managed.nonblank(me.get("id"))
+            or not managed.nonblank(me.get("email"))):
+        raise Issue("identity_conflict", "identity", "web_me", "identity_mismatch")
+    if not isinstance(account, dict) or not managed.nonblank(account.get("plan_type")):
+        raise Issue("plan_unconfirmed", "plan", "web_accounts", "plan_missing")
+    if account.get("is_deactivated") is True:
+        raise Issue("workspace_issue", "plan", "web_accounts", "deactivated_workspace")
+    # Explicit account_structure is required; never infer personal from a free plan.
+    if account.get("account_structure") != "personal" or not managed.nonblank(account.get("account_id")):
+        raise Issue("plan_unconfirmed", "plan", "web_accounts", "plan_conflict")
+    plan = account["plan_type"].lower()
+    if plan != "free":
+        if plan in {"plus", "pro", "team", "business", "enterprise", "edu"}:
+            raise Issue("plan_paid", "plan", "web_accounts", "paid_plan")
+        raise Issue("plan_unconfirmed", "plan", "web_accounts", "plan_conflict")
+    entries = init.get("limits_progress") if isinstance(init, dict) else None
+    quotas = [entry for entry in entries if isinstance(entry, dict) and entry.get("feature_name") == "image_gen"] if isinstance(entries, list) else []
+    if len(quotas) != 1 or not managed.safe_int(quotas[0].get("remaining")):
+        raise Issue("plan_unconfirmed", "quota", "web_conversation_init", "quota_unknown")
+    now = time.time()
+    reset = reset_at._parse(quotas[0].get("reset_after"), now)
+    reset = managed.timestamp(reset) if reset is not None and math.isfinite(reset) and reset <= now + 7 * 86400 else None
+    return Proof(me["id"].strip(), me["email"].strip(), account["account_id"].strip(),
+                 quotas[0]["remaining"], reset)
+
+
+def refresh_if_due(work):
+    row, _ = managed.snapshot(work)
+    token = row["access_token"]
+    expiry = tokens._jwt_exp(token)
+    if not expiry or expiry - time.time() > tokens._ACCESS_TOKEN_REFRESH_SKEW:
+        return token
+    try:
+        response = tokens.requests.post(
+            tokens._TOKEN_URL,
+            headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded",
+                     "User-Agent": tokens._UA},
+            data={"grant_type": "refresh_token", "refresh_token": row["refresh_token"],
+                  "client_id": tokens._CLIENT_ID}, timeout=60, allow_redirects=False)
+    except Exception:
+        issue = Issue("transient", "refresh", "web_oauth_refresh", "upstream_timeout")
+        managed.record_issue(work, issue)
+        raise issue from None
+    data = _safe_json(response)
+    issue = classify(response.status_code, data, "refresh", "web_oauth_refresh",
+                     response.headers.get("Retry-After"))
+    if issue:
+        managed.record_issue(work, issue)
+        raise issue
+    if response.status_code != 200 or not managed.nonblank(data.get("access_token")):
+        issue = Issue("integration_error", "refresh", "web_oauth_refresh", "invalid_client", response.status_code)
+        managed.record_issue(work, issue)
+        raise issue
+    managed.rotate(work, data)
+    return data["access_token"]
+
+
+def inspect(work):
+    row, m = managed.snapshot(work)
+    token = m["pending"]["access_token"] if work.purpose == "validate" else refresh_if_due(work)
+    backend = _new_backend(token, work)
+    try:
+        return parse_proof(backend._get_me(), backend._get_default_account(), backend._get_conversation_init())
+    finally:
+        backend.close()
+
+
+def perform_maintenance(work):
+    try:
+        proof = inspect(work)
+        if work.purpose == "validate":
+            managed.complete_validation(work, proof)
+        else:
+            managed.complete_maintenance(work, proof)
+    except Issue as issue:
+        try:
+            managed.record_issue(work, issue)
+        except RuntimeError:
+            pass
+    except Exception:
+        try:
+            managed.record_issue(work, Issue("transient", "identity", "local_validation", "upstream_timeout"))
+        except RuntimeError:
+            pass
+    finally:
+        managed.release(work)
+
+
+def outputs(work, request):
+    from services.protocol import conversation
+    from services.config import config
+    token = refresh_if_due(work)
+    backend = _new_backend(token, work)
+    last_id = ""
+    success = False
+    try:
+        for output in conversation.stream_image_outputs(backend, request):
+            last_id = output.conversation_id or last_id
+            success |= output.kind == "result"
+            yield output
+    except Exception as exc:
+        last_id = last_id or str(getattr(exc, "conversation_id", "") or "")
+        raise
+    finally:
+        try:
+            if last_id and (config.image_remove_conversation_always or (
+                    success and config.image_remove_conversation_after_result)):
+                backend.delete_conversation(last_id)
+        except Exception:
+            pass
+        backend.close()

@@ -48,6 +48,8 @@ def claim_account(account_id: str, seconds: float) -> str:
         except RuntimeError:
             raise LeaseBusy("Account is missing or has an ambiguous identity") from None
         now = time.time()
+        if http_accounts.MANAGED_FIELD in target:
+            raise LeaseBusy("Managed accounts require a versioned reservation")
         if http_accounts.account_aliases(target) & busy_aliases(accounts, now):
             raise LeaseBusy("Account already has an active reservation")
         lease_id = uuid.uuid4().hex

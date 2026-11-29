@@ -6,14 +6,23 @@ from cgimg.http_accounts import bind_account, seed_pool_hint
 
 
 def main():
-    bind_account(sys.argv[1])
+    work = None
+    if len(sys.argv) >= 3:
+        from cgimg import http_managed, http_upstream
+        work = http_managed.open_work(sys.argv[1], sys.argv[2])
+        if len(sys.argv) == 4 and sys.argv[3] == "--maintenance":
+            http_upstream.perform_maintenance(work)
+            return
+    else:
+        bind_account(sys.argv[1])
     from cgimg.http_api import ImageRequest
     from cgimg.http_generate import generate_images
-    seed_pool_hint()
+    if work is None:
+        seed_pool_hint()
     payload = ImageRequest.model_validate(json.load(sys.stdin))
     if payload.n != 1:
         raise ValueError("a worker handles exactly one image")
-    print(json.dumps({"data": generate_images(payload)}))
+    print(json.dumps({"data": generate_images(payload, work=work)}))
 
 
 if __name__ == "__main__":

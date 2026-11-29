@@ -1,0 +1,154 @@
+"""Atomic validation, quota, and upstream observation outcomes."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import random
+import time
+import uuid
+
+from cgimg import http_accounts as store
+from cgimg.http_managed_lease import _locked_work
+from cgimg.http_managed_schema import (L, TERMINAL_ENDPOINTS, _clear_quota, _duplicates, _epoch,
+                                     _wipe, safe_int, timestamp)
+
+
+def _checked(m):
+    m["checked_at"] = timestamp()
+    m["failures"] = 0
+
+
+def _quota(m, remaining, reset):
+    _checked(m)
+    m.update(quota_remaining=remaining, quota_reset_at=reset,
+             state="ready" if remaining else "quota_wait")
+    now = time.time()
+    next_check = now + random.uniform(5.5 * 3600, 6.5 * 3600)
+    if not remaining:
+        next_check = max(now + 60, _epoch(reset)) if reset else now + 3600
+    m["next_check_at"] = timestamp(next_check)
+
+
+def _observe(m, work, issue, observed_user=None):
+    revision = work.accepted_revision if work.purpose == "validate" else work.active_revision
+    o = {"id": str(uuid.uuid4()), "kind": issue.kind, "stage": issue.stage, "source_endpoint": issue.endpoint,
+         "observed_web_user_id": observed_user, "http_status": issue.status, "code": issue.code,
+         "managed_revision": revision, "credential_revision": work.credential_revision, "checked_at": timestamp()}
+    m.update(observation=o, checked_at=o["checked_at"])
+
+
+def _backoff(m, delay=None):
+    failures = min(m.get("failures", 0) + 1, 8)
+    m["failures"] = failures
+    m["next_check_at"] = timestamp(time.time() + (delay or min(60 * 2 ** (failures - 1), 3600)))
+
+
+def complete_validation(work, proof):
+    with store._locked():
+        rows, row, m, _ = _locked_work(work)
+        p = m["pending"]
+        identity = {"user_id": proof.user_id, "email": proof.email, **{
+            key: p[key] for key in ("access_token", "refresh_token")}}
+        mismatch = (proof.email.casefold() != p["expected_email"].strip().casefold()
+                    or (m["web_user_id"] and m["web_user_id"] != proof.user_id)
+                    or (m["workspace_id"] and m["workspace_id"] != proof.workspace_id)
+                    or _duplicates(rows, row, identity))
+        if mismatch:
+            issue = UpstreamIssue("identity_conflict", "identity", "local_validation", "identity_mismatch")
+            _observe(m, work, issue, proof.user_id)
+            m["state"] = "review_required"
+        else:
+            next_revision = m["credential_revision"] + 1
+            if not safe_int(next_revision, 1):
+                raise store.StoreUnavailable("Managed credential revision exhausted")
+            _wipe(row)
+            row.update(identity)
+            m.update(active_revision=work.accepted_revision, credential_revision=next_revision,
+                     email=proof.email, web_user_id=proof.user_id, workspace_id=proof.workspace_id,
+                     plan_type="free", observation=None)
+            _quota(m, proof.remaining, proof.reset)
+        m.pop("pending")
+        row.pop(L)
+        store._save_all(rows)
+
+
+def complete_maintenance(work, proof):
+    with store._locked():
+        rows, _, m, _ = _locked_work(work)
+        if m["state"] == "draining":
+            return
+        if (m["web_user_id"], m["workspace_id"], m["email"].casefold()) != (
+                proof.user_id, proof.workspace_id, proof.email.casefold()):
+            issue = UpstreamIssue("identity_conflict", "identity", "local_validation", "identity_mismatch")
+            _observe(m, work, issue, proof.user_id)
+            m["state"] = "review_required"
+        else:
+            if m["observation"] and m["observation"]["kind"] in {"rate_limit", "transient", "integration_error"}:
+                m["observation"] = None
+            _quota(m, proof.remaining, proof.reset)
+        store._save_all(rows)
+
+
+def generated(work):
+    with store._locked():
+        rows, _, m, _ = _locked_work(work)
+        if m["state"] in {"ready", "draining"}:
+            m["quota_remaining"] = max((m["quota_remaining"] or 0) - 1, 0)
+            if m["quota_remaining"] == 0 and m["state"] == "ready":
+                m["state"] = "quota_wait"
+                now = time.time()
+                m["next_check_at"] = timestamp(max(now + 60, _epoch(m["quota_reset_at"]))
+                                                if m["quota_reset_at"] else now + 3600)
+            store._save_all(rows)
+
+
+@dataclass
+class UpstreamIssue(Exception):
+    kind: str
+    stage: str
+    endpoint: str
+    code: str
+    status: int | None = None
+    delay: int | None = None
+    personal: bool = False
+    recorded: bool = False
+
+
+def record_issue(work, issue):
+    if issue.recorded:
+        return
+    with store._locked():
+        rows, row, m, _ = _locked_work(work)
+        if m["state"] in {"reauth_required", "review_required"}:
+            return
+        if work.purpose == "validate":
+            _observe(m, work, issue)
+            if issue.kind in {"transient", "rate_limit", "integration_error"}:
+                _backoff(m, issue.delay)
+            else:
+                m["state"] = "review_required"
+                m.pop("pending")
+                row.pop(L)
+        elif (issue.kind == "official_terminal" and issue.personal and issue.endpoint in TERMINAL_ENDPOINTS
+                and m["web_user_id"] and m["workspace_id"] and m["plan_type"] == "free"):
+            _observe(m, work, issue, m["web_user_id"])
+            _wipe(row)
+            _clear_quota(m)
+            m.pop("pending", None)
+            row.pop(L)
+            m.update(terminal_blocked=True, state="removed")
+        elif m["state"] == "draining":
+            # The pending operation owns the next transition. A genuine personal terminal
+            # result above still fences off both the active and pending credentials.
+            if issue.kind == "auth_invalid" and m["observation"] is None:
+                _observe(m, work, issue, m["web_user_id"])
+        else:
+            _observe(m, work, issue, m["web_user_id"])
+            if issue.kind == "auth_invalid":
+                m.update(state="reauth_required", next_check_at=None)
+            elif issue.kind in {"rate_limit", "transient", "integration_error"}:
+                m["state"] = "quota_wait"
+                _backoff(m, issue.delay)
+            else:
+                m.update(state="review_required", next_check_at=None)
+        store._save_all(rows)
+        issue.recorded = True

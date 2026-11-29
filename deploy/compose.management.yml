@@ -1,0 +1,15 @@
+services:
+  chatgpt-web-image:
+    environment:
+      CGIMG_HTTP_ACCOUNT_DIR: /data/http
+      CGIMG_MANAGEMENT_KEY_FILE: /run/secrets/cgimg_management_key
+      CGIMG_MANAGEMENT_DIGEST_KEY_FILE: /run/secrets/cgimg_management_digest
+      CGIMG_SOURCE_INSTANCE: ${CGIMG_SOURCE_INSTANCE:?Set AUTH source instance}
+      CGIMG_TARGET_INSTANCE: ${CGIMG_TARGET_INSTANCE:?Set image target instance}
+    ports:
+      - "127.0.0.1:${CGIMG_MANAGEMENT_PORT:-18080}:8080"
+    volumes:
+      - ${CGIMG_MANAGEMENT_KEY_HOST_FILE:?Set management key file}:/run/secrets/cgimg_management_key:ro
+      # Optional by design: GET remains usable for reconciliation while PUT
+      # fails closed until the independent digest key is restored.
+      - ${CGIMG_MANAGEMENT_DIGEST_KEY_HOST_FILE:-/dev/null}:/run/secrets/cgimg_management_digest:ro
