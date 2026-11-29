@@ -11,6 +11,14 @@ from cgimg import http_managed as managed
 Issue = managed.UpstreamIssue
 
 
+def _close_rejected_stream(response):
+    try:
+        response.close()
+    except Exception:
+        # Preserve the observed upstream failure even if stream cleanup fails.
+        pass
+
+
 def _safe_json(response):
     try:
         text = response.text
@@ -154,9 +162,13 @@ def install_hooks(backend, work):
                 # A download failure cannot establish account revocation or deletion.
                 if endpoint[0] == "download" and issue.kind in {"auth_invalid", "official_terminal"}:
                     issue = Issue("transient", *endpoint, "upstream_403", status)
+                if kwargs.get("stream"):
+                    _close_rejected_stream(response)
                 report(issue)
                 raise issue
             if status >= 300:
+                if kwargs.get("stream"):
+                    _close_rejected_stream(response)
                 report(Issue("transient", *endpoint, "upstream_403", status))
                 raise RuntimeError("Managed upstream response rejected")
         return response

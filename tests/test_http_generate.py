@@ -145,3 +145,54 @@ def test_base64_transport_does_not_save_unused_url_copies(monkeypatch):
     assert len(data) == 1
     assert_png(data[0])
     assert adapter.conversation.save_image_bytes is forbidden_save
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_gif_uses_web_route_and_keeps_hooks_until_stream_closes(monkeypatch, managed):
+    from cgimg import http_upstream
+    from cgimg import http_managed
+    from services.openai_backend_api import OpenAIBackendAPI
+    initial = OpenAIBackendAPI._extract_image_tool_records
+    monkeypatch.setitem(config.data, "default_upstream_model_name", "gpt-5-5")
+    image = io.BytesIO()
+    frames = [Image.new("RGB", (8, 6), color=color) for color in ("red", "blue")]
+    frames[0].save(image, format="GIF", save_all=True, append_images=frames[1:], duration=100, loop=0)
+    encoded = base64.b64encode(image.getvalue()).decode("ascii")
+    closed, generated = [], []
+    work = object() if managed else None
+    def outputs(request):
+        assert request.model == "gpt-image-2"
+        assert config.default_upstream_model_name == "gpt-image-2.6-flare"
+        assert "animation.frame_count to exactly 2" in request.prompt
+        assert "animation.frame_duration_ms to exactly 100" in request.prompt
+        assert OpenAIBackendAPI._extract_image_tool_records is not initial
+        try:
+            yield result(encoded)
+        finally:
+            assert config.default_upstream_model_name == "gpt-image-2.6-flare"
+            assert OpenAIBackendAPI._extract_image_tool_records is not initial
+            closed.append(True)
+    monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", outputs)
+    monkeypatch.setattr(http_upstream, "outputs", lambda actual, req: outputs(req) if actual is work else pytest.fail("wrong lease"))
+    monkeypatch.setattr(http_managed, "generated", generated.append)
+    payload = ImageRequest(prompt="Draw", model="gpt-image-2.6-flare", output_format="gif",
+                           frame_count=2, frame_duration_ms=100)
+    assert adapter.generate_images(payload, work) == [{"b64_json": encoded}]
+    assert closed == [True]
+    assert generated == ([work] if managed else [])
+    assert config.default_upstream_model_name == "gpt-5-5"
+    assert OpenAIBackendAPI._extract_image_tool_records is initial
+
+
+def test_invalid_second_image_cannot_turn_into_partial_success(monkeypatch):
+    closed = []
+
+    def outputs(request):
+        try:
+            yield result(encoded_image(), "bm90IGFuIGltYWdl")
+        finally:
+            closed.append(True)
+    monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", outputs)
+    with pytest.raises(adapter.InvalidImageOutput):
+        adapter.generate_images(ImageRequest(prompt="Draw", n=2))
+    assert closed == [True]

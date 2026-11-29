@@ -2,16 +2,22 @@
 import pytest
 from fastapi.testclient import TestClient
 
+from cgimg.http_api import ImageRequest, create_app
+
 
 KEY = "test-api-key-long-enough-for-local-tests"
 HEADERS = {"Authorization": f"Bearer {KEY}"}
 IMAGE = {"b64_json": "aW1hZ2U="}
+MODELS = [
+    "gpt-image-2",
+    "gpt-image-2.5-flare", "gpt-image-2.5-sunburst",
+    "gpt-image-2.5-flare-2026-09-08", "gpt-image-2.5-sunburst-2026-09-08",
+    "gpt-image-2.6-flare", "gpt-image-2.6-sunburst",
+]
 
 
 @pytest.fixture
 def api():
-    from cgimg.http_api import create_app
-
     app = create_app(KEY)
     app.state.accounts = lambda: [{"access_token": "mock-account-token"}]
     app.state.generate = lambda payload: [dict(IMAGE)]
@@ -38,7 +44,16 @@ def test_health_and_authenticated_models(api):
     assert client.get("/healthz").json()["status"] == "ok"
     response = client.get("/v1/models", headers=HEADERS)
     assert response.status_code == 200
-    assert [model["id"] for model in response.json()["data"]] == ["gpt-image-2"]
+    assert [model["id"] for model in response.json()["data"]] == MODELS
+
+
+@pytest.mark.parametrize("model", MODELS[1:])
+def test_web_models_reach_dispatch_unchanged(api, model):
+    app, client = api
+    seen = []
+    app.state.generate = lambda payload: seen.append(payload.model) or [dict(IMAGE)]
+    assert post(client, model=model).status_code == 200
+    assert seen == [model]
 
 
 @pytest.mark.parametrize("authorization", [None, "Bearer wrong", "Basic abc"])
@@ -73,7 +88,7 @@ def test_readiness_does_not_expose_account_credentials(api):
     {"prompt": "x" * 32001}, {"n": 0}, {"n": 5},
     {"size": "bogus"}, {"size": "../../auth.json"},
     {"quality": "ultra"}, {"response_format": "url"},
-    {"stream": True}, {"output_format": "jpeg"},
+    {"stream": True}, {"output_format": "tiff"},
     {"out_dir": "/tmp/escape"},
 ])
 def test_invalid_requests_fail_before_engine(api, fields):
@@ -104,6 +119,48 @@ def test_generation_preserves_data_and_normalizes_auto_size(api):
     assert isinstance(response.json()["created"], int)
     assert seen[0].size == "1:1"
     assert seen[0].quality == "high"
+    assert seen[0].model == "gpt-image-2"
+    assert seen[0].output_format == "png"
+    assert seen[0].frame_count is None
+    assert seen[0].frame_duration_ms is None
+
+
+@pytest.mark.parametrize("output_format, options", [
+    ("png", {}), ("jpeg", {}), ("webp", {}), ("gif", {}),
+    ("gif", {"frame_count": 2, "frame_duration_ms": 100}),
+    ("gif", {"frame_count": 64, "frame_duration_ms": 10, "size": "64x64"}),
+])
+def test_formats_and_animation_options_reach_dispatch(api, output_format, options):
+    app, client = api
+    seen = []
+    app.state.generate = lambda payload: seen.append(payload) or [dict(IMAGE)]
+    fields = dict(model="gpt-image-2.6-flare", prompt="test", output_format=output_format, **options)
+    request = ImageRequest(**fields)
+    assert request.frame_count == options.get("frame_count")
+    assert request.frame_duration_ms == options.get("frame_duration_ms")
+    assert post(client, **fields).status_code == 200
+    assert seen == [request]
+
+
+@pytest.mark.parametrize("fields", [
+    {"model": "gpt-image-2.6"}, {"model": "gpt-image-2.6-flare-unknown"},
+    {"model": "gpt-image-2", "output_format": "gif"},
+    {"model": "gpt-image-2.5-flare", "output_format": "gif"},
+    {"output_format": "png", "frame_count": 2},
+    {"output_format": "jpeg", "frame_duration_ms": 100},
+    {"frame_count": 0}, {"frame_count": 1}, {"frame_count": 65},
+    {"frame_count": -1}, {"frame_count": "2"},
+    {"frame_count": 2.5}, {"frame_count": True},
+    {"frame_count": 64, "size": "4096x4096"},
+    {"frame_duration_ms": 0}, {"frame_duration_ms": -1},
+    {"frame_duration_ms": 1}, {"frame_duration_ms": 101}, {"frame_duration_ms": 655360},
+    {"frame_duration_ms": "100"}, {"frame_duration_ms": 100.5},
+    {"frame_duration_ms": True},
+])
+def test_invalid_animation_options_never_reach_the_engine(api, fields):
+    app, client = api
+    app.state.generate = lambda payload: pytest.fail("invalid animation generation")
+    assert_error(post(client, **{"model": "gpt-image-2.6-sunburst", "output_format": "gif", **fields}), 400)
 
 
 def test_partial_generation_keeps_completed_images(api):

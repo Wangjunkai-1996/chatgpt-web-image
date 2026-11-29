@@ -15,7 +15,7 @@
 | Base URL | `http://chatgpt-web-image:8080/v1（按服务在共享网络中的实际名称调整）` |
 | API Key | 部署目录下 `secrets/api-key` 的文件内容 |
 | 并发 | `128`（与服务 `CGIMG_MAX_CONCURRENCY` 一致） |
-| 模型映射 / 白名单 | `gpt-image-2` → `gpt-image-2` |
+| 模型映射 / 白名单 | `GET /v1/models` 返回的正式型号按同名映射；包含 Image 2、2.5、2.6 |
 | 透传 / 账号代理 | 关闭 / 不设置代理（服务同机内网） |
 | 分组 | 选择启用图片生成的目标 OpenAI 分组 |
 
@@ -26,9 +26,37 @@ ssh deploy-host.example 'cd /opt/chatgpt-web-image && sudo cat secrets/api-key'
 ```
 
 HTTP 支持 `GET /v1/models` 和 `POST /v1/images/generations`，需要 Bearer Key。
-生成参数：`model=gpt-image-2`、`prompt`、`n=1..4`、`size=auto/比例/WxH`、
-`quality=auto/low/medium/high`；响应固定 PNG `b64_json`，`stream=false`。
-尺寸与质量由 ChatGPT 网页后端按提示解释，不承诺精确像素尺寸。
+生成参数：`prompt`、`n=1..4`、`size=auto/比例/WxH`、
+`quality=auto/low/medium/high`；响应为 `b64_json`，`stream=false`。
+`output_format` 默认 `png`，也支持 `jpeg`、`webp`。
+2.6 还支持 `output_format=gif`，返回真实多帧 GIF 原件。
+
+| `model` | 生成路径 |
+| --- | --- |
+| `gpt-image-2`（默认） | 原网页 conversation 路径，保留现有驱动配置 |
+| `gpt-image-2.5-flare` / `gpt-image-2.5-sunburst` | 正式名称原样传入两次网页请求 |
+| `gpt-image-2.5-flare-2026-09-08` / `gpt-image-2.5-sunburst-2026-09-08` | 快照名称原样传入两次网页请求 |
+| `gpt-image-2.6-flare` / `gpt-image-2.6-sunburst` | 同一网页流程，支持静态图片与 GIF |
+
+所有型号均使用 `/backend-api/f/conversation/prepare` 和
+`/backend-api/f/conversation`，沿用网页托管凭据、租约、一次提交保护和 401 复活观测。
+内部使用 vendor 已知的图片路由；对新型号，两次网络请求的 `model` 原样传入调用方
+选择的正式名称，不改成 `auto`，也不进入 Codex 生图端点。
+网页未提供独立可验证的底层绘图版本标识；这里保证请求型号透传，验收实际图像和动画文件。
+详见[本次验证记录](../docs/web-image-models-20261129.md)。
+
+GIF 请求：
+
+```json
+{"model":"gpt-image-2.6-flare","prompt":"A ball moving left to right","output_format":"gif","frame_count":9,"frame_duration_ms":110}
+```
+
+帧数和帧时长可省略，填写时只用于 GIF。帧时长为 10–655350ms，必须是 10ms 的倍数，
+与 GIF 格式精度一致。动画要求通过网页提示传递给绘图工具；返回文件逐帧核对显式帧数
+和时长，不满足时返回 502，不把静态图拼成动画。适配器本地限制为 2–64 帧、
+每帧至多 20MP、累计至多 160MP、图像文件至多 64MiB；这些不是上游额度说明。
+GIF 输出校验会验证完整帧数据，保留原始动画字节、循环和帧时长，拒绝静态或截断结果。
+原网页路径的尺寸与质量按提示解释，不承诺精确像素尺寸。
 不支持 edits、参考图片、URL 输出、流式输出、文字接口或异步 `/images/batches`。
 未知参数返回 400；执行槽或可用账号全忙时返回 429。可以并发提交单张请求；
 `n=4` 也会拆成单张任务，在有足够空闲账号时并行处理。

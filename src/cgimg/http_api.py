@@ -6,32 +6,47 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
 import anyio.to_thread
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cgimg.http_accounts import load_dispatch_accounts
 from cgimg.http_dispatch import CapacityError, Dispatcher
 from cgimg import http_dispatch, http_management_api
 from cgimg.http_maintenance import Maintenance
+from cgimg.http_image_models import ImageModel, IMPLEMENTED_WEB_MODELS, MAX_GIF_FRAMES, MAX_GIF_PIXELS
 from cgimg.sizes import resolve_size
 
 
 class ImageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    model: Literal["gpt-image-2"] = "gpt-image-2"
+    model: ImageModel = "gpt-image-2"
     prompt: str = Field(min_length=1, max_length=32000)
     n: int = Field(default=1, ge=1, le=4, strict=True)
     size: str = "1:1"
     quality: Literal["auto", "low", "medium", "high"] = "auto"
     response_format: Literal["b64_json"] = "b64_json"
     stream: Literal[False] = False
-    output_format: Literal["png"] = "png"
+    output_format: Literal["png", "jpeg", "webp", "gif"] = "png"
+    frame_count: int | None = Field(default=None, ge=2, le=MAX_GIF_FRAMES, strict=True)
+    frame_duration_ms: int | None = Field(default=None, ge=10, le=655350, multiple_of=10, strict=True)
     user: str | None = Field(default=None, max_length=256)
+
+    @model_validator(mode="after")
+    def valid_animation(self) -> Self:
+        if self.output_format == "gif":
+            if self.model not in ("gpt-image-2.6-flare", "gpt-image-2.6-sunburst"):
+                raise ValueError("GIF output requires a GPT Image 2.6 model")
+            width, height = map(int, resolve_size(self.size).split("x"))
+            if self.frame_count is not None and width * height * self.frame_count > MAX_GIF_PIXELS:
+                raise ValueError("requested animation exceeds the local worker pixel limit")
+        elif self.frame_count is not None or self.frame_duration_ms is not None:
+            raise ValueError("frame parameters require GIF output")
+        return self
 
     @field_validator("prompt")
     @classmethod
@@ -120,8 +135,8 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
 
     @app.get("/v1/models", dependencies=[Depends(authenticate)])
     async def models():
-        return {"object": "list", "data": [{"id": "gpt-image-2", "object": "model",
-                "created": 0, "owned_by": "chatgpt-web-image"}]}
+        return {"object": "list", "data": [{"id": model, "object": "model",
+                "created": 0, "owned_by": "chatgpt-web-image"} for model in IMPLEMENTED_WEB_MODELS]}
 
     @app.post("/v1/images/generations", dependencies=[Depends(authenticate)])
     def generate(payload: ImageRequest):

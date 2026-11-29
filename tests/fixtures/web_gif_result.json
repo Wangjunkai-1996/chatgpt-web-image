@@ -1,0 +1,53 @@
+{
+  "author": {
+    "role": "tool",
+    "name": "t2uay3k.sj1i4kz",
+    "metadata": {}
+  },
+  "status": "finished_successfully",
+  "content": {
+    "content_type": "multimodal_text",
+    "parts": [
+      {
+        "content_type": "image_asset_pointer",
+        "asset_pointer": "sediment://file_00000000000000000000000000000000",
+        "mime_type": "image/gif",
+        "size_bytes": 78467,
+        "width": 439,
+        "height": 388,
+        "metadata": {
+          "generation": {
+            "width": 439,
+            "height": 388,
+            "spritesheet": {
+              "asset_pointer": "sediment://file_00000000000000000000000000000002",
+              "width": 1330,
+              "height": 1182,
+              "mime_type": "image/png",
+              "size_bytes": 1008770
+            },
+            "animation": {
+              "rows": 3,
+              "columns": 3,
+              "frame_duration_ms": 110,
+              "frame_count": 9
+            },
+            "selected_speed": null,
+            "gif_speed_variants": {
+              "2": "sediment://fixture-speed-2#file_00000000000000000000000000000000#speed_2",
+              "0.25": "sediment://fixture-speed-0.25#file_00000000000000000000000000000000#speed_0.25",
+              "0.5": "sediment://fixture-speed-0.5#file_00000000000000000000000000000000#speed_0.5",
+              "0.75": "sediment://fixture-speed-0.75#file_00000000000000000000000000000000#speed_0.75",
+              "1.25": "sediment://fixture-speed-1.25#file_00000000000000000000000000000000#speed_1.25",
+              "1.5": "sediment://fixture-speed-1.5#file_00000000000000000000000000000000#speed_1.5",
+              "1.75": "sediment://fixture-speed-1.75#file_00000000000000000000000000000000#speed_1.75"
+            }
+          }
+        }
+      }
+    ]
+  },
+  "metadata": {
+    "model_slug": "gpt-6-t-mini"
+  }
+}
