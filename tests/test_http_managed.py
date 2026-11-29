@@ -165,6 +165,24 @@ def test_missing_quota_is_distinct_from_verified_zero():
     ]}).remaining == 0
 
 
+def test_free_default_account_allows_omitted_structure():
+    me = {"id": "user", "email": "person@example.test"}
+    free = {"account_id": "workspace", "plan_type": "free", "is_deactivated": False}
+    quota = {"limits_progress": [{"feature_name": "image_gen", "remaining": 3}]}
+    assert upstream.parse_proof(me, free, quota) == upstream.Proof(
+        "user", "person@example.test", "workspace", 3, None,
+    )
+
+    for conflict in ({"account_structure": "workspace"}, {"account_id": ""}, {"plan_type": "team"}):
+        with pytest.raises(managed.UpstreamIssue) as issue:
+            upstream.parse_proof(me, free | conflict, quota)
+        assert issue.value.code == "plan_conflict"
+
+    with pytest.raises(managed.UpstreamIssue) as issue:
+        upstream.parse_proof(me, free | {"is_deactivated": True}, quota)
+    assert issue.value.code == "deactivated_workspace"
+
+
 @pytest.mark.parametrize(("verb", "path", "endpoint"), [
     ("get", "/backend-api/me", "web_me"),
     ("post", "/backend-api/f/conversation/prepare", "web_generation"),

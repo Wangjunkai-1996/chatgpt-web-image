@@ -39,10 +39,13 @@ def parse_proof(me, account, init):
         raise Issue("plan_unconfirmed", "plan", "web_accounts", "plan_missing")
     if account.get("is_deactivated") is True:
         raise Issue("workspace_issue", "plan", "web_accounts", "deactivated_workspace")
-    # Explicit account_structure is required; never infer personal from a free plan.
-    if account.get("account_structure") != "personal" or not managed.nonblank(account.get("account_id")):
-        raise Issue("plan_unconfirmed", "plan", "web_accounts", "plan_conflict")
     plan = account["plan_type"].lower()
+    # A verified Free default account can omit account_structure. Reject an
+    # explicit conflict and keep the personal marker required for paid evidence.
+    default_structure = "personal" if plan == "free" else None
+    if (account.get("account_structure", default_structure) != "personal"
+            or not managed.nonblank(account.get("account_id"))):
+        raise Issue("plan_unconfirmed", "plan", "web_accounts", "plan_conflict")
     if plan != "free":
         if plan in {"plus", "pro", "team", "business", "enterprise", "edu"}:
             raise Issue("plan_paid", "plan", "web_accounts", "paid_plan")
