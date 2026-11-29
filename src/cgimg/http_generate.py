@@ -45,9 +45,14 @@ def _web_prompt(payload):
 
 
 def _generate_images(payload, work=None):
+    size = resolve_size(payload.size)
+    target_size = None
+    if payload.output_format != "gif" and "x" in payload.size.lower():
+        width, height = map(int, size.split("x"))
+        target_size = (width, height)
     request = ConversationRequest(model="gpt-image-2", prompt=_web_prompt(payload),
                                   images=list(getattr(payload, "reference_images", ())),
-                                  size=resolve_size(payload.size), n=payload.n,
+                                  size=size, n=payload.n,
                                   quality=payload.quality, response_format="b64_json")
     data: list[dict[str, str]] = []
     image_thinking.set_thinking("auto")
@@ -71,6 +76,7 @@ def _generate_images(payload, work=None):
                     continue
                 try:
                     checked = checked_image(encoded, payload.output_format, convert_static=True,
+                                            target_size=target_size,
                                             frame_count=payload.frame_count,
                                             frame_duration_ms=payload.frame_duration_ms)
                 except Exception:

@@ -4,7 +4,7 @@ from __future__ import annotations
 import base64
 import io
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from cgimg.http_image_models import MAX_GIF_FRAMES, MAX_GIF_PIXELS
 
@@ -17,9 +17,41 @@ class InvalidImageOutput(ValueError):
     """An upstream result cannot be returned as a valid image."""
 
 
+def _fit_static_image(image: Image.Image, target_size: tuple[int, int], expected: str) -> Image.Image:
+    width, height = target_size
+    if min(width, height) < 1 or width * height > MAX_IMAGE_PIXELS:
+        raise ValueError("target image exceeds adapter pixel limit")
+    ImageOps.exif_transpose(image, in_place=True)
+    transparent = ("A" in image.getbands() or "transparency" in image.info
+                   or image.palette is not None and image.palette.mode == "RGBA")
+    flatten = transparent and expected == "JPEG"
+    if image.size == target_size and image.mode in ("RGB", "RGBA") and not flatten:
+        return image
+
+    mode = "RGBA" if transparent else "RGB"
+    if image.mode != mode:
+        image = image.convert(mode)
+    scale = min(width / image.width, height / image.height)
+    fitted_width = max(1, round(image.width * scale))
+    fitted_height = max(1, round(image.height * scale))
+    if image.size != (fitted_width, fitted_height):
+        image = image.resize((fitted_width, fitted_height), Image.Resampling.LANCZOS)
+    if image.size == target_size and not flatten:
+        return image
+
+    if transparent and not flatten:
+        canvas = Image.new("RGBA", target_size)
+    else:
+        canvas = Image.new("RGB", target_size, "white")
+    offset = ((width - fitted_width) // 2, (height - fitted_height) // 2)
+    canvas.paste(image, offset, image.getchannel("A") if flatten else None)
+    return canvas
+
+
 def checked_image(encoded: str, output_format: str, *, convert_static: bool = False,
+                  target_size: tuple[int, int] | None = None,
                   frame_count: int | None = None, frame_duration_ms: int | None = None) -> str:
-    """Validate the requested format, optionally converting static images only."""
+    """Validate images and optionally convert or resize static output."""
     if output_format not in _FORMATS:
         raise ValueError("unsupported output format")
     if not isinstance(encoded, str) or len(encoded) > ((MAX_IMAGE_BYTES + 2) // 3) * 4:
@@ -63,7 +95,9 @@ def checked_image(encoded: str, output_format: str, *, convert_static: bool = Fa
             return encoded
         image.seek(0)
         converted = io.BytesIO()
-        if expected == "JPEG":
+        if target_size is not None:
+            image = _fit_static_image(image, target_size, expected)
+        if expected == "JPEG" and image.mode != "RGB":
             image = image.convert("RGB")
         image.save(converted, format=expected)
         if converted.tell() > MAX_IMAGE_BYTES:

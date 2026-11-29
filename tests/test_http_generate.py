@@ -7,13 +7,13 @@ import pytest
 from PIL import Image
 
 from cgimg import http_generate as adapter
-from cgimg.http_api import ImageRequest
+from cgimg.http_api import ImageEditRequest, ImageRequest
 from services.config import config
 
 
-def encoded_image(fmt="PNG"):
+def encoded_image(fmt="PNG", size=(8, 6)):
     buffer = io.BytesIO()
-    Image.new("RGB", (8, 6), color=(12, 45, 78)).save(buffer, format=fmt)
+    Image.new("RGB", size, color=(12, 45, 78)).save(buffer, format=fmt)
     return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
@@ -21,13 +21,13 @@ def result(*encoded):
     return SimpleNamespace(kind="result", data=[{"b64_json": item} for item in encoded])
 
 
-def assert_png(item):
+def assert_png(item, size=(8, 6)):
     raw = base64.b64decode(item["b64_json"], validate=True)
     assert raw.startswith(b"\x89PNG\r\n\x1a\n")
     with Image.open(io.BytesIO(raw)) as image:
         image.load()
         assert image.format == "PNG"
-        assert image.size == (8, 6)
+        assert image.size == size
 
 
 @pytest.fixture(autouse=True)
@@ -72,6 +72,23 @@ def test_stops_at_n_even_when_backend_returns_extra_images(monkeypatch):
     data = adapter.generate_images(ImageRequest(prompt="Draw", n=2))
     assert len(data) == 2
     assert not advanced
+
+
+@pytest.mark.parametrize("edit", [False, True])
+def test_generation_and_edit_return_exact_explicit_size(monkeypatch, edit):
+    reference = "data:image/png;base64," + encoded_image()
+    options = {"prompt": "Draw", "size": "2048 X 1536"}
+    payload = (ImageEditRequest(**options, reference_images=(reference,)) if edit
+               else ImageRequest(**options))
+
+    def outputs(request):
+        assert request.size == "2048x1536"
+        assert request.images == ([reference] if edit else [])
+        yield result(encoded_image(size=(1448, 1086)))
+
+    monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", outputs)
+    data = adapter.generate_images(payload)
+    assert_png(data[0], (2048, 1536))
 
 
 def test_messages_and_empty_results_do_not_become_images(monkeypatch):
@@ -175,7 +192,7 @@ def test_gif_uses_web_route_and_keeps_hooks_until_stream_closes(monkeypatch, man
     monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", outputs)
     monkeypatch.setattr(http_upstream, "outputs", lambda actual, req: outputs(req) if actual is work else pytest.fail("wrong lease"))
     monkeypatch.setattr(http_managed, "generated", generated.append)
-    payload = ImageRequest(prompt="Draw", model="gpt-image-2.6-flare", output_format="gif",
+    payload = ImageRequest(prompt="Draw", model="gpt-image-2.6-flare", size="64x64", output_format="gif",
                            frame_count=2, frame_duration_ms=100)
     assert adapter.generate_images(payload, work) == [{"b64_json": encoded}]
     assert closed == [True]

@@ -71,6 +71,41 @@ def test_legacy_static_images_use_the_requested_format(fmt):
         assert image.size == (8, 6)
 
 
+@pytest.mark.parametrize("fmt", ["png", "jpeg", "webp"])
+def test_resize_fits_and_centers_without_distortion(fmt):
+    buffer = io.BytesIO()
+    Image.new("RGBA", (16, 8), (0, 0, 0, 128)).save(buffer, format="PNG")
+    result = check(buffer.getvalue(), fmt, convert_static=True, target_size=(32, 32))
+    with Image.open(io.BytesIO(base64.b64decode(result))) as image:
+        assert image.format == fmt.upper()
+        assert image.size == (32, 32)
+        if fmt == "jpeg":
+            assert image.getpixel((16, 0)) == (255, 255, 255)
+            assert image.getpixel((16, 16)) == (127, 127, 127)
+        else:
+            alpha = image.getchannel("A")
+            assert alpha.getbbox() == (0, 8, 32, 24)
+            assert alpha.getpixel((16, 16)) == 128
+
+
+def test_resize_applies_exif_orientation_before_fitting():
+    image = Image.new("RGB", (12, 6), "black")
+    image.getexif()[274] = 6
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", exif=image.getexif())
+    result = check(buffer.getvalue(), "png", convert_static=True, target_size=(6, 12))
+    with Image.open(io.BytesIO(base64.b64decode(result))) as image:
+        assert image.size == (6, 12)
+        assert image.getextrema() == ((0, 0), (0, 0), (0, 0))
+        assert image.getexif().get(274, 1) == 1
+
+
+def test_target_has_its_own_pixel_limit(monkeypatch):
+    monkeypatch.setattr(output, "MAX_IMAGE_PIXELS", 48)
+    with pytest.raises(ValueError, match="target image exceeds adapter pixel limit"):
+        check(image_bytes(), "png", convert_static=True, target_size=(9, 6))
+
+
 @pytest.mark.parametrize("raw,fmt,frames", [
     (image_bytes("PNG"), "gif", None),
     (image_bytes("JPEG"), "png", None),
