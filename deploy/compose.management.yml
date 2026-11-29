@@ -7,7 +7,7 @@ services:
       CGIMG_SOURCE_INSTANCE: ${CGIMG_SOURCE_INSTANCE:?Set AUTH source instance}
       CGIMG_TARGET_INSTANCE: ${CGIMG_TARGET_INSTANCE:?Set image target instance}
     ports:
-      - "127.0.0.1:${CGIMG_MANAGEMENT_PORT:-18080}:8080"
+      - "${CGIMG_MANAGEMENT_HOST_IP:-127.0.0.1}:${CGIMG_MANAGEMENT_PORT:-18080}:8080"
     volumes:
       - ${CGIMG_MANAGEMENT_KEY_HOST_FILE:?Set management key file}:/run/secrets/cgimg_management_key:ro
       # Optional by design: GET remains usable for reconciliation while PUT
