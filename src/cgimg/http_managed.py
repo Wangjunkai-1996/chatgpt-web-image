@@ -7,7 +7,7 @@ import json
 import time
 import uuid
 
-from cgimg import http_accounts as store, http_leases as leases
+from cgimg import http_accounts as store, http_leases as leases, http_managed_usage as usage
 from cgimg.http_managed_lease import (can_finish, claim_generation, claim_maintenance, mark_submit,
                                     may_have_submitted, open_work, release, rotate, snapshot)
 from cgimg.http_managed_outcome import (UpstreamIssue, complete_maintenance, complete_validation,
@@ -86,6 +86,7 @@ def receive(source, account_id, command, key, cancel=lambda *_: None):
         else:
             revoked = row.pop(L, None)
             if isinstance(revoked, dict):
+                usage.settle(m, revoked, "lease_revoked")
                 cancelled = (row[store.ID_FIELD], revoked.get("id"))
             m.update(active_revision=revision, state=state)
             if state == "removed":

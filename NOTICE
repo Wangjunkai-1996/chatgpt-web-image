@@ -11,3 +11,8 @@ A few files are LOCAL adaptations and are NOT overwritten on update:
   - src/cgimg/_vendor/services/account_service.py  (single-account shim replacing the multi-account pool)
   - src/cgimg/_vendor/services/protocol/__init__.py (trimmed to avoid importing un-vendored modules)
   - src/cgimg/_vendor/services/storage/factory.py  (JSON-only storage factory)
+
+Real-ESRGAN general x4v3 model, Copyright (c) 2021 Xintao Wang, BSD 3-Clause.
+The ONNX weights and their license ship under src/cgimg/models/.
+Original model: https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.5.0
+ONNX export: https://huggingface.co/Heliosoph/realesrgan-onnx/tree/488e5dda07333179f229a6205d92135eea4c25e9

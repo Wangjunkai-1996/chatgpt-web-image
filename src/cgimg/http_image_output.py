@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import base64
+import fcntl
 import io
 
 from PIL import Image, ImageOps
 
 from cgimg.http_image_models import MAX_GIF_FRAMES, MAX_GIF_PIXELS
+from cgimg import super_resolution
 
 MAX_IMAGE_BYTES = 64 * 1024 * 1024
 MAX_IMAGE_PIXELS = 20_000_000
@@ -17,11 +19,16 @@ class InvalidImageOutput(ValueError):
     """An upstream result cannot be returned as a valid image."""
 
 
-def _fit_static_image(image: Image.Image, target_size: tuple[int, int], expected: str) -> Image.Image:
+def _fit_static_image(image: Image.Image, target_size: tuple[int, int] | None,
+                      expected: str, upscale: bool) -> Image.Image:
+    ImageOps.exif_transpose(image, in_place=True)
+    if target_size is None:
+        target_size = (image.width * 2, image.height * 2)
     width, height = target_size
     if min(width, height) < 1 or width * height > MAX_IMAGE_PIXELS:
+        if upscale:
+            raise super_resolution.SuperResolutionError("Upscaled image exceeds adapter pixel limit")
         raise ValueError("target image exceeds adapter pixel limit")
-    ImageOps.exif_transpose(image, in_place=True)
     transparent = ("A" in image.getbands() or "transparency" in image.info
                    or image.palette is not None and image.palette.mode == "RGBA")
     flatten = transparent and expected == "JPEG"
@@ -34,8 +41,15 @@ def _fit_static_image(image: Image.Image, target_size: tuple[int, int], expected
     scale = min(width / image.width, height / image.height)
     fitted_width = max(1, round(image.width * scale))
     fitted_height = max(1, round(image.height * scale))
-    if image.size != (fitted_width, fitted_height):
-        image = image.resize((fitted_width, fitted_height), Image.Resampling.LANCZOS)
+    fitted_size = (fitted_width, fitted_height)
+    if upscale and scale > 1:
+        # All HTTP workers share this read-only inode within the running gateway.
+        # The kernel releases the inference slot even if a timed-out worker is killed.
+        with open(__file__, "rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            image = super_resolution.upscale_to_fit(image, fitted_size)
+    elif image.size != fitted_size:
+        image = image.resize(fitted_size, Image.Resampling.LANCZOS)
     if image.size == target_size and not flatten:
         return image
 
@@ -48,7 +62,7 @@ def _fit_static_image(image: Image.Image, target_size: tuple[int, int], expected
     return canvas
 
 
-def checked_image(encoded: str, output_format: str, *, convert_static: bool = False,
+def checked_image(encoded: str, output_format: str, *, convert_static: bool = False, upscale: bool = False,
                   target_size: tuple[int, int] | None = None,
                   frame_count: int | None = None, frame_duration_ms: int | None = None) -> str:
     """Validate images and optionally convert or resize static output."""
@@ -95,8 +109,8 @@ def checked_image(encoded: str, output_format: str, *, convert_static: bool = Fa
             return encoded
         image.seek(0)
         converted = io.BytesIO()
-        if target_size is not None:
-            image = _fit_static_image(image, target_size, expected)
+        if target_size is not None or upscale:
+            image = _fit_static_image(image, target_size, expected, upscale)
         if expected == "JPEG" and image.mode != "RGB":
             image = image.convert("RGB")
         image.save(converted, format=expected)

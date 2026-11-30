@@ -21,6 +21,7 @@ class Proof:
     workspace_id: str
     remaining: int
     reset: str | None
+    total: int | None = None
 
 
 def _new_backend(access_token, work):
@@ -57,8 +58,11 @@ def parse_proof(me, account, init):
     now = time.time()
     reset = reset_at._parse(quotas[0].get("reset_after"), now)
     reset = managed.timestamp(reset) if reset is not None and math.isfinite(reset) and reset <= now + 7 * 86400 else None
+    total = quotas[0].get("total")
+    if not managed.safe_int(total, quotas[0]["remaining"]):
+        total = None
     return Proof(me["id"].strip(), me["email"].strip(), account["account_id"].strip(),
-                 quotas[0]["remaining"], reset)
+                 quotas[0]["remaining"], reset, total)
 
 
 def refresh_if_due(work):

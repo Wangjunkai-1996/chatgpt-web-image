@@ -30,6 +30,12 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except Exception:
+    except Exception as exc:
+        from cgimg.http_image_output import InvalidImageOutput
+        from cgimg.super_resolution import SuperResolutionError
+        if isinstance(exc, InvalidImageOutput):
+            print("invalid_image")
+        elif isinstance(exc, SuperResolutionError):
+            print("upscale_failed")
         # No upstream body, prompt or credentials are emitted on a failed job.
         sys.exit(1)

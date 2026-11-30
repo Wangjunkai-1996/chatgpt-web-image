@@ -1,4 +1,4 @@
-"""Offline contracts for exact model names on both ChatGPT web requests."""
+"""Offline contracts for ChatGPT web model and aspect settings."""
 import base64
 import io
 from types import SimpleNamespace
@@ -9,7 +9,8 @@ import pytest
 from PIL import Image
 
 from cgimg import http_generate as adapter, http_managed as managed, http_upstream as upstream
-from cgimg.http_api import ImageRequest
+from cgimg.engine import generate as engine
+from cgimg.http_api import ImageEditRequest, ImageRequest
 from cgimg.http_leases import LeaseBusy
 from services.config import config
 from services.openai_backend_api import ChatRequirements, OpenAIBackendAPI
@@ -159,3 +160,39 @@ def test_model_scope_restored_after_failure_or_generator_close(monkeypatch, prev
         assert MODEL_KEY not in config.data
     else:
         assert config.data[MODEL_KEY] == previous
+
+
+@pytest.mark.parametrize(("size", "aspect"), [("3:4", "3:4"), ("320x130", "16:9")])
+def test_aspect_on_image_submit(monkeypatch, tmp_path, backend, size, aspect):
+    encoded = image_result().data[0]["b64_json"]
+    backend.resolve_conversation_image_urls = lambda *args, **kwargs: ["synthetic-image"]
+    backend.download_image_bytes = lambda _urls: [base64.b64decode(encoded)]
+    monkeypatch.setattr(adapter.conversation, "save_image_bytes", lambda *_: "")
+
+    def outputs(request):
+        return adapter.conversation.stream_image_outputs(backend, request)
+
+    original_post = backend.session.post
+    if size == "3:4":
+        monkeypatch.setattr(engine, "stream_image_outputs_with_pool", outputs)
+        assert engine.generate_image("Draw", aspect=size, enhance=False, out_dir=str(tmp_path))
+    else:
+        monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", outputs)
+        backend._upload_image = lambda *_: dict(file_id="file-ref", mime_type="image/png",
+                                                file_name="ref.png", width=4, height=4, file_size=100)
+        payload = ImageEditRequest(prompt="Draw", size=size, reference_images=("data:image/png;base64," + encoded,))
+        assert adapter.generate_images(payload)
+    assert backend.session.post == original_post
+    assert [urlsplit(url).path for _, url, _ in backend.session.calls] == [PREPARE, SUBMIT]
+    prepare, submit = [options["json"] for _, _, options in backend.session.calls]
+    assert "image_generation_settings" not in prepare["partial_query"].get("metadata", {})
+    message = submit["messages"][0]
+    assert message["metadata"]["image_generation_settings"] == {"aspect_ratio": aspect, "image_count": 1}
+    assert message["metadata"]["system_hints"] == ["picture_v2"]
+    expected_prompt = adapter.conversation.prompt_with_global_system(
+        adapter.conversation.build_image_prompt("Draw", size=None))
+    assert prepare["partial_query"]["content"]["parts"] == [expected_prompt]
+    assert message["content"]["parts"][-1] == expected_prompt
+    if size == "320x130":
+        assert message["metadata"]["attachments"][0]["id"] == "file-ref"
+        assert message["content"]["parts"][0]["mime_type"] == "image/png"

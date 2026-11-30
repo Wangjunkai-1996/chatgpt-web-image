@@ -14,6 +14,7 @@ from __future__ import annotations
 import cgimg._vendor_path  # noqa: F401  (side effect: _vendor on sys.path + auth-key env)
 from cgimg.auth import tokens  # noqa: E402
 from cgimg.auth.pool import AccountPool  # noqa: E402
+from cgimg.engine.image_aspect import install_web_image_aspect  # noqa: E402
 
 from services.account_service import set_pool_provider  # noqa: E402
 from services.config import config as _vendor_config  # noqa: E402
@@ -47,6 +48,7 @@ set_pool_provider(
     refresh=lambda token: get_pool().refresh_token(token),
     remove=lambda token: get_pool().disable_token(token),
 )
+install_web_image_aspect()
 
 # Force sequential generation (decision #7): the unlocked pool singleton must not
 # be raced by the engine's parallel n>1 branch. Runtime patch, no _vendor edit.

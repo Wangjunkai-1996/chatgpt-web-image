@@ -12,7 +12,8 @@ import time
 from cgimg.auth import reset_at
 from cgimg.http_accounts import account_aliases, cooldown_account, load_dispatch_accounts
 from cgimg.http_leases import busy_aliases, claim_account, release_account
-from cgimg import http_managed
+from cgimg import http_managed, http_managed_usage
+from cgimg.super_resolution import SuperResolutionError
 
 _processes = {}
 _process_lock = threading.Lock()
@@ -33,6 +34,7 @@ def run_managed(work, payload=None, timeout=240):
     if work.purpose != "generate":
         args.append("--maintenance")
     uncertain = False
+    failure = "worker_failed"
     try:
         # Registration and cancellation are ordered. Check after registration so a
         # pause racing with process creation still stops the just-started worker.
@@ -48,23 +50,37 @@ def run_managed(work, payload=None, timeout=240):
             process.kill()
             process.communicate()
             uncertain = True
+            failure = "worker_timeout"
             raise RuntimeError("Managed worker deadline exceeded") from None
         if process.returncode:
+            if process.returncode < 0:
+                failure = "worker_interrupted"
+            elif stdout.strip() == "invalid_image":
+                failure = "invalid_image"
             uncertain = process.returncode < 0 or http_managed.may_have_submitted(work)
+            if stdout.strip() == "upscale_failed":
+                failure = "upscale_failed"
+                raise SuperResolutionError("Local AI upscaling failed")
             raise RuntimeError("Managed worker failed")
         if work.purpose != "generate":
             return None
         if not http_managed.can_finish(work):
+            failure = "lease_revoked"
             raise RuntimeError("Managed worker lease was revoked")
+        failure = "no_image"
         result = json.loads(stdout)["data"]
         if not result or not isinstance(result[0].get("b64_json"), str):
             raise RuntimeError("Managed worker returned no image")
+        failure = None
         return result[:1]
     finally:
         with _process_lock:
             _processes.pop((work.account_id, work.lease_id), None)
-        if not uncertain:
-            http_managed.release(work)
+        try:
+            http_managed_usage.finish(work, failure)
+        finally:
+            if not uncertain:
+                http_managed.release(work)
 
 
 class CapacityError(RuntimeError):
@@ -97,6 +113,8 @@ def run_image(account_id, payload):
         if not uncertain:
             release_account(account_id, lease)
     if result.returncode:
+        if result.stdout.strip() == "upscale_failed":
+            raise SuperResolutionError("Local AI upscaling failed")
         raise RuntimeError("image worker failed")
     data = json.loads(result.stdout)["data"]
     if not data or not isinstance(data[0].get("b64_json"), str):
@@ -113,6 +131,7 @@ class Dispatcher:
         self._run = run_image
         self._load = load_accounts
         self._lock = threading.Lock()
+        self._upscale_lock = threading.Lock()
         self._active = {}
         self._last_used = {}
         self._executor = ThreadPoolExecutor(max_workers=max_concurrency)
@@ -162,10 +181,21 @@ class Dispatcher:
                 self._active.pop(identifier, None)
 
     def generate(self, payload):
+        if not payload.upscale:
+            return self._generate(payload)
+        # Multiple CPU inference processes can exceed the container's memory limit.
+        if not self._upscale_lock.acquire(blocking=False):
+            raise CapacityError("Local AI upscaling is busy")
+        try:
+            return self._generate(payload)
+        finally:
+            self._upscale_lock.release()
+
+    def _generate(self, payload):
         data = []
         while len(data) < payload.n:
             try:
-                identifiers = self._reserve(payload.n - len(data))
+                identifiers = self._reserve(1 if payload.upscale else payload.n - len(data))
             except CapacityError:
                 if data:
                     return data
@@ -194,6 +224,10 @@ class Dispatcher:
                     if not images:
                         failed = True
                     data.extend(images[:1])
+                except SuperResolutionError:
+                    if not data:
+                        raise
+                    return data
                 except Exception:
                     failed = True
             if failed:

@@ -6,7 +6,7 @@ import random
 import time
 import uuid
 
-from cgimg import http_accounts as store
+from cgimg import http_accounts as store, http_managed_usage as usage
 from cgimg.http_managed_lease import _locked_work
 from cgimg.http_managed_schema import (L, TERMINAL_ENDPOINTS, _clear_quota, _duplicates, _epoch,
                                      _wipe, safe_int, timestamp)
@@ -17,10 +17,10 @@ def _checked(m):
     m["failures"] = 0
 
 
-def _quota(m, remaining, reset):
+def _quota(m, remaining, reset, total):
     _checked(m)
-    m.update(quota_remaining=remaining, quota_reset_at=reset,
-             state="ready" if remaining else "quota_wait")
+    usage.observe_quota(m, remaining, reset, total)
+    m["state"] = "ready" if remaining else "quota_wait"
     now = time.time()
     next_check = now + random.uniform(5.5 * 3600, 6.5 * 3600)
     if not remaining:
@@ -65,7 +65,7 @@ def complete_validation(work, proof):
             m.update(active_revision=work.accepted_revision, credential_revision=next_revision,
                      email=proof.email, web_user_id=proof.user_id, workspace_id=proof.workspace_id,
                      plan_type="free", observation=None)
-            _quota(m, proof.remaining, proof.reset)
+            _quota(m, proof.remaining, proof.reset, proof.total)
         m.pop("pending")
         row.pop(L)
         store._save_all(rows)
@@ -84,14 +84,16 @@ def complete_maintenance(work, proof):
         else:
             if m["observation"] and m["observation"]["kind"] in {"rate_limit", "transient", "integration_error"}:
                 m["observation"] = None
-            _quota(m, proof.remaining, proof.reset)
+            _quota(m, proof.remaining, proof.reset, proof.total)
         store._save_all(rows)
 
 
 def generated(work):
     with store._locked():
-        rows, _, m, _ = _locked_work(work)
-        if m["state"] in {"ready", "draining"}:
+        rows, _, m, lease = _locked_work(work)
+        if m["state"] in {"ready", "draining"} and not lease.get("usage_debited"):
+            lease["usage_debited"] = True
+            usage.advance(m)
             m["quota_remaining"] = max((m["quota_remaining"] or 0) - 1, 0)
             if m["quota_remaining"] == 0 and m["state"] == "ready":
                 m["state"] = "quota_wait"
@@ -118,6 +120,7 @@ def record_issue(work, issue):
         return
     with store._locked():
         rows, row, m, _ = _locked_work(work)
+        usage.note_issue(row.get(L), issue)
         if m["state"] in {"reauth_required", "review_required"}:
             return
         if work.purpose == "validate":
@@ -131,6 +134,7 @@ def record_issue(work, issue):
         elif (issue.kind == "official_terminal" and issue.personal and issue.endpoint in TERMINAL_ENDPOINTS
                 and m["web_user_id"] and m["workspace_id"] and m["plan_type"] == "free"):
             _observe(m, work, issue, m["web_user_id"])
+            usage.settle(m, row.get(L), "lease_revoked")
             _wipe(row)
             _clear_quota(m)
             m.pop("pending", None)

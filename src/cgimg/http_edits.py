@@ -152,6 +152,8 @@ def _validated_request(form, request_type):
                 value = int(value)
             elif name == "stream" and value == "false":
                 value = False
+            elif name == "upscale" and value in ("true", "false"):
+                value = value == "true"
             fields[name] = value
     fields = {name: value for name, value in fields.items() if name not in _NOOP_FIELDS}
     return request_type.model_validate({**fields, "reference_images": tuple(references)})

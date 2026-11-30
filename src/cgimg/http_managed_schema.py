@@ -166,7 +166,9 @@ TERMINAL_ENDPOINTS = {"web_me", "web_accounts"}
 
 
 def receipt(item):
+    from cgimg import http_managed_usage as usage
     result = {key: item[key] for key in RECEIPT_FIELDS}
+    result.update(usage.receipt(item))
     if result["observation"] is not None:
         result["observation"] = {key: item["observation"].get(key) for key in OBSERVATION_FIELDS}
     return result
@@ -178,7 +180,9 @@ def _wipe(row):
 
 
 def _clear_quota(m):
-    m.update(quota_remaining=None, quota_reset_at=None, next_check_at=None)
+    from cgimg import http_managed_usage as usage
+    usage.observe_quota(m, None, None, None)
+    m["next_check_at"] = None
 
 
 def _duplicates(rows, row, identity):

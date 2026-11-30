@@ -21,6 +21,7 @@ from cgimg import http_dispatch, http_management_api
 from cgimg.http_maintenance import Maintenance
 from cgimg.http_image_models import ImageModel, IMPLEMENTED_WEB_MODELS, MAX_GIF_FRAMES, MAX_GIF_PIXELS
 from cgimg.sizes import resolve_size
+from cgimg.super_resolution import SuperResolutionError
 
 
 class ImageRequest(BaseModel):
@@ -33,6 +34,10 @@ class ImageRequest(BaseModel):
     response_format: Literal["b64_json"] = "b64_json"
     stream: Literal[False] = False
     output_format: Literal["png", "jpeg", "webp", "gif"] = "png"
+    upscale: bool | None = Field(default=None, strict=True, description=(
+        "For static images, automatically upscale when an explicit WxH needs a larger image. "
+        "Pass false to disable AI upscaling, or true to also double the native image without a WxH."
+    ))
     frame_count: int | None = Field(default=None, ge=2, le=MAX_GIF_FRAMES, strict=True)
     frame_duration_ms: int | None = Field(default=None, ge=10, le=655350, multiple_of=10, strict=True)
     user: str | None = Field(default=None, max_length=256)
@@ -40,6 +45,8 @@ class ImageRequest(BaseModel):
     @model_validator(mode="after")
     def valid_animation(self) -> Self:
         if self.output_format == "gif":
+            if self.upscale:
+                raise ValueError("upscale requires static image output")
             if self.model not in ("gpt-image-2.6-flare", "gpt-image-2.6-sunburst"):
                 raise ValueError("GIF output requires a GPT Image 2.6 model")
             width, height = map(int, resolve_size(self.size).split("x"))
@@ -155,6 +162,8 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
         except CapacityError:
             raise failure(429, "server_busy", "Image workers or eligible accounts are busy.",
                           **{"Retry-After": "10"}) from None
+        except SuperResolutionError:
+            raise failure(503, "upscale_failed", "Local AI upscaling failed. Check the gateway model and runtime.") from None
         except Exception:
             # Upstream exceptions can contain tokens, account names or prompts.
             raise failure(502, "image_generation_failed",

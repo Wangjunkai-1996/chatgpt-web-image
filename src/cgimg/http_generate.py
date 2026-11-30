@@ -11,6 +11,7 @@ from cgimg.http_image_output import InvalidImageOutput, checked_image
 from cgimg.http_image_models import IMPLEMENTED_WEB_MODELS
 from cgimg.http_web_gif import use_gif_results
 from cgimg.http_web_edit import use_edit_uploads
+from cgimg import super_resolution
 from cgimg.sizes import resolve_size
 from services.protocol import conversation
 from services.protocol.conversation import ConversationRequest, stream_image_outputs_with_pool
@@ -22,6 +23,8 @@ logging.getLogger("chatgpt2api").disabled = True
 def generate_images(payload, work=None) -> list[dict[str, str]]:
     if payload.model not in IMPLEMENTED_WEB_MODELS:
         raise ValueError("unsupported web image model")
+    if payload.upscale:
+        super_resolution.ensure_upscale_ready()
     # Keep the vendor's picture route; the requested model is sent unchanged on
     # both web requests by the existing driver override. Legacy Image 2 keeps its
     # configured driver. Each HTTP job owns its process and restores these hooks.
@@ -50,6 +53,7 @@ def _generate_images(payload, work=None):
     if payload.output_format != "gif" and "x" in payload.size.lower():
         width, height = map(int, size.split("x"))
         target_size = (width, height)
+    upscale = target_size is not None if payload.upscale is None else payload.upscale
     request = ConversationRequest(model="gpt-image-2", prompt=_web_prompt(payload),
                                   images=list(getattr(payload, "reference_images", ())),
                                   size=size, n=payload.n,
@@ -76,9 +80,11 @@ def _generate_images(payload, work=None):
                     continue
                 try:
                     checked = checked_image(encoded, payload.output_format, convert_static=True,
-                                            target_size=target_size,
+                                            target_size=target_size, upscale=upscale,
                                             frame_count=payload.frame_count,
                                             frame_duration_ms=payload.frame_duration_ms)
+                except super_resolution.SuperResolutionError:
+                    raise
                 except Exception:
                     raise InvalidImageOutput("invalid upstream image output") from None
                 data.append({"b64_json": checked})
@@ -87,7 +93,7 @@ def _generate_images(payload, work=None):
                         from cgimg import http_managed
                         http_managed.generated(work)
                     return data
-    except InvalidImageOutput:
+    except (InvalidImageOutput, super_resolution.SuperResolutionError):
         raise
     except Exception:
         # Preserve already generated images if the account runs out mid-request.

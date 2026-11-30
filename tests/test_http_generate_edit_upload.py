@@ -90,7 +90,7 @@ def test_input_only_sse_ids_cannot_skip_polling(monkeypatch):
     polls = []
 
     def poll(conversation_id, _timeout, files, sediments):
-        polls.append((conversation_id, files, sediments))
+        polls.append((conversation_id, files.copy(), sediments.copy()))
         return ["output"], []
 
     client._poll_image_results = poll

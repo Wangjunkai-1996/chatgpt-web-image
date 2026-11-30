@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import time
 import uuid
 
-from cgimg import http_accounts as store, http_leases as leases
+from cgimg import http_accounts as store, http_leases as leases, http_managed_usage as usage
 from cgimg.http_managed_schema import CREDENTIAL_FIELDS, L, M, _binding_aliases, _epoch, nonblank, safe_int
 
 
@@ -35,9 +35,14 @@ def _claimable(rows, row, purpose, now):
 
 
 def _claim(row, purpose, duration, now):
+    expired = row.get(L)
+    if expired:
+        usage.settle(row[M], expired, "worker_interrupted", ended_at=expired["expires"])
     lease_id = uuid.uuid4().hex
     row[L] = {"id": lease_id, "expires": now + duration, "purpose": purpose, "possibly_submitted": False}
     m = row[M]
+    if purpose == "generate":
+        usage.begin(m, row[L], now)
     if purpose == "validate":
         m["state"] = "pending_validation"
     return _work(row, lease_id)
