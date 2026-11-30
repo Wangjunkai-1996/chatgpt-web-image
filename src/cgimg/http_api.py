@@ -20,6 +20,7 @@ from cgimg.http_edits import MAX_REFERENCE_IMAGES, read_edit_request, validate_r
 from cgimg import http_dispatch, http_management_api
 from cgimg.http_maintenance import Maintenance
 from cgimg.http_image_models import ImageModel, IMPLEMENTED_WEB_MODELS, MAX_GIF_FRAMES, MAX_GIF_PIXELS
+from cgimg.http_image_validation import ImageOptionError, ImageQuality, invalid_image_fields
 from cgimg.sizes import resolve_size
 from cgimg.super_resolution import SuperResolutionError
 
@@ -30,7 +31,7 @@ class ImageRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=32000)
     n: int = Field(default=1, ge=1, le=4, strict=True)
     size: str = "1:1"
-    quality: Literal["auto", "low", "medium", "high"] = "auto"
+    quality: ImageQuality = "auto"
     response_format: Literal["b64_json"] = "b64_json"
     stream: Literal[False] = False
     output_format: Literal["png", "jpeg", "webp", "gif"] = "png"
@@ -46,14 +47,15 @@ class ImageRequest(BaseModel):
     def valid_animation(self) -> Self:
         if self.output_format == "gif":
             if self.upscale:
-                raise ValueError("upscale requires static image output")
+                raise ImageOptionError("upscale", "Field 'upscale' requires static image output.")
             if self.model not in ("gpt-image-2.6-flare", "gpt-image-2.6-sunburst"):
-                raise ValueError("GIF output requires a GPT Image 2.6 model")
+                raise ImageOptionError("output_format", "GIF output_format requires a GPT Image 2.6 model.")
             width, height = map(int, resolve_size(self.size).split("x"))
             if self.frame_count is not None and width * height * self.frame_count > MAX_GIF_PIXELS:
-                raise ValueError("requested animation exceeds the local worker pixel limit")
+                raise ImageOptionError("frame_count", "Reduce frame_count or size to fit the animation pixel limit.")
         elif self.frame_count is not None or self.frame_duration_ms is not None:
-            raise ValueError("frame parameters require GIF output")
+            field = "frame_count" if self.frame_count is not None else "frame_duration_ms"
+            raise ImageOptionError(field, f"Field '{field}' requires GIF output.")
         return self
 
     @field_validator("prompt")
@@ -123,17 +125,12 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
         detail = exc.detail if isinstance(exc.detail, dict) else {
             "code": "http_error", "message": str(exc.detail)}
         kind = "server_error" if exc.status_code >= 500 else "invalid_request_error"
-        return JSONResponse({"error": {**detail, "type": kind, "param": None}},
+        return JSONResponse({"error": {"param": None, **detail, "type": kind}},
                             status_code=exc.status_code, headers=exc.headers)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, exc: RequestValidationError):
-        # Validation errors can include input (prompt or credentials); omit it.
-        fields = sorted({str(e["loc"][-1]) for e in exc.errors()})
-        return JSONResponse({"error": {"code": "invalid_request",
-                            "type": "invalid_request_error", "param": None,
-                            "message": "Unsupported or invalid fields: " + ", ".join(fields)}},
-                            status_code=400)
+        return await http_error(request, invalid_image_fields(exc.errors(), ImageRequest.model_fields))
 
     @app.get("/healthz")
     async def health():

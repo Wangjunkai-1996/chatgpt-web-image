@@ -27,7 +27,9 @@ ssh deploy-host.example 'cd /opt/chatgpt-web-image && sudo cat secrets/api-key'
 
 HTTP 支持 `GET /v1/models`、`POST /v1/images/generations` 和 `POST /v1/images/edits`，需要 Bearer Key。
 生成参数：`prompt`、`n=1..4`、`size=auto/比例/WxH`、
-`quality=auto/low/medium/high`；响应为 `b64_json`，`stream=false`。
+`quality` 支持 `auto`、`low`、`medium`、`high`。所有型号的生成和编辑都接受别名
+`standard`（按 `auto` 处理）和 `max`（按 `high` 处理）。
+`response_format` 可省略或传 `b64_json`，从 `data[].b64_json` 读取图片。`stream=false`。
 `output_format` 默认 `png`，也支持 `jpeg`、`webp`。
 2.6 还支持 `output_format=gif`，返回真实多帧 GIF 原件。
 
