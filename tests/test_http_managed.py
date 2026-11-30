@@ -142,6 +142,109 @@ def test_typed_401_only_for_authenticated_first_party():
     assert (issue["source_endpoint"], issue["managed_revision"], issue["credential_revision"]) == ("web_me", 1, 1)
 
 
+@pytest.mark.parametrize("response,expected", [
+    (404, "upstream_http_error"), (ConnectionResetError(), "upstream_connection_error"),
+    (TimeoutError(), "upstream_timeout"), (RuntimeError(), "upstream_transport_error"),
+])
+def test_failed_upload_preserves_cause_and_compatible_observation(monkeypatch, response, expected):
+    from cgimg import http_diagnostics as diag
+
+    _, identifier = ready()
+    work = managed.claim_generation(identifier, 90)
+    client = backend(response)
+    stages, reports = [], []
+    monkeypatch.setattr(diag, "enter", lambda _, stage: stages.append(stage))
+    monkeypatch.setattr(diag, "capture", lambda _, exc, **fields: reports.append((exc, fields)))
+    if isinstance(response, Exception):
+        def fail(*args, **kwargs):
+            raise response
+        client.session.request = fail
+    upstream.install_hooks(client, work)
+    with pytest.raises(Exception):
+        client.session.request("POST", "https://chatgpt.com/backend-api/files")
+    assert stages == ["upload"]
+    assert reports[0][1] == {"code": expected, "status": 404 if response == 404 else None}
+    if isinstance(response, Exception):
+        assert reports[0][0] is response
+    row = receipt()
+    assert row["state"] == "quota_wait"
+    assert (row["observation"]["code"] if row["observation"] else None) == (
+        "upstream_timeout" if expected == "upstream_timeout" else None)
+
+
+def test_optional_cleanup_after_generation_cannot_replace_the_image_failure():
+    from cgimg import http_diagnostics as diag, http_managed_usage as usage
+    _, identifier = ready()
+    work = managed.claim_generation(identifier, 90)
+    diag.enter(work, "stream")
+    diag.capture(work, RuntimeError("fixture"), code="upstream_stream_error")
+    client = upstream.install_hooks(backend(401), work)
+    with pytest.raises(managed.UpstreamIssue):
+        client.session.request("PATCH", "https://chatgpt.com/backend-api/conversation/fixture")
+    usage.finish(work, "worker_failed")
+    row = receipt()
+    assert row["state"] == "reauth_required"
+    assert row["observation"]["code"] == "upstream_401"
+    fault = row["recent_usage"][-1]["diagnostic"]
+    assert (fault["stage"], fault["code"]) == ("stream", "upstream_stream_error")
+
+
+@pytest.mark.parametrize("response,code", [(404, "upstream_403"), (ConnectionError(), "upstream_timeout")])
+def test_validation_keeps_existing_observation_contract(response, code):
+    receive(command())
+    work = managed.claim_maintenance()
+    client = backend(response)
+    if isinstance(response, Exception):
+        def fail(*args, **kwargs):
+            raise response
+        client.session.request = fail
+    upstream.install_hooks(client, work)
+    with pytest.raises(Exception):
+        client.session.request("GET", "https://chatgpt.com/backend-api/me")
+    row = receipt()
+    assert row["observation"]["code"] == code
+    assert row["state"] == "pending_validation" and row["next_check_at"] > row["checked_at"]
+
+
+@pytest.mark.parametrize("failure,expected_stage,expected_code", [
+    ("stream_timeout", "stream", "upstream_timeout"), ("poll_timeout", "poll", "upstream_timeout"),
+    ("signed_download", "download", "upstream_http_error"), ("unknown", "stream", "worker_failed"),
+])
+def test_generation_fault_survives_optional_probe(monkeypatch, failure, expected_stage, expected_code):
+    from services.openai_backend_api import ImagePollTimeoutError, ImageStreamHardTimeoutError
+    from services.protocol import conversation
+    from utils.helper import UpstreamHTTPError
+    _, identifier = ready()
+    work = managed.claim_generation(identifier, 90)
+    client = backend(200)
+    client.close = lambda: None
+    monkeypatch.setattr(upstream, "_new_backend", lambda *_: client)
+
+    def outputs(api, request):
+        api.progress_callback("generating")
+        try:
+            raise ConnectionError("ignored optional probe")
+        except ConnectionError:
+            pass
+        if failure == "signed_download":
+            request.progress_callback("receiving_image")
+            raise UpstreamHTTPError("image_download", 404, "private untrusted body")
+        if failure == "poll_timeout":
+            raise ImagePollTimeoutError()
+        if failure == "stream_timeout":
+            raise ImageStreamHardTimeoutError()
+        raise LookupError("private untrusted body")
+
+    monkeypatch.setattr(conversation, "stream_image_outputs", outputs)
+    with pytest.raises((RuntimeError, LookupError)):
+        list(upstream.outputs(work, conversation.ConversationRequest()))
+    fault = work.diagnostic_fault
+    assert (fault["stage"], fault["code"]) == (expected_stage, expected_code)
+    assert fault.get("http_status") == (404 if failure == "signed_download" else None)
+    assert fault["frames"][-1][1] == "outputs"
+    assert "private" not in json.dumps(fault)
+
+
 def test_submission_attempt_is_persisted_and_unique_per_lease():
     _, account_id = ready()
     work = managed.claim_generation(account_id, 90)

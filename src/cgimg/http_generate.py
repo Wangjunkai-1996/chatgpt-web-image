@@ -11,7 +11,7 @@ from cgimg.http_image_output import InvalidImageOutput, checked_image
 from cgimg.http_image_models import IMPLEMENTED_WEB_MODELS
 from cgimg.http_web_gif import use_gif_results
 from cgimg.http_web_edit import use_edit_uploads
-from cgimg import super_resolution
+from cgimg import http_diagnostics as diag, super_resolution
 from cgimg.sizes import resolve_size
 from services.protocol import conversation
 from services.protocol.conversation import ConversationRequest, stream_image_outputs_with_pool
@@ -21,10 +21,15 @@ logging.getLogger("chatgpt2api").disabled = True
 
 
 def generate_images(payload, work=None) -> list[dict[str, str]]:
+    diag.enter(work, "process")
     if payload.model not in IMPLEMENTED_WEB_MODELS:
         raise ValueError("unsupported web image model")
     if payload.upscale:
-        super_resolution.ensure_upscale_ready()
+        try:
+            super_resolution.ensure_upscale_ready()
+        except super_resolution.SuperResolutionError as exc:
+            diag.capture(work, exc, code="upscale_failed")
+            raise
     # Keep the vendor's picture route; the requested model is sent unchanged on
     # both web requests by the existing driver override. Legacy Image 2 keeps its
     # configured driver. Each HTTP job owns its process and restores these hooks.
@@ -78,14 +83,21 @@ def _generate_images(payload, work=None):
                 encoded = item.get("b64_json")
                 if not encoded:
                     continue
+                diag.enter(work, "process")
                 try:
                     checked = checked_image(encoded, payload.output_format, convert_static=True,
                                             target_size=target_size, upscale=upscale,
                                             frame_count=payload.frame_count,
                                             frame_duration_ms=payload.frame_duration_ms)
-                except super_resolution.SuperResolutionError:
+                except super_resolution.SuperResolutionError as exc:
+                    diag.capture(work, exc, code="upscale_failed")
                     raise
-                except Exception:
+                except Exception as exc:
+                    # PIL also uses OSError without an errno for malformed data.
+                    invalid = (isinstance(exc, (ValueError, SyntaxError, EOFError))
+                               or isinstance(exc, OSError) and exc.errno is None)
+                    code = "invalid_image" if invalid else "local_processing_error"
+                    diag.capture(work, exc, code=code)
                     raise InvalidImageOutput("invalid upstream image output") from None
                 data.append({"b64_json": checked})
                 if len(data) >= payload.n:

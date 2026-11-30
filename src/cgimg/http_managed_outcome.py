@@ -8,7 +8,7 @@ import uuid
 
 from cgimg import http_accounts as store, http_managed_usage as usage
 from cgimg.http_managed_lease import _locked_work
-from cgimg.http_managed_schema import (L, TERMINAL_ENDPOINTS, _clear_quota, _duplicates, _epoch,
+from cgimg.http_managed_schema import (L, OBSERVATION_CODES, TERMINAL_ENDPOINTS, _clear_quota, _duplicates, _epoch,
                                      _wipe, safe_int, timestamp)
 
 
@@ -29,6 +29,12 @@ def _quota(m, remaining, reset, total):
 
 
 def _observe(m, work, issue, observed_user=None):
+    # Unclassified transport failures still back off. Only protocol evidence
+    # goes into the account observation, which older readers validate strictly.
+    if (work.purpose == "generate" and issue.kind in {"transient", "integration_error"}
+            and issue.code not in OBSERVATION_CODES):
+        m["checked_at"] = timestamp()
+        return
     revision = work.accepted_revision if work.purpose == "validate" else work.active_revision
     o = {"id": str(uuid.uuid4()), "kind": issue.kind, "stage": issue.stage, "source_endpoint": issue.endpoint,
          "observed_web_user_id": observed_user, "http_status": issue.status, "code": issue.code,
@@ -115,12 +121,13 @@ class UpstreamIssue(Exception):
     recorded: bool = False
 
 
-def record_issue(work, issue):
+def record_issue(work, issue, *, generation_evidence=True):
     if issue.recorded:
         return
     with store._locked():
         rows, row, m, _ = _locked_work(work)
-        usage.note_issue(row.get(L), issue)
+        if generation_evidence:
+            usage.note_issue(row.get(L), issue)
         if m["state"] in {"reauth_required", "review_required"}:
             return
         if work.purpose == "validate":
@@ -134,7 +141,7 @@ def record_issue(work, issue):
         elif (issue.kind == "official_terminal" and issue.personal and issue.endpoint in TERMINAL_ENDPOINTS
                 and m["web_user_id"] and m["workspace_id"] and m["plan_type"] == "free"):
             _observe(m, work, issue, m["web_user_id"])
-            usage.settle(m, row.get(L), "lease_revoked")
+            usage.settle(m, row.get(L), "lease_revoked", work=work)
             _wipe(row)
             _clear_quota(m)
             m.pop("pending", None)

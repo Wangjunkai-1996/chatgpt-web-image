@@ -1,6 +1,8 @@
 """Offline contracts for ChatGPT web model and aspect settings."""
 import base64
+from http.client import IncompleteRead
 import io
+import json
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -86,6 +88,51 @@ def generation_work(tmp_path, monkeypatch):
     work = managed.claim_maintenance()
     managed.complete_validation(work, upstream.Proof("user", "model@example.test", "personal", 2, None))
     return managed.claim_generation(work.account_id, 90)
+
+
+@pytest.mark.parametrize("fault,stage,code,charge", [
+    ("prepare_429", "prepare", "upstream_429", "unused"),
+    ("submit_429", "generate", "upstream_429", "unknown"),
+    ("broken_stream", "stream", "upstream_stream_error", "unknown"),
+    ("download_timeout", "download", "upstream_timeout", "unknown"),
+])
+def test_real_progress_and_failure_receipt(tmp_path, monkeypatch, backend, caplog, fault, stage, code, charge):
+    from cgimg import http_managed_usage as usage
+    work = generation_work(tmp_path, monkeypatch)
+    del backend._report_progress  # Exercise the real vendor callback and streaming iterator.
+    backend.resolve_conversation_image_urls = lambda *_args, **_kwargs: ["https://files.example.test/result"]
+    backend.session.get = lambda url, **kwargs: backend.session.request("GET", url, **kwargs)
+
+    def incomplete():
+        yield b'data: {"type":"progress"}'
+        raise IncompleteRead(b"synthetic private bytes")
+
+    def request(method, url, **_kwargs):
+        response = Response()
+        if method == "GET":
+            assert fault == "download_timeout" and url == "https://files.example.test/result"
+            raise TimeoutError("synthetic private detail")
+        path = urlsplit(url).path
+        if (fault == "prepare_429" and path == PREPARE) or (fault == "submit_429" and path == SUBMIT):
+            response.status_code, response.text = 429, "{}"
+        if fault == "broken_stream" and path == SUBMIT:
+            response.iter_lines = incomplete
+        return response
+
+    backend.session.request = request
+    monkeypatch.setattr(upstream, "_new_backend", lambda _, lease: upstream.install_hooks(backend, lease))
+    with pytest.raises((managed.UpstreamIssue, IncompleteRead, TimeoutError)):
+        adapter.generate_images(ImageRequest(prompt="private request fixture"), work)
+    usage.finish(work, "worker_failed", exit_code=1)
+    row = managed.query("model-test", 1)["row"]
+    event = row["recent_usage"][-1]
+    detail = event["diagnostic"]
+    assert (event["outcome"], event["charge"], row["quota_remaining"]) == ("failure", charge, 2)
+    assert (detail["stage"], detail["code"]) == (stage, code)
+    assert event.get("http_status") == (429 if fault.endswith("_429") else None)
+    logs = [json.loads(record.getMessage()) for record in caplog.records if record.name == "cgimg.http_diagnostics"]
+    assert len(logs) == 1 and all(logs[0][key] == detail[key] for key in ("id", "stage", "code"))
+    assert logs[0]["exit_code"] == 1 and "private" not in json.dumps(logs)
 
 
 @pytest.mark.parametrize("model", MODELS)

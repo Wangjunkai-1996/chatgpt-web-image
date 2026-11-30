@@ -6,7 +6,8 @@ from email.utils import parsedate_to_datetime
 import json
 from urllib.parse import urlsplit
 
-from cgimg import http_managed as managed
+from cgimg import http_diagnostics as diag, http_managed as managed
+from cgimg.http_upstream_errors import transport_code
 
 Issue = managed.UpstreamIssue
 
@@ -125,10 +126,17 @@ def install_hooks(backend, work):
     stream = backend._stream_picture_conversation
     halted = False
 
-    def report(issue):
+    def report(issue, cause=None, *, cleanup=False):
         nonlocal halted
+        # Acceptance and maintenance still publish their existing account contract.
+        if getattr(work, "purpose", None) != "generate" and issue.code not in managed.OBSERVATION_CODES:
+            issue.code = "upstream_timeout" if issue.status is None else "upstream_403"
         # Persist before allowing the vendor to catch or suppress the exception.
-        managed.record_issue(work, issue)
+        if cleanup:
+            managed.record_issue(work, issue, generation_evidence=False)
+        else:
+            diag.capture(work, issue if cause is None else cause, code=issue.code, status=issue.status)
+            managed.record_issue(work, issue)
         halted = True
 
     def guarded_request(method, url, **kwargs):
@@ -145,6 +153,16 @@ def install_hooks(backend, work):
         headers.update({key.lower(): value for key, value in (kwargs.get("headers") or {}).items()})
         expected = "Bearer " + backend.access_token
         trusted = endpoint and headers.get("authorization") == expected
+        # Optional conversation removal runs after generation and its failures
+        # can affect the account while supplying no evidence about the image.
+        cleanup = str(method).upper() == "PATCH" and endpoint == ("poll", "web_poll")
+        if trusted and not cleanup:
+            stage = endpoint[0]
+            if stage == "generate" and parsed.path != "/backend-api/f/conversation":
+                stage = "upload" if parsed.path.startswith("/backend-api/files") else "prepare"
+            elif stage == "poll" and parsed.path.endswith("/download"):
+                stage = "download"
+            diag.enter(work, stage)
         if parsed.scheme == "https" and parsed.netloc == "chatgpt.com" and (
                 parsed.path == "/backend-api/f/conversation"):
             if str(method).upper() != "POST" or not trusted:
@@ -152,9 +170,10 @@ def install_hooks(backend, work):
             managed.mark_submit(work)
         try:
             response = request(method, url, **kwargs)
-        except Exception:
+        except Exception as exc:
             if trusted:
-                report(Issue("transient", *endpoint, "upstream_timeout"))
+                report(Issue("transient", *endpoint, transport_code(exc, "upstream_transport_error")),
+                       exc, cleanup=cleanup)
             raise
         if trusted:
             status = response.status_code
@@ -163,15 +182,15 @@ def install_hooks(backend, work):
             if issue:
                 # A download failure cannot establish account revocation or deletion.
                 if endpoint[0] == "download" and issue.kind in {"auth_invalid", "official_terminal"}:
-                    issue = Issue("transient", *endpoint, "upstream_403", status)
+                    issue = Issue("transient", *endpoint, "upstream_http_error", status)
                 if kwargs.get("stream"):
                     _close_rejected_stream(response)
-                report(issue)
+                report(issue, cleanup=cleanup)
                 raise issue
             if status >= 300:
                 if kwargs.get("stream"):
                     _close_rejected_stream(response)
-                report(Issue("transient", *endpoint, "upstream_403", status))
+                report(Issue("transient", *endpoint, "upstream_http_error", status), cleanup=cleanup)
                 raise RuntimeError("Managed upstream response rejected")
         return response
 

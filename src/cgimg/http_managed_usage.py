@@ -1,15 +1,15 @@
 """Passive generation accounting within the managed account store's existing lock."""
 from datetime import UTC, datetime
 import time
+from uuid import uuid4
 
-from cgimg import http_accounts as store
+from cgimg import http_accounts as store, http_diagnostics as diag
 from cgimg.http_managed_schema import (L, M, OBSERVATION_CODES, OBSERVATION_STAGES, _epoch,
                                       safe_int)
 
 HISTORY_LIMIT = 64
 RANGE_LIMIT = 256
-LOCAL_CODES = {"worker_timeout", "worker_failed", "lease_revoked", "invalid_image",
-               "no_image", "worker_interrupted", "upscale_failed"}
+LOCAL_CODES = diag.LOCAL_CODES
 
 
 def advance(m):
@@ -44,6 +44,7 @@ def observe_quota(m, remaining, reset, total):
 def begin(m, lease, now):
     reset = m.get("quota_reset_at")
     lease["usage_pending"] = True
+    lease["diagnostic_id"] = uuid4().hex
     if reset and _epoch(reset) > now:
         lease["usage_cycle"] = reset
         total, remaining = m.get("quota_total"), m["quota_remaining"]
@@ -81,7 +82,7 @@ def _successful_images(m):
     return total + sum(e["outcome"] == "success" for e in events if e["seq"] > through)
 
 
-def settle(m, lease, code=None, *, ended_at=None):
+def settle(m, lease, code=None, *, ended_at=None, work=None, exit_code=None):
     if not lease or not lease.pop("usage_pending", False):
         return False
     now = time.time() if ended_at is None else ended_at
@@ -94,8 +95,14 @@ def settle(m, lease, code=None, *, ended_at=None):
         if "usage_slot" in lease:
             event["slot"] = lease["usage_slot"]
     if code:
-        event.update(lease.get("usage_error") or {"stage": "generate",
-                     "code": code if code in LOCAL_CODES else "worker_failed"})
+        diagnostic, status = diag.failure(lease, code, work, exit_code)
+        # Older readers validate the legacy enums and ignore the optional detail.
+        event.update(lease.get("usage_error") or {
+            "stage": diagnostic["stage"] if diagnostic["stage"] in OBSERVATION_STAGES else "generate",
+            "code": diagnostic["code"] if diagnostic["code"] in LOCAL_CODES | OBSERVATION_CODES else "worker_failed"})
+        event["diagnostic"] = diagnostic
+        if status is not None:
+            event["http_status"] = status
         if lease.get("usage_debited"):
             event["charge"] = "used"
         else:
@@ -116,7 +123,7 @@ def settle(m, lease, code=None, *, ended_at=None):
     return True
 
 
-def finish(work, code=None):
+def finish(work, code=None, *, exit_code=None):
     if work.purpose != "generate":
         return
     with store._locked():
@@ -128,7 +135,7 @@ def finish(work, code=None):
                 # A stop raced with stdout validation. Its revocation already finalized this attempt.
                 raise RuntimeError("Managed worker lease was revoked")
             return
-        if settle(row[M], lease, code):
+        if settle(row[M], lease, code, work=work, exit_code=exit_code):
             store._save_all(rows)
 
 
@@ -175,7 +182,14 @@ def receipt(m):
             raise store.StoreUnavailable("Invalid usage slots")
         previous_end = pair[1]
     fields = ("seq", "at", "outcome", "charge", "cycle_reset_at", "slot", "stage", "code", "http_status")
+    public_events = []
+    for event in events:
+        public = {key: event[key] for key in fields if key in event}
+        detail = event.get("diagnostic")
+        if event["outcome"] == "failure" and diag.valid(detail):
+            public["diagnostic"] = detail.copy()
+        public_events.append(public)
     return {"quota_total": total, "last_used_at": last, "usage_revision": revision,
             "successful_images_total": _successful_images(m),
-            "recent_usage": [{k: e[k] for k in fields if k in e} for e in events],
+            "recent_usage": public_events,
             "cycle_success_ranges": ranges}

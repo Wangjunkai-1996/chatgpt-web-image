@@ -9,6 +9,7 @@ COPY src ./src
 RUN uv sync --frozen --no-dev --no-cache \
     && mkdir -p /app/src/cgimg/_vendor/data /data/config \
     && chown -R 10030:10030 /app/src/cgimg/_vendor/data /data
+ENV CGIMG_SOURCE_REVISION=${SOURCE_REVISION}
 ENV APPDATA=/data/config PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 USER 10030:10030
 EXPOSE 8080

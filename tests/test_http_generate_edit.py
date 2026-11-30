@@ -2,6 +2,7 @@
 import base64
 import io
 import json
+import runpy
 from types import SimpleNamespace
 
 import pytest
@@ -73,3 +74,28 @@ def test_worker_rejects_empty_edit_instead_of_silently_generating(monkeypatch):
     monkeypatch.setattr(http_generate, "generate_images", lambda *_a, **_k: pytest.fail("invalid edit submitted"))
     with pytest.raises(ValueError):
         http_worker.main()
+
+
+def test_managed_worker_reports_original_exception_and_keeps_output_private(monkeypatch, capsys):
+    from cgimg import http_diagnostics, http_managed
+    captured = []
+    work = SimpleNamespace(purpose="generate")
+    error = RuntimeError("private request contents")
+
+    def fail(_request, **kwargs):
+        assert kwargs["work"] is work
+        raise error
+
+    monkeypatch.setattr(http_worker.sys, "argv", ["worker", "account-fixture", "test-lease"])
+    monkeypatch.setattr(http_worker.sys, "stdin", io.StringIO('{"prompt":"private prompt"}'))
+    monkeypatch.setattr(http_managed, "open_work", lambda *_: work)
+    monkeypatch.setattr(http_generate, "generate_images", fail)
+    monkeypatch.setattr(http_diagnostics, "capture", lambda w, exc: captured.append((w, exc)))
+    with pytest.raises(SystemExit) as stopped:
+        runpy.run_path(http_worker.__file__, run_name="__main__")
+    assert stopped.value.code == 1 and captured == [(work, error)]
+    trace = error.__traceback__
+    while trace.tb_next:
+        trace = trace.tb_next
+    assert trace.tb_frame.f_code is fail.__code__
+    assert capsys.readouterr() == ("", "")

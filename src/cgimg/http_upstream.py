@@ -1,14 +1,15 @@
 """Managed upstream account checks, rotation, and image execution."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import math
 import time
 
-from cgimg import http_managed as managed
+from cgimg import http_diagnostics as diag, http_managed as managed
 from cgimg.auth import reset_at, tokens
 from cgimg.http_upstream_transport import _safe_json, classify, install_hooks
+from cgimg.http_upstream_errors import UpstreamHTTPError, transport_code
 
 Issue = managed.UpstreamIssue
 logging.getLogger("chatgpt2api").disabled = True
@@ -71,6 +72,7 @@ def refresh_if_due(work):
     expiry = tokens._jwt_exp(token)
     if not expiry or expiry - time.time() > tokens._ACCESS_TOKEN_REFRESH_SKEW:
         return token
+    diag.enter(work, "refresh")
     try:
         response = tokens.requests.post(
             tokens._TOKEN_URL,
@@ -78,18 +80,25 @@ def refresh_if_due(work):
                      "User-Agent": tokens._UA},
             data={"grant_type": "refresh_token", "refresh_token": row["refresh_token"],
                   "client_id": tokens._CLIENT_ID}, timeout=60, allow_redirects=False)
-    except Exception:
-        issue = Issue("transient", "refresh", "web_oauth_refresh", "upstream_timeout")
+    except Exception as exc:
+        code = transport_code(exc, "upstream_transport_error") if work.purpose == "generate" else "upstream_timeout"
+        diag.capture(work, exc, code=code)
+        issue = Issue("transient", "refresh", "web_oauth_refresh", code)
         managed.record_issue(work, issue)
         raise issue from None
     data = _safe_json(response)
     issue = classify(response.status_code, data, "refresh", "web_oauth_refresh",
                      response.headers.get("Retry-After"))
     if issue:
+        diag.capture(work, issue, code=issue.code, status=issue.status)
         managed.record_issue(work, issue)
         raise issue
     if response.status_code != 200 or not managed.nonblank(data.get("access_token")):
-        issue = Issue("integration_error", "refresh", "web_oauth_refresh", "invalid_client", response.status_code)
+        code = "upstream_http_error" if response.status_code != 200 else "upstream_response_invalid"
+        if work.purpose != "generate":
+            code = "invalid_client"
+        issue = Issue("integration_error", "refresh", "web_oauth_refresh", code, response.status_code)
+        diag.capture(work, issue, code=code, status=issue.status)
         managed.record_issue(work, issue)
         raise issue
     managed.rotate(work, data)
@@ -130,8 +139,23 @@ def perform_maintenance(work):
 def outputs(work, request):
     from services.protocol import conversation
     from services.config import config
+    from services.openai_backend_api import ImagePollTimeoutError, ImageStreamHardTimeoutError
     token = refresh_if_due(work)
+    diag.enter(work, "prepare")
     backend = _new_backend(token, work)
+    stages = {"uploading": "upload", "bootstrapping": "prepare", "getting_token": "prepare",
+              "preparing_conversation": "prepare", "starting_generation": "generate",
+              "generating": "stream", "receiving_image": "download"}
+    previous_progress = request.progress_callback
+
+    def progress(step):
+        if step in stages:
+            diag.enter(work, stages[step])
+        if previous_progress:
+            previous_progress(step)
+
+    backend.progress_callback = progress
+    request = replace(request, progress_callback=progress)
     last_id = ""
     success = False
     try:
@@ -141,6 +165,13 @@ def outputs(work, request):
             yield output
     except Exception as exc:
         last_id = last_id or str(getattr(exc, "conversation_id", "") or "")
+        status = exc.status_code if isinstance(exc, UpstreamHTTPError) else None
+        stage = None
+        if isinstance(exc, ImagePollTimeoutError):
+            stage = "poll"
+        elif isinstance(exc, ImageStreamHardTimeoutError):
+            stage = "stream"
+        diag.capture(work, exc, stage=stage, code=transport_code(exc), status=status)
         raise
     finally:
         try:

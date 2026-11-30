@@ -2,6 +2,7 @@
 import json
 import subprocess
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -189,3 +190,21 @@ def test_local_upscale_error_only_claims_observed_charge(account, monkeypatch, m
     assert ("slot" in event) == (charge != "unknown")
     assert row["quota_remaining"] == remaining and row["cycle_success_ranges"] == []
     assert row["successful_images_total"] == 0
+
+
+def test_real_worker_sends_private_failure_evidence_to_parent(account, caplog):
+    from cgimg import http_dispatch
+
+    work = managed.claim_generation(account, 30)
+    payload = SimpleNamespace(model_dump_json=lambda: '{"prompt":"private-prompt", BROKEN}')
+    with pytest.raises(RuntimeError, match="Managed worker failed"):
+        http_dispatch.run_managed(work, payload, timeout=15)
+
+    event, = latest()["recent_usage"]
+    entry, = [json.loads(r.getMessage()) for r in caplog.records if r.name == "cgimg.http_diagnostics"]
+    assert entry["id"] == event["diagnostic"]["id"]
+    assert event["charge"] == "unused" and event["diagnostic"]["code"] == "worker_protocol_error"
+    assert entry["exception"] == "JSONDecodeError" and entry["exit_code"] == 1
+    assert any(file == "http_worker.py" and func == "_generate" for file, func, _ in entry["frames"])
+    for private in ("private-prompt", "BROKEN", "secret-token", work.lease_id):
+        assert private not in caplog.text and private not in json.dumps(event)

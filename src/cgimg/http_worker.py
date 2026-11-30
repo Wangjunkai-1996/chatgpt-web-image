@@ -1,29 +1,51 @@
 """One isolated image job. Only the selected account is visible to its pool."""
 import json
 import sys
+from types import SimpleNamespace
 
 from cgimg.http_accounts import bind_account, seed_pool_hint
 
 
 def main():
-    work = None
     if len(sys.argv) >= 3:
-        from cgimg import http_managed, http_upstream
-        work = http_managed.open_work(sys.argv[1], sys.argv[2])
-        if len(sys.argv) == 4 and sys.argv[3] == "--maintenance":
-            http_upstream.perform_maintenance(work)
-            return
-    else:
-        bind_account(sys.argv[1])
+        from cgimg import http_diagnostics as diag
+        work = None
+        try:
+            from cgimg import http_managed
+            work = http_managed.open_work(sys.argv[1], sys.argv[2])
+            diag.attach(work)
+            if len(sys.argv) == 4 and sys.argv[3] == "--maintenance":
+                from cgimg import http_upstream
+                return http_upstream.perform_maintenance(work)
+            return _generate(work)
+        except Exception as exc:
+            if work is not None:
+                diag.capture(work, exc)
+            elif len(sys.argv) == 3:
+                startup = SimpleNamespace(purpose="generate")
+                diag.attach(startup)
+                diag.capture(startup, exc, code="worker_start_failed")
+            raise
+    bind_account(sys.argv[1])
+    _generate(None)
+
+
+def _generate(work):
     from cgimg.http_api import ImageEditRequest, ImageRequest
     from cgimg.http_generate import generate_images
     if work is None:
         seed_pool_hint()
-    raw = json.load(sys.stdin)
-    request_type = ImageEditRequest if isinstance(raw, dict) and "reference_images" in raw else ImageRequest
-    payload = request_type.model_validate(raw)
-    if payload.n != 1:
-        raise ValueError("a worker handles exactly one image")
+    try:
+        raw = json.load(sys.stdin)
+        request_type = ImageEditRequest if isinstance(raw, dict) and "reference_images" in raw else ImageRequest
+        payload = request_type.model_validate(raw)
+        if payload.n != 1:
+            raise ValueError("a worker handles exactly one image")
+    except ValueError as exc:
+        if work is not None:
+            from cgimg import http_diagnostics as diag
+            diag.capture(work, exc, code="worker_protocol_error")
+        raise
     print(json.dumps({"data": generate_images(payload, work=work)}))
 
 

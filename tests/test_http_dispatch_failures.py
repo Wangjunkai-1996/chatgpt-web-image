@@ -77,3 +77,50 @@ def test_worker_lease_is_retained_only_for_uncertain_exit(monkeypatch, outcome):
         assert events[2:] == [("cooldown", "account-id", 900)]
     else:
         assert events[2:] == [("release", "account-id", "lease-for-this-attempt")]
+
+
+@pytest.mark.parametrize("mode,expected,exit_code,captured", [
+    ("spawn", "worker_start_failed", None, FileNotFoundError),
+    ("timeout", "worker_timeout", -9, http_dispatch.subprocess.TimeoutExpired),
+    ("signal", "worker_interrupted", -15, None),
+    ("child", "worker_failed", 1, None),
+    ("bad_json", "worker_protocol_error", 0, ValueError),
+    ("bad_shape", "worker_protocol_error", 0, ValueError),
+    ("empty", "no_image", 0, RuntimeError),
+])
+def test_managed_dispatch_keeps_exit_evidence_and_captures_parent_errors(
+        monkeypatch, mode, expected, exit_code, captured):
+    work = SimpleNamespace(purpose="generate", account_id="test", lease_id="lease")
+    errors, settlements = [], []
+
+    class Worker:
+        def __init__(self, *args, **kwargs):
+            assert kwargs["stderr"] == http_dispatch.subprocess.DEVNULL
+            if mode == "spawn":
+                raise FileNotFoundError("worker")
+            self.returncode = None
+
+        def communicate(self, *_args, timeout=None):
+            if mode == "timeout" and timeout is not None:
+                raise http_dispatch.subprocess.TimeoutExpired("worker", timeout)
+            self.returncode = exit_code
+            return {"bad_shape": '{"data":{}}', "empty": '{"data":[]}'}.get(mode, "invalid"), ""
+
+        def kill(self):
+            self.returncode = -9
+
+    monkeypatch.setattr(http_dispatch.subprocess, "Popen", Worker)
+    monkeypatch.setattr(http_dispatch.http_managed, "can_finish", lambda _: True)
+    monkeypatch.setattr(http_dispatch.http_managed, "may_have_submitted", lambda _: False)
+    monkeypatch.setattr(http_dispatch.http_managed, "release", lambda _: None)
+    monkeypatch.setattr(http_dispatch.diag, "capture", lambda _, exc, *, code: errors.append((code, exc)))
+    monkeypatch.setattr(http_dispatch.http_managed_usage, "finish",
+                        lambda _, code, *, exit_code: settlements.append((code, exit_code)))
+    with pytest.raises((RuntimeError, ValueError, FileNotFoundError)):
+        http_dispatch.run_managed(work)
+    assert settlements == [(expected, exit_code)]
+    if captured is None:
+        assert not errors
+    else:
+        (code, exc), = errors
+        assert code == expected and isinstance(exc, captured)

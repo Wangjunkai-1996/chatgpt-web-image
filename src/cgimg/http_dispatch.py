@@ -12,7 +12,7 @@ import time
 from cgimg.auth import reset_at
 from cgimg.http_accounts import account_aliases, cooldown_account, load_dispatch_accounts
 from cgimg.http_leases import busy_aliases, claim_account, release_account
-from cgimg import http_managed, http_managed_usage
+from cgimg import http_diagnostics as diag, http_managed, http_managed_usage
 from cgimg.super_resolution import SuperResolutionError
 
 _processes = {}
@@ -30,34 +30,44 @@ def cancel_managed(account_id, lease_id):
 
 
 def run_managed(work, payload=None, timeout=240):
+    with diag.channel(work) as channel_args:
+        return _run_managed(work, payload, timeout, channel_args)
+
+
+def _run_managed(work, payload, timeout, channel_args):
     args = [sys.executable, "-m", "cgimg.http_worker", work.account_id, work.lease_id]
     if work.purpose != "generate":
         args.append("--maintenance")
     uncertain = False
-    failure = "worker_failed"
+    failure = "worker_start_failed"
+    exit_code = None
     try:
         # Registration and cancellation are ordered. Check after registration so a
         # pause racing with process creation still stops the just-started worker.
         with _process_lock:
             process = subprocess.Popen(args, stdin=subprocess.PIPE, text=True,
-                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **channel_args)
             _processes[(work.account_id, work.lease_id)] = process
+        failure = "worker_failed"
         if not http_managed.can_finish(work):
             process.terminate()
         try:
             stdout, _ = process.communicate(payload.model_dump_json() if payload else "", timeout=timeout)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.communicate()
+        except subprocess.TimeoutExpired as exc:
             uncertain = True
             failure = "worker_timeout"
+            process.kill()
+            process.communicate()
+            exit_code = process.returncode
+            diag.capture(work, exc, code=failure)
             raise RuntimeError("Managed worker deadline exceeded") from None
-        if process.returncode:
-            if process.returncode < 0:
+        exit_code = process.returncode
+        if exit_code:
+            if exit_code < 0:
                 failure = "worker_interrupted"
             elif stdout.strip() == "invalid_image":
                 failure = "invalid_image"
-            uncertain = process.returncode < 0 or http_managed.may_have_submitted(work)
+            uncertain = exit_code < 0 or http_managed.may_have_submitted(work)
             if stdout.strip() == "upscale_failed":
                 failure = "upscale_failed"
                 raise SuperResolutionError("Local AI upscaling failed")
@@ -67,17 +77,26 @@ def run_managed(work, payload=None, timeout=240):
         if not http_managed.can_finish(work):
             failure = "lease_revoked"
             raise RuntimeError("Managed worker lease was revoked")
-        failure = "no_image"
+        failure = "worker_protocol_error"
         result = json.loads(stdout)["data"]
+        if not isinstance(result, list) or (result and not isinstance(result[0], dict)):
+            raise ValueError("Invalid managed worker result")
+        failure = "no_image"
         if not result or not isinstance(result[0].get("b64_json"), str):
             raise RuntimeError("Managed worker returned no image")
         failure = None
         return result[:1]
+    except Exception as exc:
+        # A child that exited with an error has already had the chance to record
+        # its actual exception. A dispatcher traceback would obscure its origin.
+        if not exit_code and failure != "worker_timeout":
+            diag.capture(work, exc, code=failure)
+        raise
     finally:
         with _process_lock:
             _processes.pop((work.account_id, work.lease_id), None)
         try:
-            http_managed_usage.finish(work, failure)
+            http_managed_usage.finish(work, failure, exit_code=exit_code)
         finally:
             if not uncertain:
                 http_managed.release(work)

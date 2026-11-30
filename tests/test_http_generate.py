@@ -86,6 +86,11 @@ def test_generation_and_edit_return_exact_explicit_size(monkeypatch, edit):
         assert request.images == ([reference] if edit else [])
         yield result(encoded_image(size=(1448, 1086)))
 
+    def upscale(image, fitted_size):
+        assert image.size == (1448, 1086) and fitted_size == (2048, 1536)
+        return image.resize(fitted_size)
+
+    monkeypatch.setattr(adapter.super_resolution, "upscale_to_fit", upscale)
     monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", outputs)
     data = adapter.generate_images(payload)
     assert_png(data[0], (2048, 1536))
@@ -142,6 +147,25 @@ def test_corrupt_images_are_rejected(monkeypatch, encoded):
     with pytest.raises(Exception):
         adapter.generate_images(ImageRequest(prompt="Draw"))
     assert adapter.image_thinking.current() is None
+
+
+@pytest.mark.parametrize("fault,code", [(ValueError(), "invalid_image"), (OSError(), "invalid_image"),
+                                       (PermissionError(13, "test"), "local_processing_error"),
+                                       (RuntimeError(), "local_processing_error")])
+def test_managed_image_validation_keeps_original_exception(monkeypatch, fault, code):
+    from cgimg import http_diagnostics as diag, http_upstream
+    work = object()
+    captured = []
+    monkeypatch.setattr(diag, "enter", lambda *args: None)
+    monkeypatch.setattr(diag, "capture", lambda lease, exc, **kw: captured.append((lease, exc, kw["code"])))
+    monkeypatch.setattr(http_upstream, "outputs", lambda *_: iter([result("opaque")]))
+    def invalid(*args, **kwargs):
+        raise fault
+    monkeypatch.setattr(adapter, "checked_image", invalid)
+    with pytest.raises(adapter.InvalidImageOutput):
+        adapter.generate_images(ImageRequest(prompt="Draw"), work)
+    assert captured == [(work, fault, code)]
+    assert fault.__traceback__ is not None
 
 
 def test_base64_transport_does_not_save_unused_url_copies(monkeypatch):
