@@ -23,16 +23,18 @@ class InvalidImageOutput(ValueError):
 def _fit_static_image(image: Image.Image, target_size: tuple[int, int] | None,
                       expected: str, upscale: bool, trace=None) -> Image.Image:
     ImageOps.exif_transpose(image, in_place=True)
+    transparent = ("A" in image.getbands() or "transparency" in image.info
+                   or image.palette is not None and image.palette.mode == "RGBA")
+    flatten = transparent and expected == "JPEG"
     if target_size is None:
-        target_size = (image.width * 2, image.height * 2)
+        if not upscale and not flatten:
+            return image
+        target_size = (image.width * 2, image.height * 2) if upscale else image.size
     width, height = target_size
     if min(width, height) < 1 or width * height > MAX_IMAGE_PIXELS:
         if upscale:
             raise super_resolution.SuperResolutionError("Upscaled image exceeds adapter pixel limit")
         raise ValueError("target image exceeds adapter pixel limit")
-    transparent = ("A" in image.getbands() or "transparency" in image.info
-                   or image.palette is not None and image.palette.mode == "RGBA")
-    flatten = transparent and expected == "JPEG"
     if image.size == target_size and image.mode in ("RGB", "RGBA") and not flatten:
         return image
 
@@ -114,9 +116,8 @@ def checked_image(encoded: str, output_format: str, *, convert_static: bool = Fa
             return encoded
         image.seek(0)
         converted = io.BytesIO()
-        if target_size is not None or upscale:
-            image = _fit_static_image(image, target_size, expected, upscale, trace)
-        if expected == "JPEG" and image.mode != "RGB":
+        image = _fit_static_image(image, target_size, expected, upscale, trace)
+        if image.mode == "CMYK" or (expected == "JPEG" and image.mode != "RGB"):
             image = image.convert("RGB")
         with diag.measure(trace, "encode"):
             image.save(converted, format=expected)

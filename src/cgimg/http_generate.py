@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import logging
+import sys
 import time
 
 import cgimg._vendor_path  # noqa: F401
@@ -128,8 +129,8 @@ def _generate_images(payload, work, trace):
     except (InvalidImageOutput, super_resolution.SuperResolutionError):
         raise
     except Exception as exc:
-        # Preserve already generated images if the account runs out mid-request.
-        if not data:
+        # Legacy batches keep completed images; managed accounting must succeed.
+        if not data or work is not None:
             if work is None:
                 diag.capture(trace, exc)
             raise
@@ -137,7 +138,14 @@ def _generate_images(payload, work, trace):
         conversation.format_image_result = format_image_result
         image_thinking.set_thinking("auto")
         if stream is not None and hasattr(stream, "close"):
-            stream.close()
+            pending_error = sys.exception()
+            try:
+                stream.close()
+            except Exception:
+                if not data and pending_error is None:
+                    raise
+                # Cleanup must preserve validated output and the original failure.
+                logging.getLogger(__name__).warning("image_stream_cleanup_failed")
     if not data:
         reason = no_image_reason(trace, saw_message=saw_message, saw_result=saw_result)
         diag.capture(trace, None, code="no_image", terminal_reason=reason)

@@ -91,16 +91,38 @@ def test_resize_fits_and_centers_without_distortion(fmt):
             assert alpha.getpixel((16, 16)) == 128
 
 
-def test_resize_applies_exif_orientation_before_fitting():
+@pytest.mark.parametrize("fmt,target", [("png", (6, 12)), ("jpeg", None)])
+def test_static_output_applies_exif_orientation(fmt, target):
     image = Image.new("RGB", (12, 6), "black")
     image.getexif()[274] = 6
     buffer = io.BytesIO()
     image.save(buffer, format="JPEG", exif=image.getexif())
-    result = check(buffer.getvalue(), "png", convert_static=True, target_size=(6, 12))
+    result = check(buffer.getvalue(), fmt, convert_static=True, target_size=target)
     with Image.open(io.BytesIO(base64.b64decode(result))) as image:
         assert image.size == (6, 12)
         assert image.getextrema() == ((0, 0), (0, 0), (0, 0))
         assert image.getexif().get(274, 1) == 1
+
+
+def test_native_size_jpeg_composites_alpha_on_white():
+    source = Image.new("RGBA", (32, 16), (0, 0, 0, 0))
+    source.paste((0, 0, 0, 128), (16, 0, 32, 16))
+    buffer = io.BytesIO()
+    source.save(buffer, format="PNG")
+    result = check(buffer.getvalue(), "jpeg", convert_static=True)
+    with Image.open(io.BytesIO(base64.b64decode(result))) as image:
+        assert image.size == source.size
+        assert image.getpixel((8, 8)) == (255, 255, 255)
+        assert image.getpixel((24, 8)) == (127, 127, 127)
+
+
+def test_native_cmyk_jpeg_converts_to_default_png():
+    buffer = io.BytesIO()
+    Image.new("CMYK", (12, 6), (0, 255, 255, 0)).save(buffer, format="JPEG")
+    result = check(buffer.getvalue(), "png", convert_static=True)
+    with Image.open(io.BytesIO(base64.b64decode(result))) as image:
+        assert (image.format, image.mode, image.size) == ("PNG", "RGB", (12, 6))
+        assert image.getpixel((0, 0)) == (255, 0, 0)
 
 
 def test_target_has_its_own_pixel_limit(monkeypatch):

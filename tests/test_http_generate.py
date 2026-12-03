@@ -235,19 +235,73 @@ def test_base64_transport_only_decodes_during_validation(monkeypatch):
     assert_png(data[0])
 
 
-def test_formatter_is_restored_when_stream_close_fails(monkeypatch):
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("valid", [False, True])
+def test_stream_cleanup_preserves_validated_result_and_original_error(monkeypatch, tmp_path, caplog,
+                                                                      managed, valid):
+    from cgimg import http_managed, http_managed_usage, http_upstream
+    from tests.test_http_web_models import generation_work
+
     original_formatter = adapter.conversation.format_image_result
+    work = generation_work(tmp_path, monkeypatch) if managed else None
 
     def outputs(_request):
+        if work is not None:
+            http_managed.mark_submit(work)
+        try:
+            yield result(encoded_image() if valid else "not-valid-base64!")
+        finally:
+            raise RuntimeError("private cleanup details")
+
+    monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", outputs)
+    monkeypatch.setattr(http_upstream, "outputs", lambda _work, request: outputs(request))
+    if valid:
+        data = adapter.generate_images(ImageRequest(prompt="Draw"), work)
+        assert len(data) == 1
+        assert_png(data[0])
+    else:
+        with pytest.raises(adapter.InvalidImageOutput):
+            adapter.generate_images(ImageRequest(prompt="Draw"), work)
+    if work is not None:
+        http_managed_usage.finish(work, None if valid else "invalid_image")
+        row = http_managed.query("model-test", 1)["row"]
+        event, = row["recent_usage"]
+        assert (event["outcome"], event["charge"]) == (
+            ("success", "used") if valid else ("failure", "unknown"))
+    assert adapter.conversation.format_image_result is original_formatter
+    assert adapter.image_thinking.current() is None
+    assert "image_stream_cleanup_failed" in caplog.text
+    assert "private cleanup details" not in caplog.text
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_managed_accounting_failure_cannot_become_success(monkeypatch, tmp_path, cleanup_fails):
+    from cgimg import http_accounts, http_managed, http_managed_usage, http_upstream
+    from tests.test_http_web_models import generation_work
+
+    work = generation_work(tmp_path, monkeypatch)
+    http_managed.mark_submit(work)
+
+    def outputs(_work, _request):
         try:
             yield result(encoded_image())
         finally:
-            raise RuntimeError("local stream cleanup failed")
+            if cleanup_fails:
+                raise RuntimeError("private cleanup details")
 
-    monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", outputs)
-    with pytest.raises(RuntimeError, match="local stream cleanup failed"):
-        adapter.generate_images(ImageRequest(prompt="Draw"))
-    assert adapter.conversation.format_image_result is original_formatter
+    def unavailable(_rows):
+        raise http_accounts.StoreUnavailable("private storage details")
+
+    monkeypatch.setattr(http_upstream, "outputs", outputs)
+    with monkeypatch.context() as storage_fault:
+        storage_fault.setattr(http_accounts, "_save_all", unavailable)
+        with pytest.raises(http_accounts.StoreUnavailable):
+            adapter.generate_images(ImageRequest(prompt="Draw"), work)
+    http_managed_usage.finish(work, "worker_failed", exit_code=1)
+    row = http_managed.query("model-test", 1)["row"]
+    event, = row["recent_usage"]
+    assert row["quota_remaining"] == 2
+    assert (event["outcome"], event["charge"]) == ("failure", "unknown")
 
 
 @pytest.mark.parametrize("managed", [False, True])

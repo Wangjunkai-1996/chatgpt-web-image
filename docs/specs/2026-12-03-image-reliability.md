@@ -48,6 +48,6 @@
 实现后的定向验收入口如下，覆盖协议、调度、租约、扣减和错误处理。
 
 ```sh
-uv run --no-sync pytest -q tests/test_http_api.py tests/test_http_edits.py tests/test_http_dispatch.py tests/test_http_dispatch_failures.py tests/test_http_generate.py tests/test_http_upscale.py tests/test_http_image_output.py tests/test_http_image_poll.py tests/test_http_managed.py tests/test_http_managed_usage.py tests/test_http_admission_diagnostics.py tests/test_http_image_trace.py tests/test_vendor_contract.py
+uv run --no-sync pytest -q tests/test_http_api.py tests/test_http_edits.py tests/test_http_dispatch.py tests/test_http_dispatch_failures.py tests/test_http_generate.py tests/test_http_upscale.py tests/test_http_image_output.py tests/test_http_image_poll.py tests/test_http_image_poll_retry.py tests/test_http_managed.py tests/test_http_managed_usage.py tests/test_http_admission_diagnostics.py tests/test_http_image_trace.py tests/test_http_diagnostics.py tests/test_vendor_contract.py
 git diff --check
 ```

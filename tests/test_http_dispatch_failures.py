@@ -1,13 +1,18 @@
 """Partial submission and uncertain worker-exit handling, without real processes."""
 from concurrent.futures import Future
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from cgimg import http_dispatch
+from cgimg.http_accounts import StoreUnavailable
 from cgimg.http_api import ImageRequest
 from cgimg.http_dispatch import Dispatcher
 from cgimg.super_resolution import SuperResolutionError
+from tests.test_http_api import HEADERS, IMAGE, api, post
+from tests.test_http_dispatch import accounts
+from tests.test_http_edits import post as edit
 
 
 @pytest.mark.parametrize("results, expected", [
@@ -16,10 +21,8 @@ from cgimg.super_resolution import SuperResolutionError
     ([RuntimeError("worker failed"), SuperResolutionError("upscale failed")], SuperResolutionError),
 ])
 def test_batch_settles_started_workers_before_return(monkeypatch, results, expected):
-    rows = [{"_cgimg_http_id": str(i), "user_id": f"test-{i}",
-             "access_token": f"token-{i}"} for i in range(2)]
     completed = []
-    dispatcher = Dispatcher(max_concurrency=2, load_accounts=lambda: rows)
+    dispatcher = Dispatcher(max_concurrency=2, load_accounts=lambda: accounts(2))
 
     def run(account_id, payload):
         assert payload.allow_ai_upscale and payload.n == 1
@@ -59,8 +62,7 @@ def test_batch_settles_started_workers_before_return(monkeypatch, results, expec
 
 
 def test_partial_executor_submission_keeps_completed_image_and_releases_slots(monkeypatch):
-    rows = [{"_cgimg_http_id": str(i), "user_id": f"user-{i}",
-             "access_token": f"token-{i}"} for i in range(3)]
+    rows = accounts(3)
     calls = []
 
     def run(account_id, payload):
@@ -88,6 +90,27 @@ def test_partial_executor_submission_keeps_completed_image_and_releases_slots(mo
         assert dispatcher.active_count == 0
     finally:
         dispatcher.close()
+
+
+@pytest.mark.parametrize("editing", [False, True])
+@pytest.mark.parametrize("completed,failure", [
+    (0, StoreUnavailable()), (1, StoreUnavailable()),
+    (1, [accounts(2)[1], {"_cgimg_http_id": "bad", "access_token": "bad-token", "restore_at": 10**400}]),
+])
+def test_reservation_failure_preserves_completed_images(api, request, editing, completed, failure):
+    app, client = api
+    load = Mock(side_effect=[accounts(1)] * completed + [failure])
+    run = Mock(return_value=[IMAGE])
+    dispatcher = Dispatcher(run_image=run, load_accounts=load)
+    request.addfinalizer(dispatcher.close)
+    app.state.generate = dispatcher.generate
+    response = edit(client, fields={"n": 3}, headers=HEADERS) if editing else post(client, n=3)
+    if completed:
+        assert response.status_code == 200 and response.json()["data"] == [IMAGE]
+    else:
+        assert response.status_code == 502 and response.json()["error"]["code"] == "image_generation_failed"
+    assert run.call_count == completed and load.call_count == 1 + completed
+    assert dispatcher.active_count == 0
 
 
 @pytest.mark.parametrize("outcome", ["timeout", "signal", "success", "error"])

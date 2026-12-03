@@ -208,7 +208,7 @@ class Dispatcher:
             accounts = sorted(self._load(), key=lambda a: self._last_used.get(a["_cgimg_http_id"], 0))
             used = set().union(*self._active.values()) if self._active else set()
             used.update(busy_aliases(accounts, now))
-            chosen = []
+            chosen = {}
             excluded = Counter()
             for account in accounts:
                 aliases = account_aliases(account)
@@ -231,10 +231,8 @@ class Dispatcher:
                     excluded["refresh_cooldown"] += 1
                     continue
                 identifier = account["_cgimg_http_id"]
-                self._active[identifier] = aliases
-                self._last_used[identifier] = time.monotonic()
+                chosen[identifier] = aliases
                 used.update(aliases)
-                chosen.append(identifier)
                 if len(chosen) == slots:
                     break
             if not chosen:
@@ -242,7 +240,11 @@ class Dispatcher:
                                     sampled_at=now, active_workers=len(self._active), max_workers=self.max_concurrency,
                                     candidate_rows=len(accounts), eligible_rows=0, excluded_rows=dict(excluded),
                                     positive_quota_rows=sum(positive_quota_hint(account) for account in accounts))
-            return chosen
+            # Publish reservations only after every selected row has been checked.
+            for identifier in chosen:
+                self._last_used[identifier] = time.monotonic()
+            self._active.update(chosen)
+            return list(chosen)
 
     def _execute(self, identifier, payload):
         try:
@@ -267,7 +269,8 @@ class Dispatcher:
         while len(data) < payload.n:
             try:
                 identifiers = self._reserve(1 if payload.explicit_upscale else payload.n - len(data))
-            except CapacityError:
+            except Exception:
+                # A later admission failure cannot undo an earlier worker's result.
                 if data:
                     return data
                 raise
