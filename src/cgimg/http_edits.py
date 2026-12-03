@@ -130,11 +130,13 @@ async def read_edit_request(request, request_type):
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "multipart/form-data":
         raise HTTPException(400, {"code": "invalid_request", "message": "Image edits require multipart/form-data."})
 
+    bytes_read = 0
+
     async def bounded_stream():
-        total = 0
+        nonlocal bytes_read
         async for chunk in request.stream():
-            total += len(chunk)
-            if total > MAX_MULTIPART_BYTES:
+            bytes_read += len(chunk)
+            if bytes_read > MAX_MULTIPART_BYTES:
                 raise _TooLarge("multipart request exceeds byte limit")
             yield chunk
 
@@ -162,6 +164,7 @@ async def read_edit_request(request, request_type):
     except OSError:
         raise HTTPException(503, {"code": "upload_storage_unavailable", "message": "Reference upload storage is unavailable."}) from None
     finally:
+        request.state.image_upload_bytes = bytes_read
         # Starlette closes these on MultiPartException only; also close on decode
         # errors, disconnects, cancellation, malformed parser data and success.
         for file in parser._files_to_close_on_error:

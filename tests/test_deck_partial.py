@@ -1,6 +1,21 @@
 """Phase 05: partial deck on quota exhaustion (decks + branding)."""
-import cgimg.engine.decks as decks
 import pytest
+
+from cgimg import server
+from cgimg.engine import decks
+
+
+@pytest.mark.parametrize("tool, args", [
+    (server.generate_slide_deck, (["Slide"],)),
+    (server.branded_deck, ("missing-logo.png", ["Slide"])),
+    (server.styled_deck, ("missing-ref.png", ["Slide"])),
+])
+@pytest.mark.parametrize("aspect", ["2048x1024", "4:3"])
+def test_deck_rejects_unsupported_pptx_aspect_before_image_work(tool, args, aspect, tmp_path):
+    out = tmp_path / "must-not-exist"
+    with pytest.raises(ValueError, match="unsupported ppt aspect"):
+        tool(*args, aspect=aspect, out_dir=str(out))
+    assert not out.exists()
 
 
 def _fake_png(path):

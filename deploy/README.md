@@ -29,6 +29,7 @@ HTTP 支持 `GET /v1/models`、`POST /v1/images/generations` 和 `POST /v1/image
 生成参数：`prompt`、`n=1..4`、`size=auto/比例/WxH`、
 `quality` 支持 `auto`、`low`、`medium`、`high`。所有型号的生成和编辑都接受别名
 `standard`（按 `auto` 处理）和 `max`（按 `high` 处理）。
+`quality` 通过提示词表达画质偏好。HTTP 生图推理等级沿用 `auto`，静态输出画布由 `size` 决定。
 `response_format` 可省略或传 `b64_json`，从 `data[].b64_json` 读取图片。`stream=false`。
 `output_format` 默认 `png`，也支持 `jpeg`、`webp`。
 2.6 还支持 `output_format=gif`，返回真实多帧 GIF 原件。
@@ -58,17 +59,43 @@ GIF 请求：
 和时长，不满足时返回 502，不把静态图拼成动画。适配器本地限制为 2–64 帧、
 每帧至多 20MP、累计至多 160MP、图像文件至多 64MiB；这些不是上游额度说明。
 GIF 输出校验会验证完整帧数据，保留原始动画字节、循环和帧时长，拒绝静态或截断结果。
-文生图与编辑共用尺寸处理。静态图指定 `WxH` 时，网关按比例缩放到目标范围，
+文生图与编辑都通过网页消息的 `image_generation_settings.aspect_ratio` 指定构图比例。
+可选 `1:1`、`3:4`、`4:3`、`9:16`、`16:9`。自定义 `WxH` 取最接近的比例；
+默认尺寸和 `auto` 使用 `1:1`。静态图指定 `WxH` 时，网关按比例缩放到目标范围，
 必要时居中补边，返回精确像素尺寸。原生细节取决于网页返回的图片。
 自动尺寸、比例选项和 GIF 由网页流程决定输出尺寸。
+
+静态文生图和参考图编辑指定 `WxH` 后，网关会根据网页实际返回的图片判断是否做 AI 超分。
+例如 `{"prompt":"A red bicycle","size":"3840x2160"}` 请求横版 4K，
+`2160x3840` 请求竖版 4K。内容需要等比放大时使用 Real-ESRGAN，然后交付精确尺寸；
+内容已够大时直接适配画布。仅需补边时也会保留原有细节。
+省略尺寸、使用 `auto` 或仅指定比例时，默认交付网页原生尺寸。
+显式 `upscale=true` 可将没有目标像素尺寸的静态图宽高各放大 2 倍；
+`upscale=false` 可为单次请求关闭 AI 超分。编辑请求用同名 multipart 表单字段。
+GIF 保留原始动画，显式请求 GIF 超分返回 400。网关串行执行本地模型推理。
+
 参考图编辑使用 `multipart/form-data`，传入 `model`、`prompt` 及 1–8 个 `image` 或
 `image[]` 文件，按上传顺序交给网页绘图工具。参考图支持静态 PNG、JPEG 和 WebP，
 单图上限 32 MiB，合计上限 64 MiB。编辑与生成均返回 `data[].b64_json`。
+
+在提示词中按上传顺序给每张参考图分配用途。以下请求让绘图工具保留第一张图的商品，
+并借用第二张图的色彩和光影。
+
+```sh
+curl "$IMAGE_API_BASE/v1/images/edits" \
+  -H "Authorization: Bearer $IMAGE_API_KEY" \
+  -F 'model=gpt-image-2' \
+  -F 'prompt=图 1 为商品主体，图 2 仅提供色彩和光影。请生成一张商品海报。' \
+  -F 'image[]=@product.png' \
+  -F 'image[]=@lighting.png'
+```
+
 不支持遮罩、远程参考图 URL、URL 输出、流式输出、文字接口或异步 `/images/batches`。
 未知参数返回 400；执行槽或可用账号全忙时返回 429。可以并发提交单张请求；
 `n=4` 也会拆成单张任务，在有足够空闲账号时并行处理。
 多张请求中断时返回已经成功生成的图片，以实际 `data` 数组长度为准。
-不编造 token usage。保留上游项目自身重试逻辑；适配器不额外重试。
+不编造 token usage。托管任务提交后，查询同一任务结果遇到符合条件的瞬时故障时，
+适配器在原截止时间内最多补查一次。生图提交保持一次，429 继续遵循原有处理规则。
 
 ### AUTH 托管交付（可选）
 

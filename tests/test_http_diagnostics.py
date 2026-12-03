@@ -57,6 +57,28 @@ def test_early_settlement_reaches_parent_log_once(caplog, monkeypatch):
     assert record["code"] == "account_deactivated" and record["http_status"] == 401
 
 
+def test_worker_timings_and_retry_share_diagnostic_channel(caplog, monkeypatch):
+    parent = SimpleNamespace(purpose="generate", image_route="edit", image_format="png",
+                             image_upscale="auto", image_outcome="success", image_lease="released",
+                             sub2api_request_id="70f719c3-f06d-4f60-b06d-4f69c9c670fc")
+    with caplog.at_level("INFO", logger="uvicorn.error"), diag.channel(parent) as args:
+        child = SimpleNamespace(purpose="generate")
+        monkeypatch.setenv(diag._FD_ENV, args["env"][diag._FD_ENV])
+        monkeypatch.setenv(diag.REQUEST_ID_ENV, parent.sub2api_request_id)
+        diag.attach(child)
+        diag.poll_retry(child, "upstream_5xx", 502)
+        diag.timing(child, "upscale_wait", 0.025)
+        diag.timing(child, "upscale", 0.1)
+        diag.timing(child, "upscale", 0.05)
+        diag.timing(parent, "worker", 2)
+
+    retry, timing = [json.loads(record.getMessage()) for record in caplog.records]
+    assert retry["event"] == "image_poll_retry" and retry["http_status"] == 502
+    assert timing["event"] == "image_worker_timing" and timing["outcome"] == "success"
+    assert timing["sub2api_request_id"] == retry["sub2api_request_id"] == parent.sub2api_request_id
+    assert timing["timing_ms"] == {"upscale_wait": 25, "upscale": 150, "worker": 2000}
+
+
 def test_diagnostics_io_failure_allows_worker_and_accounting(monkeypatch):
     def unavailable(*args, **kwargs):
         raise OSError("private path")

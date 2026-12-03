@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator,
 from cgimg.http_accounts import load_dispatch_accounts
 from cgimg.http_dispatch import CapacityError, Dispatcher
 from cgimg.http_edits import MAX_REFERENCE_IMAGES, read_edit_request, validate_reference_sources
-from cgimg import http_dispatch, http_management_api
+from cgimg import http_diagnostics as diag, http_dispatch, http_management_api
 from cgimg.http_maintenance import Maintenance
 from cgimg.http_image_models import ImageModel, IMPLEMENTED_WEB_MODELS, MAX_GIF_FRAMES, MAX_GIF_PIXELS
 from cgimg.http_image_trace import REQUEST_ID_HEADER, request_id
@@ -25,6 +25,7 @@ from cgimg.http_image_validation import ImageOptionError, ImageQuality, invalid_
 from cgimg.sizes import resolve_size
 from cgimg.super_resolution import SuperResolutionError
 
+_IMAGE_FAILURE = "Image generation failed before an image was returned. The upstream result is unknown."
 
 class ImageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -44,6 +45,21 @@ class ImageRequest(BaseModel):
     frame_count: int | None = Field(default=None, ge=2, le=MAX_GIF_FRAMES, strict=True)
     frame_duration_ms: int | None = Field(default=None, ge=10, le=655350, multiple_of=10, strict=True)
     user: str | None = Field(default=None, max_length=256)
+
+    @property
+    def explicit_upscale(self) -> bool:
+        return self.upscale is True
+
+    @property
+    def target_size(self) -> tuple[int, int] | None:
+        if self.output_format == "gif" or "x" not in self.size.lower():
+            return None
+        width, height = map(int, resolve_size(self.size).split("x"))
+        return width, height
+
+    @property
+    def allow_ai_upscale(self) -> bool:
+        return self.explicit_upscale or (self.upscale is None and self.target_size is not None)
 
     @model_validator(mode="after")
     def valid_animation(self) -> Self:
@@ -167,10 +183,9 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
             raise failure(503, "upscale_failed", "Local AI upscaling failed. Check the gateway model and runtime.") from None
         except Exception:
             # Upstream exceptions can contain tokens, account names or prompts.
-            raise failure(502, "image_generation_failed",
-                          "Image generation failed; check account access and quota.") from None
+            raise failure(502, "image_generation_failed", _IMAGE_FAILURE) from None
         if not data:
-            raise failure(502, "image_generation_failed", "No image was returned.")
+            raise failure(502, "image_generation_failed", _IMAGE_FAILURE)
         # Encode image base64 in this worker thread, keeping the event loop free.
         return JSONResponse({"created": int(time.time()), "data": data[:payload.n]})
 
@@ -183,10 +198,15 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
                           max_workers=max_concurrency).log_rejection(request.headers.get(REQUEST_ID_HEADER))
             raise failure(429, "server_busy", "Reference upload validation is busy.",
                           **{"Retry-After": "10"}) from None
+        started = time.monotonic()
+        reference_count = 0
         try:
             payload = await read_edit_request(request, ImageEditRequest)
+            reference_count = len(payload.reference_images)
         finally:
             edit_uploads.release()
+            diag.edit_upload_timing(request.headers.get(REQUEST_ID_HEADER), started, reference_count,
+                                    getattr(request.state, "image_upload_bytes", 0))
         return await anyio.to_thread.run_sync(generate, payload, request)
 
     if management:

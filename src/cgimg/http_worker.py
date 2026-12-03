@@ -1,9 +1,11 @@
 """One isolated image job. Only the selected account is visible to its pool."""
 import json
+import os
 import sys
 from types import SimpleNamespace
 
 from cgimg.http_accounts import bind_account, seed_pool_hint
+from cgimg.http_image_trace import WORKER_DEADLINE_ENV
 
 
 def main():
@@ -17,6 +19,9 @@ def main():
             if len(sys.argv) == 4 and sys.argv[3] == "--maintenance":
                 from cgimg import http_upstream
                 return http_upstream.perform_maintenance(work)
+            deadline = os.environ.get(WORKER_DEADLINE_ENV)
+            if deadline is not None:
+                work.deadline = float(deadline)
             return _generate(work)
         except Exception as exc:
             if work is not None:
@@ -27,26 +32,33 @@ def main():
                 diag.capture(startup, exc, code="worker_start_failed")
             raise
     bind_account(sys.argv[1])
-    _generate(None)
+    from cgimg import http_diagnostics as diag
+    trace = SimpleNamespace(purpose="generate")
+    diag.attach(trace)
+    _generate(None, trace=trace)
 
 
-def _generate(work):
+def _generate(work, *, trace=None):
+    from cgimg import http_diagnostics as diag
     from cgimg.http_api import ImageEditRequest, ImageRequest
     from cgimg.http_generate import generate_images
     if work is None:
         seed_pool_hint()
     try:
-        raw = json.load(sys.stdin)
-        request_type = ImageEditRequest if isinstance(raw, dict) and "reference_images" in raw else ImageRequest
-        payload = request_type.model_validate(raw)
+        with diag.measure(work if work is not None else trace, "worker_io"):
+            raw = json.load(sys.stdin)
+            request_type = ImageEditRequest if isinstance(raw, dict) and "reference_images" in raw else ImageRequest
+            payload = request_type.model_validate(raw)
         if payload.n != 1:
             raise ValueError("a worker handles exactly one image")
     except ValueError as exc:
         if work is not None:
-            from cgimg import http_diagnostics as diag
             diag.capture(work, exc, code="worker_protocol_error")
         raise
-    print(json.dumps({"data": generate_images(payload, work=work)}))
+    options = {"trace": trace} if trace is not None else {}
+    data = generate_images(payload, work=work, **options)
+    with diag.measure(work if work is not None else trace, "worker_io"):
+        print(json.dumps({"data": data}))
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 import logging
 import math
+import re
 import time
 
 from cgimg import http_diagnostics as diag, http_managed as managed
@@ -145,6 +146,22 @@ def outputs(work, request):
     token = refresh_if_due(work)
     diag.enter(work, "prepare")
     backend = _new_backend(token, work)
+    if (deadline := getattr(work, "deadline", None)) is not None:
+        poll = backend._poll_image_results
+
+        def poll_result(conversation_id, timeout_secs=120.0, *args, **kwargs):
+            if not isinstance(conversation_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", conversation_id):
+                return poll(conversation_id, timeout_secs, *args, **kwargs)
+            work.result_poll = (
+                f"https://chatgpt.com/backend-api/conversation/{conversation_id}",
+                min(deadline, time.monotonic() + timeout_secs),
+            )
+            try:
+                return poll(conversation_id, timeout_secs, *args, **kwargs)
+            finally:
+                work.result_poll = None
+
+        backend._poll_image_results = poll_result
     backend._find_content_policy_error_in_conversation = partial(
         poll_policy_error, prompt=request.prompt, check=OpenAIBackendAPI._find_content_policy_error_in_conversation)
     stages = {"uploading": "upload", "bootstrapping": "prepare", "getting_token": "prepare",

@@ -14,13 +14,17 @@ _SLIDE_DIMS = {
 }
 
 
-def build_pptx(image_paths: list[str], out_path: str, aspect: str = "16:9") -> str:
-    if not image_paths:
-        raise ValueError("no images provided")
+def slide_dimensions(aspect: str) -> tuple[float, float]:
     dims = _SLIDE_DIMS.get(aspect.strip().lower())
     if dims is None:
         raise ValueError(f"unsupported ppt aspect {aspect!r}; use {list(_SLIDE_DIMS)}")
-    w_in, h_in = dims
+    return dims
+
+
+def build_pptx(image_paths: list[str], out_path: str, aspect: str = "16:9") -> str:
+    if not image_paths:
+        raise ValueError("no images provided")
+    w_in, h_in = slide_dimensions(aspect)
 
     prs = Presentation()
     prs.slide_width = Inches(w_in)

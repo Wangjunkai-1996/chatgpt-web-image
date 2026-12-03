@@ -4,11 +4,12 @@ from __future__ import annotations
 import base64
 import fcntl
 import io
+import time
 
 from PIL import Image, ImageOps
 
 from cgimg.http_image_models import MAX_GIF_FRAMES, MAX_GIF_PIXELS
-from cgimg import super_resolution
+from cgimg import http_diagnostics as diag, super_resolution
 
 MAX_IMAGE_BYTES = 64 * 1024 * 1024
 MAX_IMAGE_PIXELS = 20_000_000
@@ -20,7 +21,7 @@ class InvalidImageOutput(ValueError):
 
 
 def _fit_static_image(image: Image.Image, target_size: tuple[int, int] | None,
-                      expected: str, upscale: bool) -> Image.Image:
+                      expected: str, upscale: bool, trace=None) -> Image.Image:
     ImageOps.exif_transpose(image, in_place=True)
     if target_size is None:
         target_size = (image.width * 2, image.height * 2)
@@ -46,8 +47,10 @@ def _fit_static_image(image: Image.Image, target_size: tuple[int, int] | None,
         # All HTTP workers share this read-only inode within the running gateway.
         # The kernel releases the inference slot even if a timed-out worker is killed.
         with open(__file__, "rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            image = super_resolution.upscale_to_fit(image, fitted_size)
+            with diag.measure(trace, "upscale_wait"):
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            with diag.measure(trace, "upscale"):
+                image = super_resolution.upscale_to_fit(image, fitted_size)
     elif image.size != fitted_size:
         image = image.resize(fitted_size, Image.Resampling.LANCZOS)
     if image.size == target_size and not flatten:
@@ -64,8 +67,9 @@ def _fit_static_image(image: Image.Image, target_size: tuple[int, int] | None,
 
 def checked_image(encoded: str, output_format: str, *, convert_static: bool = False, upscale: bool = False,
                   target_size: tuple[int, int] | None = None,
-                  frame_count: int | None = None, frame_duration_ms: int | None = None) -> str:
+                  frame_count: int | None = None, frame_duration_ms: int | None = None, trace=None) -> str:
     """Validate images and optionally convert or resize static output."""
+    started = time.monotonic()
     if output_format not in _FORMATS:
         raise ValueError("unsupported output format")
     if not isinstance(encoded, str) or len(encoded) > ((MAX_IMAGE_BYTES + 2) // 3) * 4:
@@ -105,15 +109,17 @@ def checked_image(encoded: str, output_format: str, *, convert_static: bool = Fa
                 raise ValueError("GIF output does not contain the requested animation")
         elif frames != 1:
             raise ValueError("animated output requires GIF format")
+        diag.timing(trace, "validate", time.monotonic() - started)
         if not convert_static or output_format == "gif":
             return encoded
         image.seek(0)
         converted = io.BytesIO()
         if target_size is not None or upscale:
-            image = _fit_static_image(image, target_size, expected, upscale)
+            image = _fit_static_image(image, target_size, expected, upscale, trace)
         if expected == "JPEG" and image.mode != "RGB":
             image = image.convert("RGB")
-        image.save(converted, format=expected)
-        if converted.tell() > MAX_IMAGE_BYTES:
-            raise ValueError("image exceeds adapter encoded size limit")
-        return base64.b64encode(converted.getvalue()).decode("ascii")
+        with diag.measure(trace, "encode"):
+            image.save(converted, format=expected)
+            if converted.tell() > MAX_IMAGE_BYTES:
+                raise ValueError("image exceeds adapter encoded size limit")
+            return base64.b64encode(converted.getvalue()).decode("ascii")

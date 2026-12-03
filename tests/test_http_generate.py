@@ -106,7 +106,7 @@ def test_messages_and_empty_results_do_not_become_images(monkeypatch):
 
 @pytest.mark.parametrize("partial", [False, True])
 def test_engine_failure_propagates_only_before_first_completed_image(monkeypatch, partial):
-    original_save = adapter.conversation.save_image_bytes
+    original_formatter = adapter.conversation.format_image_result
 
     def outputs(request):
         if partial:
@@ -124,7 +124,7 @@ def test_engine_failure_propagates_only_before_first_completed_image(monkeypatch
         with pytest.raises(RuntimeError, match="upstream stopped"):
             adapter.generate_images(payload)
     assert adapter.image_thinking.current() is None
-    assert adapter.conversation.save_image_bytes is original_save
+    assert adapter.conversation.format_image_result is original_formatter
 
 
 def test_thinking_resets_before_generation_and_after_early_success(monkeypatch):
@@ -142,10 +142,21 @@ def test_thinking_resets_before_generation_and_after_early_success(monkeypatch):
 
 @pytest.mark.parametrize("encoded", ["not-valid-base64!", "bm90IGFuIGltYWdl"])
 def test_corrupt_images_are_rejected(monkeypatch, encoded):
-    monkeypatch.setattr(adapter, "stream_image_outputs_with_pool",
-                        lambda request: iter([result(encoded)]))
-    with pytest.raises(Exception):
+    original_formatter = adapter.conversation.format_image_result
+    captured = []
+
+    def outputs(request):
+        formatted = adapter.conversation.format_image_result(
+            [{"b64_json": encoded}], request.prompt, request.response_format,
+        )
+        yield SimpleNamespace(kind="result", data=formatted["data"])
+
+    monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", outputs)
+    monkeypatch.setattr(adapter.diag, "capture", lambda _work, _error, **kw: captured.append(kw["code"]))
+    with pytest.raises(adapter.InvalidImageOutput):
         adapter.generate_images(ImageRequest(prompt="Draw"))
+    assert captured == ["invalid_image"]
+    assert adapter.conversation.format_image_result is original_formatter
     assert adapter.image_thinking.current() is None
 
 
@@ -168,24 +179,75 @@ def test_managed_image_validation_keeps_original_exception(monkeypatch, fault, c
     assert fault.__traceback__ is not None
 
 
-def test_base64_transport_does_not_save_unused_url_copies(monkeypatch):
-    def forbidden_save(*args, **kwargs):
-        pytest.fail("HTTP transport must not persist an unused URL image copy")
+def test_base64_transport_only_decodes_during_validation(monkeypatch):
+    encoded = encoded_image()
+    second = encoded_image("JPEG")
+    original_formatter = adapter.conversation.format_image_result
+    original_decode = base64.b64decode
+    decoded = []
+    stored = []
 
-    monkeypatch.setattr(adapter.conversation, "save_image_bytes", forbidden_save)
+    def decode(value, *args, **kwargs):
+        decoded.append((value, kwargs.get("validate", False)))
+        return original_decode(value, *args, **kwargs)
+
+    def save(raw, base_url):
+        stored.append((raw, base_url))
+        return "https://images.example/output.png"
 
     def outputs(request):
-        formatted = adapter.conversation.format_image_result(
-            [{"b64_json": encoded_image()}], request.prompt, request.response_format,
-        )
-        assert formatted["data"][0]["url"] == ""
+        formatter = adapter.conversation.format_image_result
+        formatted = formatter([
+            {}, {"b64_json": " "}, {"b64_json": f"  {encoded}\n", "revised_prompt": " Updated "},
+            {"b64_json": second, "revised_prompt": " "},
+        ], request.prompt, request.response_format, created=17, message="unused")
+        assert formatted == {"created": 17, "data": [
+            {"b64_json": encoded, "url": "", "revised_prompt": "Updated"},
+            {"b64_json": second, "url": "", "revised_prompt": "Draw"},
+        ]}
+        assert formatter([{}], request.prompt, request.response_format, created=17, message="Empty") == {
+            "created": 17, "data": [], "message": "Empty",
+        }
+        assert decoded == []
+        assert stored == []
+
+        from_url_formatter = formatter([{"b64_json": encoded}], request.prompt, "url", "https://images.example", 19)
+        assert from_url_formatter == {"created": 19, "data": [
+            {"url": "https://images.example/output.png", "revised_prompt": "Draw"},
+        ]}
+        assert stored == [(original_decode(encoded), "https://images.example")]
+        assert decoded == [(encoded, False)]
+        decoded.clear()
+        stored.clear()
         yield SimpleNamespace(kind="result", data=formatted["data"])
 
+    monkeypatch.setattr(base64, "b64decode", decode)
+    monkeypatch.setattr(adapter.conversation, "save_image_bytes", save)
     monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", outputs)
     data = adapter.generate_images(ImageRequest(prompt="Draw"))
-    assert len(data) == 1
+    assert len(data) == 1 and data[0].keys() == {"b64_json"}
+    assert decoded == [(encoded, True)]
+    assert stored == []
+    assert adapter.conversation.format_image_result is original_formatter
+
+    adapter.conversation.format_image_result([{"b64_json": encoded}], "Outside HTTP", "b64_json")
+    assert stored == [(original_decode(encoded), None)]
     assert_png(data[0])
-    assert adapter.conversation.save_image_bytes is forbidden_save
+
+
+def test_formatter_is_restored_when_stream_close_fails(monkeypatch):
+    original_formatter = adapter.conversation.format_image_result
+
+    def outputs(_request):
+        try:
+            yield result(encoded_image())
+        finally:
+            raise RuntimeError("local stream cleanup failed")
+
+    monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", outputs)
+    with pytest.raises(RuntimeError, match="local stream cleanup failed"):
+        adapter.generate_images(ImageRequest(prompt="Draw"))
+    assert adapter.conversation.format_image_result is original_formatter
 
 
 @pytest.mark.parametrize("managed", [False, True])
@@ -194,6 +256,7 @@ def test_gif_uses_web_route_and_keeps_hooks_until_stream_closes(monkeypatch, man
     from cgimg import http_managed
     from services.openai_backend_api import OpenAIBackendAPI
     initial = OpenAIBackendAPI._extract_image_tool_records
+    original_formatter = adapter.conversation.format_image_result
     monkeypatch.setitem(config.data, "default_upstream_model_name", "gpt-5-5")
     image = io.BytesIO()
     frames = [Image.new("RGB", (8, 6), color=color) for color in ("red", "blue")]
@@ -208,7 +271,11 @@ def test_gif_uses_web_route_and_keeps_hooks_until_stream_closes(monkeypatch, man
         assert "animation.frame_duration_ms to exactly 100" in request.prompt
         assert OpenAIBackendAPI._extract_image_tool_records is not initial
         try:
-            yield result(encoded)
+            assert adapter.conversation.format_image_result is not original_formatter
+            formatted = adapter.conversation.format_image_result(
+                [{"b64_json": encoded}], request.prompt, request.response_format,
+            )
+            yield SimpleNamespace(kind="result", data=formatted["data"])
         finally:
             assert config.default_upstream_model_name == "gpt-image-2.6-flare"
             assert OpenAIBackendAPI._extract_image_tool_records is not initial
@@ -223,6 +290,7 @@ def test_gif_uses_web_route_and_keeps_hooks_until_stream_closes(monkeypatch, man
     assert generated == ([work] if managed else [])
     assert config.default_upstream_model_name == "gpt-5-5"
     assert OpenAIBackendAPI._extract_image_tool_records is initial
+    assert adapter.conversation.format_image_result is original_formatter
 
 
 def test_invalid_second_image_cannot_turn_into_partial_success(monkeypatch):

@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 import json
+import time
 from urllib.parse import urlsplit
 
 from cgimg import http_diagnostics as diag, http_managed as managed
@@ -44,10 +45,12 @@ def _error_code(payload):
         value = payload.get("code")
     else:
         return None
-    return value if isinstance(value, str) and value in managed.OBSERVATION_CODES else None
+    if isinstance(value, str) and (value in managed.OBSERVATION_CODES or value == "content_policy_violation"):
+        return value
+    return None
 
 
-def _retry_after(value):
+def _retry_after_seconds(value):
     try:
         result = int(value)
     except (ValueError, TypeError):
@@ -55,10 +58,15 @@ def _retry_after(value):
             date = parsedate_to_datetime(value)
             if date.tzinfo is None:
                 date = date.replace(tzinfo=UTC)
-            result = int((date - datetime.now(UTC)).total_seconds())
+            result = (date - datetime.now(UTC)).total_seconds()
         except (ValueError, TypeError, OverflowError):
             return None
-    return max(60, min(result, 86400))
+    return result
+
+
+def _retry_after(value):
+    seconds = _retry_after_seconds(value)
+    return max(60, min(int(seconds), 86400)) if seconds is not None else None
 
 
 def classify(status, payload, stage, endpoint, retry_after=None):
@@ -125,6 +133,29 @@ def install_hooks(backend, work):
     request = backend.session.request
     stream = backend._stream_picture_conversation
     halted = False
+    poll_retry_used = False
+
+    def retry_poll(method, url, kwargs, issue, retry_after=None):
+        nonlocal poll_retry_used
+        poll = getattr(work, "result_poll", None)
+        timeout = kwargs.get("timeout")
+        if (poll is None or poll_retry_used or work.purpose != "generate" or method.upper() != "GET"
+                or poll[0] != url or kwargs.get("stream")
+                or type(timeout) not in (int, float) or timeout < 0.001
+                or (_retry_after_seconds(retry_after) or 0) > 0):
+            return False
+        if poll[1] - time.monotonic() <= 1 or not managed.may_have_submitted(work):
+            return False
+        poll_retry_used = True
+        diag.poll_retry(work, issue.code, issue.status)
+        time.sleep(1)
+        managed.snapshot(work)
+        remaining = poll[1] - time.monotonic()
+        # The transport converts seconds to an integer millisecond timeout.
+        if remaining < 0.001:
+            return False
+        kwargs["timeout"] = min(timeout, remaining)
+        return True
 
     def report(issue, cause=None, *, cleanup=False):
         nonlocal halted
@@ -168,18 +199,28 @@ def install_hooks(backend, work):
             if str(method).upper() != "POST" or not trusted:
                 raise RuntimeError("Untrusted image submission")
             managed.mark_submit(work)
-        try:
-            response = request(method, url, **kwargs)
-        except Exception as exc:
-            if trusted:
-                report(Issue("transient", *endpoint, transport_code(exc, "upstream_transport_error")),
-                       exc, cleanup=cleanup)
-            raise
-        if trusted:
+        while True:
+            try:
+                response = request(method, url, **kwargs)
+            except Exception as exc:
+                if trusted:
+                    code = transport_code(exc, "upstream_transport_error")
+                    issue = Issue("transient", *endpoint, code)
+                    if (code in {"upstream_connection_error", "upstream_timeout"}
+                            and retry_poll(method, url, kwargs, issue)):
+                        continue
+                    report(issue, exc, cleanup=cleanup)
+                raise
+            if not trusted:
+                return response
             status = response.status_code
             payload = _safe_json(response) if status >= 400 else {}
-            issue = classify(status, payload, *endpoint, response.headers.get("Retry-After"))
+            retry_after = response.headers.get("Retry-After")
+            issue = classify(status, payload, *endpoint, retry_after)
             if issue:
+                if (status in {500, 502, 503, 504} and issue.code == "upstream_5xx"
+                        and _error_code(payload) is None and retry_poll(method, url, kwargs, issue, retry_after)):
+                    continue
                 # A download failure cannot establish account revocation or deletion.
                 if endpoint[0] == "download" and issue.kind in {"auth_invalid", "official_terminal"}:
                     issue = Issue("transient", *endpoint, "upstream_http_error", status)
@@ -192,7 +233,7 @@ def install_hooks(backend, work):
                     _close_rejected_stream(response)
                 report(Issue("transient", *endpoint, "upstream_http_error", status), cleanup=cleanup)
                 raise RuntimeError("Managed upstream response rejected")
-        return response
+            return response
 
     def guarded_stream(*args, **kwargs):
         for raw in stream(*args, **kwargs):

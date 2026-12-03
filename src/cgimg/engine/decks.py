@@ -14,7 +14,8 @@ import os
 import sys
 
 from cgimg.engine.generate import generate_image, pool_exhausted_reset
-from cgimg.ppt.builder import build_pptx
+from cgimg.ppt.builder import build_pptx, slide_dimensions
+from cgimg.super_resolution import SuperResolutionError
 from cgimg.types import DECK_THINKING, Style, Thinking
 
 
@@ -53,6 +54,7 @@ def build_slide_deck(
     thinking: Thinking = DECK_THINKING,
     model: str | None = None,
     name_prefix: str = "s",
+    upscale: bool = False,
 ) -> dict:
     """Generate one image per prompt, name them `<prefix>NN.png`, assemble a PPTX.
 
@@ -62,6 +64,7 @@ def build_slide_deck(
     """
     if not prompts:
         raise ValueError("no prompts provided")
+    slide_dimensions(aspect)
     os.makedirs(out_dir, exist_ok=True)
 
     images: list[str] = []
@@ -73,8 +76,10 @@ def build_slide_deck(
             paths = generate_image(
                 prompt, aspect=aspect, n=1, out_dir=out_dir, enhance=enhance, style=style,
                 brand_colors=brand_colors, reserve_corner=reserve_corner, thinking=thinking,
-                model=model,
+                model=model, upscale=upscale,
             )
+        except SuperResolutionError:
+            raise
         except Exception:
             exhausted, reset_at = pool_exhausted_reset()
             if exhausted:

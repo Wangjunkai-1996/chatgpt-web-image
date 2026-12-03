@@ -15,8 +15,8 @@ Provided **as-is, with no warranty**. You assume all risk. If you are not comfor
 ## What it does
 
 - Generates images from text prompts at a chosen aspect ratio (16:9, 1:1, 3:4, 4:3, 9:16, or raw `WxH`).
-- **Reasoning effort** (`thinking`): optionally make the model think harder before drawing (`standard` < `extended` < `max`) — markedly improves rendered text fidelity, e.g. Vietnamese diacritics.
-- **Auto-enhances** prompts via your ChatGPT account's text model before drawing (mirrors what the web UI does silently). Three slide styles: `auto`, `slide`, `fintech`.
+- **Reasoning effort** (`thinking`) offers `auto`, `standard`, `extended`, and `max` before drawing. Higher effort can help with rendered text such as Vietnamese diacritics and can take longer.
+- **Auto-enhancement** expands prompts through the text model. `auto` is the general style. `slide` and `fintech` are presentation styles.
 - Builds full-bleed PowerPoint (`.pptx`) decks from a set of images.
 - **Branded decks**: auto-detects brand colors from your logo, generates slides in those colors, and composites your logo onto every slide.
 - **Styled decks**: matches the design style and palette of a reference image (without copying its text/content).
@@ -109,11 +109,11 @@ Seven tools are exposed by the server (`src/cgimg/server.py`):
 | Tool | Params | Returns | Description |
 |------|--------|---------|-------------|
 | `login_status` | — | `{authed, accounts, ready_count}` | List logged-in accounts (cheap, hint-based; use the CLI `cgimg accounts` for live quota). |
-| `generate_image` | `prompt`, `aspect="16:9"`, `n=1`, `out_dir="out"`, `enhance=True`, `style="auto"`, `thinking="auto"`, `brand_colors=None`, `reserve_corner=None`, `ref_image=None`, `ref_mode="style"`, `model=None` | `{paths}` | Generate `n` image(s) from a prompt, optionally with a reference image (see below). Returns saved PNG paths. |
+| `generate_image` | `prompt`, `aspect="16:9"`, `n=1`, `out_dir="out"`, `enhance=True`, `style="auto"`, `thinking="auto"`, `brand_colors=None`, `reserve_corner=None`, `ref_image=None`, `ref_mode="style"`, `model=None`, `upscale=False` | `{paths}` | Generate `n` image(s) from a prompt, optionally with a reference image (see below). Returns saved PNG paths. |
 | `build_pptx` | `image_paths`, `out_path="deck.pptx"`, `aspect="16:9"` | `{path}` | Assemble existing images into a full-bleed PPTX. |
-| `generate_slide_deck` | `prompts`, `aspect="16:9"`, `out_pptx="deck.pptx"`, `out_dir="out"`, `enhance=True`, `style="slide"`, `thinking="max"`, `brand_colors=None`, `reserve_corner=None`, `model=None` | `{path, image_paths, incomplete, generated, total, reset_at}` | Generate one image per prompt (one slide each, named `s01.png`...), then assemble into a PPTX. Returns a partial deck (`incomplete=true`) if accounts run out of quota. |
-| `branded_deck` | `logo_path`, `prompts`, `aspect="16:9"`, `out_pptx="deck.pptx"`, `out_dir="out"`, `logo_position="top-left"`, `logo_scale=0.15`, `thinking="max"`, `model=None` | `{path, image_paths, brand_colors, incomplete, generated, total, reset_at}` | Auto-detects brand colors from the logo, generates slides in those colors, and composites the **original logo** onto each slide. |
-| `styled_deck` | `ref_image`, `prompts`, `aspect="16:9"`, `out_pptx="deck.pptx"`, `out_dir="out"`, `thinking="max"`, `model=None` | `{path, image_paths, brand_colors, incomplete, generated, total, reset_at}` | Matches a **reference image's** design style + colors (does **not** copy its text/content). |
+| `generate_slide_deck` | `prompts`, `aspect="16:9"`, `out_pptx="deck.pptx"`, `out_dir="out"`, `enhance=True`, `style="slide"`, `thinking="max"`, `brand_colors=None`, `reserve_corner=None`, `model=None`, `upscale=False` | `{path, image_paths, incomplete, generated, total, reset_at}` | Generate one image per prompt (one slide each, named `s01.png`...), then assemble into a PPTX. Returns a partial deck (`incomplete=true`) if accounts run out of quota. |
+| `branded_deck` | `logo_path`, `prompts`, `aspect="16:9"`, `out_pptx="deck.pptx"`, `out_dir="out"`, `logo_position="top-left"`, `logo_scale=0.15`, `thinking="max"`, `model=None`, `upscale=False` | `{path, image_paths, brand_colors, incomplete, generated, total, reset_at}` | Auto-detects brand colors from the logo, generates slides in those colors, and composites the **original logo** onto each slide. |
+| `styled_deck` | `ref_image`, `prompts`, `aspect="16:9"`, `out_pptx="deck.pptx"`, `out_dir="out"`, `thinking="max"`, `model=None`, `upscale=False` | `{path, image_paths, brand_colors, incomplete, generated, total, reset_at}` | Uses your slide content and a reference image's design style and colors. |
 | `list_models` | - | `{models, newest, default}` | Chat models the accounts may use as `model` (e.g. `gpt-6`); `newest` = highest plain `gpt-N`, `default` = `gpt-5-5`. |
 
 For `generate_slide_deck` / `branded_deck` / `styled_deck`, each prompt is the **content of one slide** — pass raw slide content and the enhancer designs it.
@@ -124,11 +124,12 @@ For `generate_slide_deck` / `branded_deck` / `styled_deck`, each prompt is the *
 
 | `ref_mode` | Effect |
 |------------|--------|
-| `style` (default) | Borrow only the reference's look (palette, layout, typography); its text/content is not copied. |
-| `logo` (alias `asset`) | The reference is a real logo; the model places it into the image exactly as given (no redraw). |
+| `style` (default) | Borrow color, composition, and lighting while using the content you specify. `style=slide` and `style=fintech` use instructions for a new slide. |
+| `logo` (alias `asset`) | Ask the model to preserve the logo's text, colors, shape, and proportions. Use `branded_deck` for direct compositing of the original logo file. |
 | `render` (aliases `restyle`, `architecture`) | The reference is a 3D render of a building (Blender, SketchUp, Lumion...). Massing, floors, openings, roof and camera stay; only materials, lighting and landscaping change. The prompt is sent verbatim (no enhance / slide template / brand colors). |
 
 ```bash
+uv run cgimg gen "A red bicycle in a concrete studio" --ref-image lighting.png --ref-mode style --no-enhance
 uv run cgimg gen "Indochine style, warm afternoon light" --ref-image render.png --ref-mode render --out out
 uv run cgimg gen "Product launch poster" --ref-image logo.png --ref-mode logo
 ```
@@ -147,6 +148,12 @@ When `enhance=True`, the prompt is expanded by your ChatGPT account's text model
 
 > `generate_image` and the CLI `gen` accept `style` values `auto`, `slide`, and `fintech`. `generate_slide_deck` defaults to `slide`.
 
+Use `--no-enhance` in the CLI or `enhance=False` in MCP to skip text-model expansion. Slide styles and brand options still use the offline layout template. For fixed copy, spell out the exact text, numbers, and model codes in the prompt and list any elements to exclude.
+
+```bash
+uv run cgimg gen 'Product poster with the exact headline "Spring sale", exact price "$149", and model "XR-17". Omit badges and slogans.' --no-enhance
+```
+
 ## Reasoning effort (`thinking`)
 
 ChatGPT's web UI has an "Intelligence" selector that makes the image model reason more before drawing. `generate_image`, the deck tools, and the CLI expose the same via `thinking`:
@@ -156,9 +163,9 @@ ChatGPT's web UI has an "Intelligence" selector that makes the image model reaso
 | `auto` (default for `generate_image` / `gen`) | Sends no preference — ChatGPT's own default (fast). |
 | `standard` | Light reasoning. |
 | `extended` | More reasoning. |
-| `max` (default for the deck tools and CLI `deck` / `branded` / `styled`) | Most reasoning - best for **rendered text** (e.g. Vietnamese diacritics). |
+| `max` (default for the deck tools and CLI `deck` / `branded` / `styled`) | Highest reasoning effort. |
 
-Higher effort noticeably improves text fidelity inside the image. Decks default to `max` so slide text (often Vietnamese) renders correctly; pass `thinking="auto"` / `--thinking auto` when speed matters more. For a single image, add `--thinking max` (CLI) or `thinking="max"` (MCP). Values are passed to ChatGPT's image backend as `thinking_effort`; anything outside the set above is rejected by the backend.
+The web adapter sends an explicit selection as `thinking_effort`. To try a higher effort for a single image with Vietnamese copy, use `--thinking max` in the CLI or `thinking="max"` in MCP and check the rendered text.
 
 ## CLI usage
 
@@ -178,12 +185,12 @@ uv run cgimg models                      # chat models usable as --model (newest
 #   bigger than your total quota stops and returns a PARTIAL deck + reset time.
 #   Note: rotating many accounts raises ban-detection risk - use throwaway accounts.
 
-# 2. Generate image(s)  (auto-enhance is ON by default; add --no-enhance to send the prompt as-is)
+# 2. Generate image(s). Add --no-enhance to skip text-model expansion.
 uv run cgimg gen "a serene mountain lake at dawn" --aspect 16:9 --n 1 --out out
 uv run cgimg gen "AI agents for customer support" --style slide      # clean editorial slide
 uv run cgimg gen "real-time fraud detection" --style fintech         # light-blue dashboard slide
 uv run cgimg gen "ai agent" --aspect 1:1 --no-enhance                # send prompt verbatim
-uv run cgimg gen "Trí tuệ nhân tạo cho doanh nghiệp" --thinking max  # max reasoning = best Vietnamese text
+uv run cgimg gen "Trí tuệ nhân tạo cho doanh nghiệp" --thinking max
 uv run cgimg gen "Chuyển đổi số" --model gpt-6 --thinking max --no-enhance  # newer orchestrating model, prompt verbatim
 uv run cgimg gen "RAG pipeline" --style slide --accent "#10B981" --reserve-corner top-left  # brand color + clear corner for a logo
 
@@ -211,18 +218,41 @@ uv run cgimg styled reference-slide.png \
 
 ## Aspect ratios
 
-| Aspect | Size sent | ChatGPT returns |
-|--------|-----------|-----------------|
-| `16:9` | 1920x1080 | ~1672x941 |
-| `1:1`  | 1024x1024 | 1024x1024 |
-| `3:4`  | 1024x1536 | ~1086x1448 |
-| `9:16` | 1080x1920 | ~941x1672 |
-| `4:3`  | 1440x1080 | ~1448x1086 |
-| `WxH`  | as given  | normalized by ChatGPT |
+For single-image CLI and MCP calls, choose `16:9`, `1:1`, `3:4`, `9:16`, or `4:3`
+to set the web composition. A custom `WxH`, such as `--aspect 2048x1024`, selects
+the closest of these five ratios. The web backend determines the native pixels.
+The sample `16:9` slides in this repository measure `1672x941`.
 
-ChatGPT honors the **ratio**, not exact pixels — it normalizes to its own native dimensions (so `16:9` yields roughly `1672x941`, not exactly `1920x1080`). This is expected.
+By default, CLI and MCP save the native image. When the HTTP gateway receives an explicit
+`WxH` for static generation or editing, it also fits the image onto a canvas
+of that exact size, padding it when needed.
 
-PPTX output is **full-bleed**: the image fills the slide edge to edge, so the image aspect should match the deck aspect to avoid cropping or letterboxing.
+Generating or assembling PPTX slides supports `16:9`, `1:1`, `3:4`, and `9:16`.
+PPTX output is full-bleed. Match the image aspect to the slide aspect to keep the
+original proportions.
+
+## Local AI super-resolution
+
+Double the width and height of an existing image, or enable the same processing
+when generating images or decks. The offline command writes a new PNG.
+
+```bash
+uv run cgimg upscale photo.jpg --out photo-2x.png
+uv run cgimg gen "A mountain lake at sunrise" --aspect 16:9 --upscale
+```
+
+The image and deck generation tools accept `upscale=True` over MCP. On the HTTP
+generation and edit endpoints, requesting an exact size such as `3840x2160`
+automatically uses Real-ESRGAN when the source content needs enlarging to fit
+the canvas. With a ratio or `auto`, the gateway returns the native dimensions
+by default. Set `upscale=true` to double them, or `upscale=false` to disable AI
+upscaling for one request. Super-resolution supports static images with an
+output limit of 20 megapixels.
+
+The 4.9 MB Real-ESRGAN general x4v3 weights ship with the project. ONNX Runtime
+runs on CPU in overlapping tiles, each reduced from the model's native 4x
+output to 2x. Transparency is resized separately. Processing happens locally
+and uses no additional ChatGPT quota.
 
 ## How it works
 

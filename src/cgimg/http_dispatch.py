@@ -9,10 +9,12 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 from cgimg.auth import reset_at
 from cgimg.http_accounts import account_aliases, cooldown_account, load_dispatch_accounts
 from cgimg.http_capacity import CapacityError, busy_account_reason, positive_quota_hint
+from cgimg.http_image_trace import WORKER_DEADLINE_ENV
 from cgimg.http_leases import busy_aliases, claim_account, release_account
 from cgimg import http_diagnostics as diag, http_managed, http_managed_usage
 from cgimg.super_resolution import SuperResolutionError
@@ -33,13 +35,19 @@ def cancel_managed(account_id, lease_id):
 
 def run_managed(work, payload=None, timeout=240):
     with diag.channel(work) as channel_args:
-        return _run_managed(work, payload, timeout, channel_args)
+        with diag.measure(work, "worker"):
+            return _run_managed(work, payload, timeout, channel_args)
 
 
 def _run_managed(work, payload, timeout, channel_args):
     args = [sys.executable, "-m", "cgimg.http_worker", work.account_id, work.lease_id]
+    deadline = None
     if work.purpose != "generate":
         args.append("--maintenance")
+    else:
+        deadline = time.monotonic() + timeout
+        env = {**channel_args.get("env", os.environ), WORKER_DEADLINE_ENV: str(deadline)}
+        channel_args = {**channel_args, "env": env}
     failure = "worker_start_failed"
     exit_code = None
     try:
@@ -53,7 +61,11 @@ def _run_managed(work, payload, timeout, channel_args):
         if not http_managed.can_finish(work):
             process.terminate()
         try:
-            stdout, _ = process.communicate(payload.model_dump_json() if payload else "", timeout=timeout)
+            stdin = payload.model_dump_json(ensure_ascii=True) if payload else ""
+            remaining = timeout if deadline is None else max(0.0, deadline - time.monotonic())
+            stdout, _ = process.communicate(stdin, timeout=remaining)
+            if deadline is not None:
+                work.image_ipc_bytes = {"request": len(stdin), "response": len(stdout)}
         except subprocess.TimeoutExpired as exc:
             failure = "worker_timeout"
             process.kill()
@@ -95,7 +107,12 @@ def _run_managed(work, payload, timeout, channel_args):
         with _process_lock:
             _processes.pop((work.account_id, work.lease_id), None)
         if work.purpose == "generate":
-            http_managed_usage.finish(work, failure, exit_code=exit_code)
+            work.image_outcome = failure or "success"
+            try:
+                work.image_lease = http_managed_usage.finish(work, failure, exit_code=exit_code)
+            except Exception:
+                work.image_outcome = "settlement_failed"
+                raise
         elif failure not in {"worker_timeout", "worker_interrupted"}:
             http_managed.release(work)
 
@@ -103,34 +120,61 @@ def _run_managed(work, payload, timeout, channel_args):
 def run_image(account_id, payload):
     # Account credentials stay in the locked store, never in argv or stdout.
     timeout = int(os.environ.get("CGIMG_TASK_TIMEOUT", "900"))
+    correlation = payload._sub2api_request_id
     managed_work = http_managed.claim_generation(account_id, timeout + 900)
+    trace = managed_work if managed_work is not None else SimpleNamespace(purpose="generate")
+    trace.sub2api_request_id = correlation
+    trace.image_route = "edit" if getattr(payload, "reference_images", ()) else "generate"
+    trace.image_format = payload.output_format
+    trace.image_upscale = ("explicit" if payload.explicit_upscale else
+                           "auto" if payload.allow_ai_upscale else "disabled")
     if managed_work is not None:
-        return run_managed(managed_work, payload, timeout)
+        return run_managed(trace, payload, timeout)
+    with diag.channel(trace) as channel_args:
+        trace.image_outcome = "worker_failed"
+        with diag.measure(trace, "worker"):
+            result = _run_legacy(account_id, payload, timeout, trace, channel_args)
+            trace.image_outcome = "success"
+            return result
+
+
+def _run_legacy(account_id, payload, timeout, trace, channel_args):
     lease = claim_account(account_id, seconds=timeout + 900)
     uncertain = False
     try:
+        stdin = payload.model_dump_json(ensure_ascii=True)
         result = subprocess.run(
             [sys.executable, "-m", "cgimg.http_worker", account_id],
-            input=payload.model_dump_json(), text=True, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, timeout=timeout,
+            input=stdin, text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=timeout, **channel_args,
         )
+        trace.image_ipc_bytes = {"request": len(stdin), "response": len(result.stdout)}
         if result.returncode < 0:
             uncertain = True
             cooldown_account(account_id, seconds=900)
     except subprocess.TimeoutExpired:
         # The upstream may still be drawing after its local process is killed.
         uncertain = True
+        trace.image_outcome = "worker_timeout"
         cooldown_account(account_id, seconds=900)
+        diag.failure({}, "worker_timeout", trace)
         raise RuntimeError("image worker timed out; account temporarily cooling down") from None
     finally:
         if not uncertain:
             release_account(account_id, lease)
+        trace.image_lease = "retained" if uncertain else "released"
     if result.returncode:
+        reason = "worker_interrupted" if result.returncode < 0 else "worker_failed"
+        trace.image_outcome = reason
+        diag.failure({}, reason, trace, result.returncode)
         if result.stdout.strip() == "upscale_failed":
+            trace.image_outcome = "upscale_failed"
             raise SuperResolutionError("Local AI upscaling failed")
         raise RuntimeError("image worker failed")
     data = json.loads(result.stdout)["data"]
     if not data or not isinstance(data[0].get("b64_json"), str):
+        trace.image_outcome = "no_image"
+        diag.failure({}, "no_image", trace, result.returncode)
         raise RuntimeError("image worker returned no image")
     return data[:1]
 
@@ -208,7 +252,7 @@ class Dispatcher:
                 self._active.pop(identifier, None)
 
     def generate(self, payload):
-        if not payload.upscale:
+        if not payload.explicit_upscale:
             return self._generate(payload)
         # Multiple CPU inference processes can exceed the container's memory limit.
         if not self._upscale_lock.acquire(blocking=False):
@@ -222,46 +266,42 @@ class Dispatcher:
         data = []
         while len(data) < payload.n:
             try:
-                identifiers = self._reserve(1 if payload.upscale else payload.n - len(data))
+                identifiers = self._reserve(1 if payload.explicit_upscale else payload.n - len(data))
             except CapacityError:
                 if data:
                     return data
                 raise
             futures = []
+            submit_error = None
             try:
                 for identifier in identifiers:
                     futures.append(self._executor.submit(self._execute, identifier,
                                    payload.model_copy(update={"n": 1})))
-            except Exception:
+            except Exception as exc:
+                submit_error = exc
                 with self._lock:
                     for identifier in identifiers[len(futures):]:
                         self._active.pop(identifier, None)
-                for future in futures:
-                    try:
-                        data.extend(future.result()[:1])
-                    except Exception:
-                        pass
-                if data:
-                    return data
-                raise
-            failed = False
+            failed = submit_error is not None
+            upscale_error = None
             for future in as_completed(futures):
                 try:
                     images = future.result()
                     if not images:
                         failed = True
                     data.extend(images[:1])
-                except SuperResolutionError:
-                    if not data:
-                        raise
-                    return data
+                except SuperResolutionError as exc:
+                    upscale_error = exc
+                    failed = True
                 except Exception:
                     failed = True
             if failed:
                 # An upstream attempt may have consumed quota; never resubmit it.
-                if not data:
-                    raise RuntimeError("No image worker succeeded")
-                return data
+                if data:
+                    return data
+                if upscale_error is not None:
+                    raise upscale_error
+                raise RuntimeError("No image worker succeeded") from submit_error
         return data
 
     def close(self):

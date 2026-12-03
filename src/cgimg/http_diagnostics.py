@@ -7,11 +7,13 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import time
 import traceback
 from itertools import islice
 from uuid import uuid4
 
 from cgimg import __version__
+from cgimg.http_image_trace import REQUEST_ID_ENV, request_id
 from cgimg.http_managed_schema import OBSERVATION_CODES, OBSERVATION_STAGES
 
 LOCAL_CODES = {"worker_timeout", "worker_failed", "lease_revoked", "invalid_image",
@@ -25,7 +27,12 @@ STAGES = OBSERVATION_STAGES | {"unknown", "prepare", "upload", "stream", "proces
 _FD_ENV = "CGIMG_DIAGNOSTIC_FD"
 _STAGE_BYTES = 16
 _MAX_FAULT = 4096
+_RETRY_OFFSET = _STAGE_BYTES + 2 * _MAX_FAULT
+_TIMING_OFFSET = _RETRY_OFFSET + 512
+_TIMING_BYTES = 2048
+_TIMING_PHASES = {"formatter", "validate", "upscale_wait", "upscale", "encode", "worker_io"}
 _log = logging.getLogger(__name__)
+_timing_log = logging.getLogger("uvicorn.error")
 
 
 @contextmanager
@@ -46,17 +53,23 @@ def channel(work):
         fd = file.fileno()
         work.diagnostic_fd = fd
         try:
-            yield {"env": {**os.environ, _FD_ENV: str(fd)}, "pass_fds": (fd,)}
+            yield {"env": {**os.environ, _FD_ENV: str(fd),
+                           REQUEST_ID_ENV: getattr(work, "sub2api_request_id", None) or ""}, "pass_fds": (fd,)}
         finally:
             # Terminal account evidence can settle inside the child, whose
             # stderr is discarded. Forward its one sanitized event to the log.
-            early = _read(fd, _MAX_FAULT, _STAGE_BYTES + _MAX_FAULT)
-            if early.endswith(b"\n"):
-                _log.warning("%s", early.rstrip().decode("ascii"))
+            early = _read(fd, _MAX_FAULT, _STAGE_BYTES + _MAX_FAULT).split(b"\n", 1)
+            if len(early) == 2:
+                _log.warning("%s", early[0].decode("ascii", "replace"))
+            retry = _read(fd, 512, _RETRY_OFFSET).split(b"\n", 1)
+            if len(retry) == 2:
+                _timing_log.info("%s", retry[0].decode("ascii", "replace"))
+            _log_timing(work, fd)
             work.diagnostic_fd = None
 
 
 def attach(work):
+    work.sub2api_request_id = request_id(os.environ.get(REQUEST_ID_ENV))
     value = os.environ.get(_FD_ENV, "")
     if value.isdecimal() and len(value) <= 10 and int(value) >= 3:
         work.diagnostic_fd = int(value)
@@ -75,6 +88,79 @@ def _write(fd, data, offset):
         os.pwrite(fd, data, offset)
 
 
+def poll_retry(work, code, status):
+    if code not in CODES:
+        return
+    entry = {"event": "image_poll_retry", "stage": "poll", "code": code}
+    if type(status) is int:
+        entry["http_status"] = status
+    if correlation := request_id(getattr(work, "sub2api_request_id", None)):
+        entry["sub2api_request_id"] = correlation
+    message = json.dumps(entry, separators=(",", ":"))
+    fd = getattr(work, "diagnostic_fd", None)
+    if getattr(work, "diagnostic_child", False) and fd is not None:
+        _write(fd, message.encode("ascii") + b"\n", _RETRY_OFFSET)
+    else:
+        _log.info("%s", message)
+
+
+def timing(work, phase, seconds):
+    if getattr(work, "purpose", None) != "generate":
+        return
+    durations = getattr(work, "image_timings", None)
+    if durations is None:
+        durations = work.image_timings = {}
+    durations[phase] = durations.get(phase, 0.0) + max(0.0, seconds)
+    if getattr(work, "diagnostic_child", False):
+        fd = work.diagnostic_fd
+        data = json.dumps(durations, separators=(",", ":")).encode("ascii")
+        if len(data) < _TIMING_BYTES:
+            _write(fd, data.ljust(_TIMING_BYTES, b" "), _TIMING_OFFSET)
+
+
+@contextmanager
+def measure(work, phase):
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        timing(work, phase, time.monotonic() - started)
+
+
+def _log_timing(work, fd):
+    outcome = getattr(work, "image_outcome", None)
+    if outcome is None or not hasattr(work, "image_route"):
+        return
+    with suppress(ValueError, UnicodeError):
+        durations = json.loads(_read(fd, _TIMING_BYTES, _TIMING_OFFSET).strip() or b"{}")
+        if not isinstance(durations, dict):
+            return
+        phases = _TIMING_PHASES | {"stage_" + stage for stage in STAGES}
+        entry = {"event": "image_worker_timing", "outcome": outcome,
+                 "route": work.image_route, "output_format": work.image_format,
+                 "lease": getattr(work, "image_lease", None),
+                 "upscale": work.image_upscale, "child_timing_missing": not durations,
+                 "timing_ms": {name: round(value * 1000, 2) for name, value in durations.items()
+                               if name in phases and type(value) in (int, float) and 0 <= value < 86400}}
+        entry["timing_ms"].update({name: round(value * 1000, 2)
+                                   for name, value in getattr(work, "image_timings", {}).items()})
+        if correlation := request_id(getattr(work, "sub2api_request_id", None)):
+            entry["sub2api_request_id"] = correlation
+        if sizes := getattr(work, "image_ipc_bytes", None):
+            entry["ipc_bytes"] = sizes
+        _timing_log.info("%s", json.dumps(entry, separators=(",", ":")))
+
+
+def edit_upload_timing(correlation, started, reference_count, bytes_read):
+    entry = {"event": "image_edit_upload_timing",
+             "outcome": "validated" if reference_count else "failed",
+             "reference_count": reference_count, "bytes_read": bytes_read,
+             "duration_ms": round((time.monotonic() - started) * 1000, 2)}
+    if correlation := request_id(correlation):
+        entry["sub2api_request_id"] = correlation
+    _timing_log.info("%s", json.dumps(entry, separators=(",", ":")))
+
+
 def current_stage(work):
     fd = getattr(work, "diagnostic_fd", None)
     if fd is not None:
@@ -88,7 +174,12 @@ def enter(work, stage):
     if (getattr(work, "purpose", None) != "generate" or stage not in STAGES
             or stage == getattr(work, "diagnostic_stage", None)):
         return
+    now = time.monotonic()
+    previous_start = getattr(work, "diagnostic_stage_started", None)
+    if previous_start is not None:
+        timing(work, "stage_" + work.diagnostic_stage, now - previous_start)
     work.diagnostic_stage = stage
+    work.diagnostic_stage_started = now
     fd = getattr(work, "diagnostic_fd", None)
     if fd is not None:
         _write(fd, stage.encode("ascii").ljust(_STAGE_BYTES), 0)
@@ -110,36 +201,41 @@ def _name(value):
     return value if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,95}", value) else "unknown"
 
 
-def capture(work, exc, *, stage=None, code=None, status=None):
+def capture(work, exc, *, stage=None, code=None, status=None, terminal_reason=None):
     if getattr(work, "purpose", None) != "generate" or _fault(work):
         return
     stage = stage if stage in STAGES else current_stage(work)
-    record = {"stage": stage, "code": code if code in CODES else "worker_failed",
-              "exception": _name(type(exc).__name__)}
+    record = {"stage": stage, "code": code if code in CODES else "worker_failed"}
+    if upstream := getattr(work, "upstream_evidence", None):
+        record["upstream"] = upstream
+    if terminal_reason is not None:
+        record["terminal_reason"] = terminal_reason
     if type(status) is int and 100 <= status <= 599:
         record["http_status"] = status
     # Keep locations only. Formatting exceptions or frames can include a
     # response body, prompt, source line, or local variables.
-    origin = exc
-    for _ in range(5):
-        cause = origin.__cause__ or (None if origin.__suppress_context__ else origin.__context__)
-        if cause is None or cause is origin:
-            break
-        origin = cause
-    if origin is not exc:
-        record["cause"] = _name(type(origin).__name__)
-    if origin.__traceback__:
-        locations = traceback.walk_tb(origin.__traceback__)
-    else:
-        # A typed HTTP failure may be recorded at its detection site before raise.
-        locations = reversed(list(islice(traceback.walk_stack(sys._getframe(1)), 5)))
-    frames = []
-    for frame, line in locations:
-        func = frame.f_code
-        filename = Path(func.co_filename).name
-        if re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]{0,95}\.py", filename):
-            frames.append([filename, _name(func.co_name), line])
-    record["frames"] = frames[-5:]
+    if exc is not None:
+        record["exception"] = _name(type(exc).__name__)
+        origin = exc
+        for _ in range(5):
+            cause = origin.__cause__ or (None if origin.__suppress_context__ else origin.__context__)
+            if cause is None or cause is origin:
+                break
+            origin = cause
+        if origin is not exc:
+            record["cause"] = _name(type(origin).__name__)
+        if origin.__traceback__:
+            locations = traceback.walk_tb(origin.__traceback__)
+        else:
+            # A typed HTTP failure may be recorded at its detection site before raise.
+            locations = reversed(list(islice(traceback.walk_stack(sys._getframe(1)), 5)))
+        frames = []
+        for frame, line in locations:
+            func = frame.f_code
+            filename = Path(func.co_filename).name
+            if re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]{0,95}\.py", filename):
+                frames.append([filename, _name(func.co_name), line])
+        record["frames"] = frames[-5:]
     fd = getattr(work, "diagnostic_fd", None)
     if fd is None:
         work.diagnostic_fault = record
@@ -168,6 +264,8 @@ def failure(lease, code, work=None, exit_code=None):
     diagnostic = {"id": lease.get("diagnostic_id") or uuid4().hex, "stage": stage, "code": reason}
     status = issue.get("http_status") if issue else fault.get("http_status")
     entry = {"event": "image_worker_failure", **diagnostic, "version": __version__}
+    if correlation := request_id(getattr(work, "sub2api_request_id", None)):
+        entry["sub2api_request_id"] = correlation
     revision = os.environ.get("CGIMG_SOURCE_REVISION", "")
     if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}", revision):
         entry["revision"] = revision
@@ -175,7 +273,7 @@ def failure(lease, code, work=None, exit_code=None):
         entry["exit_code"] = exit_code
     if status is not None:
         entry["http_status"] = status
-    for key in ("exception", "cause", "frames"):
+    for key in ("exception", "cause", "frames", "terminal_reason", "upstream"):
         if key in fault:
             entry[key] = fault[key]
     message = json.dumps(entry, separators=(",", ":"))

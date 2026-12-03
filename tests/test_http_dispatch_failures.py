@@ -1,4 +1,5 @@
 """Partial submission and uncertain worker-exit handling, without real processes."""
+from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
@@ -6,6 +7,55 @@ import pytest
 from cgimg import http_dispatch
 from cgimg.http_api import ImageRequest
 from cgimg.http_dispatch import Dispatcher
+from cgimg.super_resolution import SuperResolutionError
+
+
+@pytest.mark.parametrize("results, expected", [
+    ([SuperResolutionError("upscale failed"), [{"b64_json": "second"}]], "second"),
+    ([[{"b64_json": "first"}], SuperResolutionError("upscale failed")], "first"),
+    ([RuntimeError("worker failed"), SuperResolutionError("upscale failed")], SuperResolutionError),
+])
+def test_batch_settles_started_workers_before_return(monkeypatch, results, expected):
+    rows = [{"_cgimg_http_id": str(i), "user_id": f"test-{i}",
+             "access_token": f"token-{i}"} for i in range(2)]
+    completed = []
+    dispatcher = Dispatcher(max_concurrency=2, load_accounts=lambda: rows)
+
+    def run(account_id, payload):
+        assert payload.allow_ai_upscale and payload.n == 1
+        value = results[int(account_id)]
+        completed.append(account_id)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def submit(function, *args):
+        future = Future()
+        future.run_test_worker = lambda: function(*args)
+        return future
+
+    def ordered(futures):
+        for future in futures:
+            try:
+                future.set_result(future.run_test_worker())
+            except Exception as exc:
+                future.set_exception(exc)
+            yield future
+
+    dispatcher._run = run
+    monkeypatch.setattr(dispatcher._executor, "submit", submit)
+    monkeypatch.setattr(http_dispatch, "as_completed", ordered)
+    request = ImageRequest(prompt="Draw a tree", size="2048x1024", n=2)
+    try:
+        if expected is SuperResolutionError:
+            with pytest.raises(SuperResolutionError, match="upscale failed"):
+                dispatcher.generate(request)
+        else:
+            assert dispatcher.generate(request) == [{"b64_json": expected}]
+        assert completed == ["0", "1"]
+        assert dispatcher.active_count == 0
+    finally:
+        dispatcher.close()
 
 
 def test_partial_executor_submission_keeps_completed_image_and_releases_slots(monkeypatch):

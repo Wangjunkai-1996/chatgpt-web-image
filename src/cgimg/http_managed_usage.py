@@ -135,7 +135,7 @@ def finish(work, code=None, *, exit_code=None):
             if code is None:
                 # A stop raced with stdout validation. Its revocation already finalized this attempt.
                 raise RuntimeError("Managed worker lease was revoked")
-            return
+            return "revoked"
         if code is None and not leases._active(row, time.time()):
             raise RuntimeError("Managed worker lease expired")
         settle(row[M], lease, code, work=work, exit_code=exit_code)
@@ -146,6 +146,7 @@ def finish(work, code=None, *, exit_code=None):
             if row[M]["state"] == "draining":
                 row[M]["state"] = "pending_validation"
         store._save_all(rows)
+        return "retained" if L in row else "released"
 
 
 def _safe_time(value):

@@ -55,7 +55,7 @@ def test_newest_model_picks_highest_plain_gpt():
 class _Out:
     def __init__(self):
         self.kind = "result"
-        self.data = [{"b64_json": base64.b64encode(b"\x89PNGfake").decode()}]
+        self.data = [{"b64_json": base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode()}]
         self.text = None
 
 

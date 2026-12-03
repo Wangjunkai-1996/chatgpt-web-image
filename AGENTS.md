@@ -26,12 +26,14 @@ for agents that **develop** the repo, and as a human-readable mirror of the tool
 | Tool | Key params (defaults) | Returns |
 |------|-----------------------|---------|
 | `login_status` | - | `{authed, accounts, ready_count}` |
-| `generate_image` | `prompt`, `aspect="16:9"`, `n=1`, `out_dir="out"`, `enhance=True`, `style="auto"`, `thinking="auto"`, `brand_colors`, `reserve_corner`, `ref_image=None`, `ref_mode="style"`, `model=None` | `{paths}` |
+| `generate_image` | `prompt`, `aspect="16:9"`, `n=1`, `out_dir="out"`, `enhance=True`, `style="auto"`, `thinking="auto"`, `brand_colors`, `reserve_corner`, `ref_image=None`, `ref_mode="style"`, `model=None`, `upscale=False` | `{paths}` |
 | `build_pptx` | `image_paths`, `out_path="deck.pptx"`, `aspect="16:9"` | `{path}` |
-| `generate_slide_deck` | `prompts`, `aspect`, `out_pptx`, `out_dir`, `enhance=True`, `style="slide"`, `thinking="max"`, `model=None` | `{path, image_paths, incomplete, generated, total, reset_at}` |
-| `branded_deck` | `logo_path`, `prompts`, ..., `logo_position`, `logo_scale`, `thinking="max"`, `model=None` | `{path, image_paths, brand_colors, incomplete, generated, total, reset_at}` |
-| `styled_deck` | `ref_image`, `prompts`, ..., `thinking="max"`, `model=None` | `{path, image_paths, brand_colors, incomplete, generated, total, reset_at}` |
+| `generate_slide_deck` | `prompts`, `aspect`, `out_pptx`, `out_dir`, `enhance=True`, `style="slide"`, `thinking="max"`, `model=None`, `upscale=False` | `{path, image_paths, incomplete, generated, total, reset_at}` |
+| `branded_deck` | `logo_path`, `prompts`, ..., `logo_position`, `logo_scale`, `thinking="max"`, `model=None`, `upscale=False` | `{path, image_paths, brand_colors, incomplete, generated, total, reset_at}` |
+| `styled_deck` | `ref_image`, `prompts`, ..., `thinking="max"`, `model=None`, `upscale=False` | `{path, image_paths, brand_colors, incomplete, generated, total, reset_at}` |
 | `list_models` | - | `{models, newest, default}` |
+
+Set `upscale=True` on an image-generating tool (CLI `--upscale`) to double both native dimensions using local AI super-resolution. The CLI also accepts `cgimg upscale INPUT [--out NEW.png]` for existing static photos and illustrations.
 
 The same functions back the CLI (`uv run cgimg <gen|deck|ppt|branded|styled|login|accounts|logout|models>`).
 

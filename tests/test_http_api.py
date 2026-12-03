@@ -90,6 +90,7 @@ def test_readiness_does_not_expose_account_credentials(api):
     {"quality": "ultra"}, {"response_format": "url"},
     {"stream": True}, {"output_format": "tiff"},
     {"out_dir": "/tmp/escape"},
+    {"upscale": "true"},
 ])
 def test_invalid_requests_fail_before_engine(api, fields):
     app, client = api
@@ -121,12 +122,13 @@ def test_generation_preserves_data_and_normalizes_auto_size(api):
     assert seen[0].quality == "high"
     assert seen[0].model == "gpt-image-2"
     assert seen[0].output_format == "png"
+    assert seen[0].upscale is None
     assert seen[0].frame_count is None
     assert seen[0].frame_duration_ms is None
 
 
 @pytest.mark.parametrize("output_format, options", [
-    ("png", {}), ("jpeg", {}), ("webp", {}), ("gif", {}),
+    ("png", {"upscale": True}), ("jpeg", {}), ("webp", {}), ("gif", {}),
     ("gif", {"frame_count": 2, "frame_duration_ms": 100}),
     ("gif", {"frame_count": 64, "frame_duration_ms": 10, "size": "64x64"}),
 ])
@@ -146,6 +148,7 @@ def test_formats_and_animation_options_reach_dispatch(api, output_format, option
     {"model": "gpt-image-2.6"}, {"model": "gpt-image-2.6-flare-unknown"},
     {"model": "gpt-image-2", "output_format": "gif"},
     {"model": "gpt-image-2.5-flare", "output_format": "gif"},
+    {"upscale": True},
     {"output_format": "png", "frame_count": 2},
     {"output_format": "jpeg", "frame_duration_ms": 100},
     {"frame_count": 0}, {"frame_count": 1}, {"frame_count": 65},
@@ -183,6 +186,20 @@ def test_engine_error_is_redacted_and_next_request_can_succeed(api):
     assert "private account" not in response.text
     app.state.generate = lambda payload: [dict(IMAGE)]
     assert post(client).status_code == 200
+
+
+def test_local_upscale_failure_is_actionable_and_redacted(api):
+    from cgimg.super_resolution import SuperResolutionError
+    app, client = api
+
+    def fail(_):
+        raise SuperResolutionError("private model path")
+
+    app.state.generate = fail
+    response = post(client, upscale=True)
+    assert_error(response, 503)
+    assert response.json()["error"]["code"] == "upscale_failed"
+    assert "private model path" not in response.text
 
 
 def test_exhausted_dispatch_capacity_returns_retryable_error(api):

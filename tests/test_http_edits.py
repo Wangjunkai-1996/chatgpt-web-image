@@ -45,11 +45,13 @@ def test_uploads_reuse_generation_dispatch(api, field, count):
     _, client, seen = api
     raw = picture()
     images = [(field, (f"ref-{index}.png", raw, "image/png")) for index in range(count)]
-    response = post(client, images=images, fields={"n": 2, "stream": "false", "size": "1536x1024", "quality": "high"})
+    response = post(client, images=images, fields={"n": 2, "stream": "false", "size": "1536x1024", "quality": "high",
+                                                  "upscale": "true"})
     assert response.status_code == 200
     assert len(response.json()["data"]) == 2
     payload = seen[0]
     assert isinstance(payload, ImageEditRequest)
+    assert payload.upscale is True
     assert (payload.model, payload.n, payload.size, payload.quality) == ("gpt-image-2.5-sunburst", 2, "1536x1024", "high")
     assert len(payload.reference_images) == count
     assert all(base64.b64decode(value.partition(",")[2]) == raw for value in payload.reference_images)
@@ -76,6 +78,7 @@ def test_forwarded_default_options_are_accepted(api):
     {"input_fidelity": "high"}, {"background": "transparent"}, {"moderation": "low"}, {"response_format": "url"},
     {"image": "https://invalid.test/private.png"}, {"image[]": "data:image/png;base64,aA=="},
     {"reference_images": "file:///tmp/private.png"}, {"prompt": " "},
+    {"upscale": "yes"}, {"upscale": "true", "model": "gpt-image-2.6-flare", "output_format": "gif"},
 ])
 def test_unsupported_fields_never_dispatch(api, fields):
     _, client, seen = api

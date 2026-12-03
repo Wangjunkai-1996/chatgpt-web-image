@@ -1,5 +1,9 @@
 """Unit tests for generate._collect_saved (the n-cap save loop, issue #5)."""
 import base64
+from io import BytesIO
+from pathlib import Path
+
+from PIL import Image
 
 from cgimg.engine import generate
 
@@ -32,3 +36,19 @@ def test_collect_saved_skips_empty_and_keeps_message(tmp_path):
     saved, message = generate._collect_saved(outputs, n=5, out_dir=str(tmp_path))
     assert len(saved) == 1        # blank b64 skipped, real one saved
     assert message == "working"   # last message surfaced for error reporting
+
+
+def test_save_native_images_as_png_with_matching_format_and_order(tmp_path):
+    jpeg, png = BytesIO(), BytesIO()
+    Image.new("CMYK", (24, 18), (0, 255, 255, 0)).save(jpeg, format="JPEG")
+    Image.new("RGBA", (11, 17), (0, 0, 255, 127)).save(png, format="PNG")
+    data = [{"b64_json": base64.b64encode(source.getvalue()).decode()} for source in (jpeg, png)]
+
+    saved, _ = generate._collect_saved([_Out("result", data=data)], n=2, out_dir=str(tmp_path))
+
+    assert [Path(path).suffix for path in saved] == [".png", ".png"]
+    with Image.open(saved[0]) as first, Image.open(saved[1]) as second:
+        assert (first.format, first.size) == ("PNG", (24, 18))
+        assert (second.format, second.size) == ("PNG", (11, 17))
+        assert second.getpixel((0, 0)) == (0, 0, 255, 127)
+    assert Path(saved[1]).read_bytes() == png.getvalue()

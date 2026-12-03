@@ -1,7 +1,10 @@
-"""Validated Sub2API request IDs for private image diagnostics."""
+"""Redacted web conversation observations and request correlation for image failures."""
+from contextlib import contextmanager
 import re
 
 REQUEST_ID_HEADER = "X-KKai-Image-Request-Id"
+REQUEST_ID_ENV = "CGIMG_SUB2API_REQUEST_ID"
+WORKER_DEADLINE_ENV = "CGIMG_WORKER_DEADLINE"
 _UUID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}", re.I | re.ASCII)
 
 
@@ -9,3 +12,54 @@ def request_id(value):
     if isinstance(value, str) and len(value) == 36 and _UUID.fullmatch(value):
         return value.lower()
     return None
+
+
+@contextmanager
+def observe_conversation(conversation, work):
+    if getattr(work, "purpose", None) != "generate":
+        yield
+        return
+
+    original = conversation.conversation_events
+
+    def observed(backend, *args, **kwargs):
+        # An isolated worker owns this hook. If the legacy pool tries again,
+        # keep the observations of its most recent conversation.
+        evidence = work.upstream_evidence = {"saw_event": False, "saw_done": False,
+                                             "moderation_blocked": False, "saw_conversation": False,
+                                             "saw_image_ref": False}
+        for event in original(backend, *args, **kwargs):
+            done = event.get("done") is True
+            evidence["saw_event"] |= not done
+            evidence["saw_done"] |= done
+            evidence["moderation_blocked"] |= event.get("blocked") is True
+            evidence["saw_conversation"] |= bool(event.get("conversation_id"))
+            if type(event.get("tool_invoked")) is bool:
+                evidence["tool_invoked"] = evidence.get("tool_invoked", False) or event["tool_invoked"]
+            if not evidence["saw_image_ref"]:
+                excluded = getattr(backend, "_cgimg_reference_ids", ())
+                evidence["saw_image_ref"] = any(item != "file_upload" and item not in excluded
+                                                for field in ("file_ids", "sediment_ids")
+                                                for item in event.get(field, ()))
+            yield event
+
+    conversation.conversation_events = observed
+    try:
+        yield
+    finally:
+        conversation.conversation_events = original
+
+
+def no_image_reason(work, *, saw_message, saw_result):
+    evidence = getattr(work, "upstream_evidence", {})
+    if evidence.get("moderation_blocked"):
+        return "moderation_blocked"
+    if saw_result:
+        return "missing_image_data"
+    if evidence and not evidence["saw_done"]:
+        return "incomplete_stream" if evidence["saw_event"] else "empty_stream"
+    if evidence.get("tool_invoked") or evidence.get("saw_image_ref"):
+        return "image_result_missing"
+    if saw_message and evidence.get("saw_done"):
+        return "text_only_response"
+    return "completed_without_image" if evidence.get("saw_done") else "no_image"

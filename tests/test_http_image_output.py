@@ -1,6 +1,9 @@
 """Validate complete images and preserve animation bytes without upstream calls."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import io
+from threading import Event
 
 import pytest
 from PIL import Image
@@ -104,6 +107,49 @@ def test_target_has_its_own_pixel_limit(monkeypatch):
     monkeypatch.setattr(output, "MAX_IMAGE_PIXELS", 48)
     with pytest.raises(ValueError, match="target image exceeds adapter pixel limit"):
         check(image_bytes(), "png", convert_static=True, target_size=(9, 6))
+
+
+@pytest.mark.parametrize("target,expected,uses_model", [
+    (None, (16, 12), True), ((30, 30), (30, 30), True), ((8, 8), (8, 8), False),
+])
+def test_super_resolution_enlarges_content_before_fitting(monkeypatch, target, expected, uses_model):
+    calls = []
+
+    def upscale(image, fitted_size):
+        calls.append(image.size)
+        return Image.new("RGB", fitted_size, "red")
+
+    monkeypatch.setattr(output.super_resolution, "upscale_to_fit", upscale)
+    actual = check(image_bytes(), "png", convert_static=True, target_size=target, upscale=True)
+    with Image.open(io.BytesIO(base64.b64decode(actual))) as image:
+        assert image.size == expected
+        assert image.getpixel((image.width // 2, image.height // 2)) == (
+            (255, 0, 0) if uses_model else (0, 45, 78))
+        if target:
+            assert image.getpixel((0, 0)) == (255, 255, 255)
+    assert calls == ([(8, 6)] if uses_model else [])
+
+
+def test_only_actual_enlargement_waits_for_inference_slot(monkeypatch):
+    attempted = Event()
+    flock = fcntl.flock
+
+    def observe_lock(handle, mode):
+        attempted.set()
+        flock(handle, mode)
+
+    monkeypatch.setattr(fcntl, "flock", observe_lock)
+    monkeypatch.setattr(output.super_resolution, "upscale_to_fit", lambda image, size: image.resize(size))
+    with open(output.__file__, "rb") as held, ThreadPoolExecutor(1) as workers:
+        flock(held, fcntl.LOCK_EX)
+        try:
+            pending = workers.submit(check, image_bytes(), "png", convert_static=True,
+                                     target_size=(16, 12), upscale=True)
+            assert attempted.wait(2) and not pending.done()
+            assert check(image_bytes(), "png", convert_static=True, target_size=(4, 3), upscale=True)
+        finally:
+            flock(held, fcntl.LOCK_UN)
+        assert pending.result(timeout=2)
 
 
 @pytest.mark.parametrize("raw,fmt,frames", [

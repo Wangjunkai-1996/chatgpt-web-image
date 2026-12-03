@@ -40,7 +40,7 @@ class _Out:
 
     def __init__(self):
         self.kind = "result"
-        self.data = [{"b64_json": base64.b64encode(b"\x89PNGfake").decode()}]
+        self.data = [{"b64_json": base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode()}]
         self.text = None
 
 
@@ -78,14 +78,45 @@ def test_render_mode_sends_prompt_verbatim(engine):
     assert engine["request"].images  # the render is attached
 
 
-def test_logo_mode_still_enhances(engine):
+@pytest.mark.parametrize("mode", ["logo", "asset"])
+def test_logo_mode_still_enhances(engine, mode):
     generate.generate_image("launch poster", out_dir=engine["out"],
-                            ref_image=engine["ref"], ref_mode="logo")
+                            ref_image=engine["ref"], ref_mode=mode)
     assert engine["rewrites"] == ["enhance"]
     assert engine["request"].prompt == "ENHANCED" + ref_suffix("logo")
+    assert engine["request"].images == [base64.b64encode(b"\x89PNGref").decode()]
 
 
-def test_render_mode_without_ref_image_is_ignored(engine):
-    generate.generate_image("plain", out_dir=engine["out"], ref_mode="render")
+@pytest.mark.parametrize("reference", [None, ""])
+def test_render_mode_without_ref_image_is_ignored(engine, reference):
+    generate.generate_image("plain", out_dir=engine["out"], ref_mode="render", ref_image=reference)
     assert engine["rewrites"] == ["enhance"]
     assert engine["request"].images is None
+    assert engine["request"].prompt == "ENHANCED"
+
+
+@pytest.mark.parametrize("style, expected_prompt, expected_rewrites, expected_instruction", [
+    ("auto", "Product photo", [], "Create a NEW image"),
+    ("slide", "TEMPLATED", ["template"], "create a NEW slide"),
+    ("fintech", "TEMPLATED", ["template"], "create a NEW slide"),
+])
+def test_style_reference_uses_the_requested_design(engine, style, expected_prompt,
+                                                   expected_rewrites, expected_instruction):
+    generate.generate_image("Product photo", out_dir=engine["out"], enhance=False,
+                            style=style, ref_image=engine["ref"])
+    request = engine["request"]
+    assert engine["rewrites"] == expected_rewrites
+    assert request.prompt.startswith(expected_prompt)
+    assert request.prompt.count(expected_instruction) == 1
+    assert request.images == [base64.b64encode(b"\x89PNGref").decode()]
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_unreadable_reference_fails_before_text_or_image_generation(engine, tmp_path, empty):
+    reference = tmp_path / "invalid.png"
+    if empty:
+        reference.touch()
+    with pytest.raises(ValueError if empty else FileNotFoundError):
+        generate.generate_image("Product photo", ref_image=str(reference))
+    assert engine["rewrites"] == []
+    assert engine["request"] is None

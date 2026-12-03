@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import logging
+import time
 
 import cgimg._vendor_path  # noqa: F401
 from cgimg.engine import account_wiring, image_thinking  # installs existing hooks
 from cgimg.engine.upstream_model import use_upstream_model
 from cgimg.http_image_output import InvalidImageOutput, checked_image
 from cgimg.http_image_models import IMPLEMENTED_WEB_MODELS
+from cgimg.http_image_trace import no_image_reason, observe_conversation
 from cgimg.http_web_gif import use_gif_results
 from cgimg.http_web_edit import use_edit_uploads
 from cgimg import http_diagnostics as diag, super_resolution
@@ -20,15 +22,16 @@ from services.protocol.conversation import ConversationRequest, stream_image_out
 logging.getLogger("chatgpt2api").disabled = True
 
 
-def generate_images(payload, work=None) -> list[dict[str, str]]:
-    diag.enter(work, "process")
+def generate_images(payload, work=None, *, trace=None) -> list[dict[str, str]]:
+    trace = work if work is not None else trace
+    diag.enter(trace, "process")
     if payload.model not in IMPLEMENTED_WEB_MODELS:
         raise ValueError("unsupported web image model")
-    if payload.upscale:
+    if payload.explicit_upscale:
         try:
             super_resolution.ensure_upscale_ready()
         except super_resolution.SuperResolutionError as exc:
-            diag.capture(work, exc, code="upscale_failed")
+            diag.capture(trace, exc, code="upscale_failed")
             raise
     # Keep the vendor's picture route; the requested model is sent unchanged on
     # both web requests by the existing driver override. Legacy Image 2 keeps its
@@ -36,8 +39,9 @@ def generate_images(payload, work=None) -> list[dict[str, str]]:
     model = None if payload.model == "gpt-image-2" else payload.model
     references = getattr(payload, "reference_images", ())
     with (use_upstream_model(model), (use_edit_uploads() if references else nullcontext()),
-          (use_gif_results() if payload.output_format == "gif" else nullcontext())):
-        return _generate_images(payload, work)
+          (use_gif_results() if payload.output_format == "gif" else nullcontext()),
+          observe_conversation(conversation, trace)):
+        return _generate_images(payload, work, trace)
 
 
 def _web_prompt(payload):
@@ -52,24 +56,38 @@ def _web_prompt(payload):
     return payload.prompt + "\n\n" + " ".join(hints)
 
 
-def _generate_images(payload, work=None):
+def _generate_images(payload, work, trace):
     size = resolve_size(payload.size)
-    target_size = None
-    if payload.output_format != "gif" and "x" in payload.size.lower():
-        width, height = map(int, size.split("x"))
-        target_size = (width, height)
-    upscale = target_size is not None if payload.upscale is None else payload.upscale
+    target_size = payload.target_size
+    upscale = payload.allow_ai_upscale
     request = ConversationRequest(model="gpt-image-2", prompt=_web_prompt(payload),
                                   images=list(getattr(payload, "reference_images", ())),
                                   size=size, n=payload.n,
                                   quality=payload.quality, response_format="b64_json")
     data: list[dict[str, str]] = []
     image_thinking.set_thinking("auto")
-    # This HTTP transport returns base64 only; do not create unused URL copies.
-    # The HTTP dispatcher gives each job its own process for this temporary hook.
-    save_image_bytes = conversation.save_image_bytes
-    conversation.save_image_bytes = lambda *_args, **_kwargs: ""
+    # Scope Base64 result formatting to this one-image worker process.
+    format_image_result = conversation.format_image_result
+
+    def format_http_result(items, prompt, response_format, base_url=None, created=None, message=""):
+        if response_format != "b64_json":
+            return format_image_result(items, prompt, response_format, base_url, created, message)
+        started = time.monotonic()
+        images = []
+        for item in items:
+            encoded = str(item.get("b64_json") or "").strip()
+            if encoded:
+                revised_prompt = str(item.get("revised_prompt") or prompt).strip() or prompt
+                images.append({"b64_json": encoded, "url": "", "revised_prompt": revised_prompt})
+        result = {"created": created or int(time.time()), "data": images}
+        if message and not images:
+            result["message"] = message
+        diag.timing(trace, "formatter", time.monotonic() - started)
+        return result
+
+    conversation.format_image_result = format_http_result
     stream = None
+    saw_message = saw_result = False
     try:
         if work is not None:
             from cgimg.http_upstream import outputs
@@ -77,27 +95,29 @@ def _generate_images(payload, work=None):
         else:
             stream = stream_image_outputs_with_pool(request)
         for output in stream:
+            saw_message |= output.kind == "message"
             if output.kind != "result":
                 continue
+            saw_result = True
             for item in output.data:
                 encoded = item.get("b64_json")
                 if not encoded:
                     continue
-                diag.enter(work, "process")
+                diag.enter(trace, "process")
                 try:
                     checked = checked_image(encoded, payload.output_format, convert_static=True,
                                             target_size=target_size, upscale=upscale,
                                             frame_count=payload.frame_count,
-                                            frame_duration_ms=payload.frame_duration_ms)
+                                            frame_duration_ms=payload.frame_duration_ms, trace=trace)
                 except super_resolution.SuperResolutionError as exc:
-                    diag.capture(work, exc, code="upscale_failed")
+                    diag.capture(trace, exc, code="upscale_failed")
                     raise
                 except Exception as exc:
                     # PIL also uses OSError without an errno for malformed data.
                     invalid = (isinstance(exc, (ValueError, SyntaxError, EOFError))
                                or isinstance(exc, OSError) and exc.errno is None)
                     code = "invalid_image" if invalid else "local_processing_error"
-                    diag.capture(work, exc, code=code)
+                    diag.capture(trace, exc, code=code)
                     raise InvalidImageOutput("invalid upstream image output") from None
                 data.append({"b64_json": checked})
                 if len(data) >= payload.n:
@@ -107,13 +127,18 @@ def _generate_images(payload, work=None):
                     return data
     except (InvalidImageOutput, super_resolution.SuperResolutionError):
         raise
-    except Exception:
+    except Exception as exc:
         # Preserve already generated images if the account runs out mid-request.
         if not data:
+            if work is None:
+                diag.capture(trace, exc)
             raise
     finally:
-        conversation.save_image_bytes = save_image_bytes
+        conversation.format_image_result = format_image_result
         image_thinking.set_thinking("auto")
         if stream is not None and hasattr(stream, "close"):
             stream.close()
+    if not data:
+        reason = no_image_reason(trace, saw_message=saw_message, saw_result=saw_result)
+        diag.capture(trace, None, code="no_image", terminal_reason=reason)
     return data

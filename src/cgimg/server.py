@@ -30,9 +30,12 @@ def generate_image(prompt: str, aspect: str = "16:9", n: int = 1,
                    reserve_corner: str | None = None,
                    ref_image: str | None = None,
                    ref_mode: RefMode = "style",
-                   model: str | None = None) -> dict:
-    """Generate image(s) from a text prompt at the given aspect ratio
-    (16:9, 1:1, 3:4, 4:3, 9:16, or WxH). Returns saved PNG file paths.
+                   model: str | None = None, upscale: bool = False) -> dict:
+    """Generate PNG images using the chosen web composition ratio.
+
+    Use 16:9, 1:1, 3:4, 4:3, 9:16, or WxH to select the closest ratio.
+    The web backend determines the native pixel dimensions. Returns saved paths.
+    Set upscale=True to double both native dimensions with local AI super-resolution.
 
     When enhance is True (default), the prompt is auto-expanded via the ChatGPT
     text path before drawing. style='slide' = clean editorial slide (light cream,
@@ -42,8 +45,8 @@ def generate_image(prompt: str, aspect: str = "16:9", n: int = 1,
     point, sparse input expanded). style='auto' is the general default.
 
     thinking sets reasoning effort before drawing: 'auto' (ChatGPT default) or
-    'standard'/'extended'/'max' (increasing). Higher effort improves rendered-text
-    fidelity (e.g. Vietnamese diacritics) at the cost of speed.
+    'standard'/'extended'/'max' (increasing). Higher effort can improve rendered
+    text, including Vietnamese diacritics, and can take longer.
 
     brand_colors (list of hex like ['#10B981']) forces a palette; reserve_corner
     (e.g. 'top-left') keeps a corner clear for a logo and bans model-drawn
@@ -51,9 +54,10 @@ def generate_image(prompt: str, aspect: str = "16:9", n: int = 1,
 
     ref_image: path to a reference image the model SEES while drawing (like
     dragging an image into ChatGPT). ref_mode='style' (default) borrows only the
-    reference's look (palette/layout/typography), not its content.
-    ref_mode='logo' (alias 'asset') places that real logo/brand asset into the
-    image EXACTLY as given (no redraw/invent) - use this for logos.
+    reference's look while keeping your requested content. style='slide' and
+    style='fintech' use a slide-specific reference instruction.
+    ref_mode='logo' (alias 'asset') asks the model to preserve the logo's text,
+    colors, shape and proportions. Use branded_deck to composite the original asset.
     ref_mode='render' (aliases 'restyle', 'architecture') restyles a 3D render of
     a building: massing, floors, openings, roof and camera stay the same, only
     materials, lighting and landscaping change; enhance/style/brand_colors are
@@ -66,13 +70,16 @@ def generate_image(prompt: str, aspect: str = "16:9", n: int = 1,
     return {"paths": _gen(prompt, aspect=aspect, n=n, out_dir=out_dir,
                           enhance=enhance, style=style, thinking=thinking,
                           brand_colors=brand_colors, reserve_corner=reserve_corner,
-                          ref_image=ref_image, ref_mode=ref_mode, model=model)}
+                          ref_image=ref_image, ref_mode=ref_mode, model=model, upscale=upscale)}
 
 
 @mcp.tool()
 def build_pptx(image_paths: list[str], out_path: str = "deck.pptx",
                aspect: str = "16:9") -> dict:
-    """Assemble existing image files into a full-bleed PowerPoint deck."""
+    """Assemble images in input order into a full-bleed PowerPoint deck.
+
+    Slide aspect ratios are 16:9, 1:1, 3:4 and 9:16.
+    """
     from cgimg.ppt.builder import build_pptx as _build
     return {"path": _build(image_paths, out_path, aspect=aspect)}
 
@@ -84,18 +91,20 @@ def generate_slide_deck(prompts: list[str], aspect: str = "16:9",
                         thinking: Thinking = DECK_THINKING,
                         brand_colors: list[str] | None = None,
                         reserve_corner: str | None = None,
-                        model: str | None = None) -> dict:
+                        model: str | None = None, upscale: bool = False) -> dict:
     """Generate one image per prompt then assemble them into a PPTX deck.
+    Slide aspect ratios are 16:9, 1:1, 3:4 and 9:16.
+    Set upscale=True for local 2x AI super-resolution on the generated images.
 
     Each prompt should be the CONTENT of one slide. style='slide' (default here)
     applies a clean editorial presentation design (light, restrained accent, one
     hero visual, short labels, takeaway banner) — pass raw slide content and the
-    enhancer designs it. Set enhance=False to send prompts verbatim (a slide style
-    or brand_colors/reserve_corner still apply via the offline template).
+    enhancer designs it. Set enhance=False to skip text-model expansion. Slide
+    style and brand options still apply via an offline template.
 
     thinking ('auto'/'standard'/'extended'/'max', default 'max') sets image
-    reasoning effort; 'max' renders Vietnamese text most reliably. brand_colors +
-    reserve_corner work as in generate_image. Slides are named s01.png, s02.png...
+    reasoning effort. brand_colors and reserve_corner work as in generate_image.
+    Slides are named s01.png, s02.png and so on.
 
     If every logged-in account runs out of image quota mid-deck, generation stops
     and a PARTIAL deck is returned: the result carries incomplete=True, generated,
@@ -106,40 +115,44 @@ def generate_slide_deck(prompts: list[str], aspect: str = "16:9",
     from cgimg.engine.decks import build_slide_deck
     return build_slide_deck(prompts, aspect=aspect, out_pptx=out_pptx, out_dir=out_dir,
                             enhance=enhance, style=style, brand_colors=brand_colors,
-                            reserve_corner=reserve_corner, thinking=thinking, model=model)
+                            reserve_corner=reserve_corner, thinking=thinking, model=model, upscale=upscale)
 
 
 @mcp.tool()
 def branded_deck(logo_path: str, prompts: list[str], aspect: str = "16:9",
                  out_pptx: str = "deck.pptx", out_dir: str = "out",
                  logo_position: str = "top-left", logo_scale: float = 0.15,
-                 thinking: Thinking = DECK_THINKING, model: str | None = None) -> dict:
+                 thinking: Thinking = DECK_THINKING, model: str | None = None,
+                 upscale: bool = False) -> dict:
     """Build a branded slide deck: auto-detect brand colors from the logo, generate
     slides in those colors, composite the original logo onto each slide, assemble PPTX.
+    Slide aspect ratios are 16:9, 1:1, 3:4 and 9:16.
+    Set upscale=True for local 2x AI super-resolution before placing the logo.
 
     thinking ('auto'/'standard'/'extended'/'max', default 'max') sets image
-    reasoning effort; 'max' renders Vietnamese text most reliably. Pass 'auto'
-    only when speed matters more than text accuracy. model ('gpt-6', ...; default
+    reasoning effort. model ('gpt-6', ...; default
     None = gpt-5-5) picks the orchestrating chat model; see list_models."""
     from cgimg.branding.deck import branded_deck as _bd
     return _bd(logo_path, prompts, aspect=aspect, out_pptx=out_pptx, out_dir=out_dir,
                logo_position=logo_position, logo_scale=logo_scale, thinking=thinking,
-               model=model)
+               model=model, upscale=upscale)
 
 
 @mcp.tool()
 def styled_deck(ref_image: str, prompts: list[str], aspect: str = "16:9",
                 out_pptx: str = "deck.pptx", out_dir: str = "out",
-                thinking: Thinking = DECK_THINKING, model: str | None = None) -> dict:
-    """Generate a deck matching a reference design image's style and colors (content not copied).
+                thinking: Thinking = DECK_THINKING, model: str | None = None,
+                upscale: bool = False) -> dict:
+    """Generate slides with your content and the reference image's style and colors.
+    Slide aspect ratios are 16:9, 1:1, 3:4 and 9:16.
+    Set upscale=True for local 2x AI super-resolution on the generated images.
 
     thinking ('auto'/'standard'/'extended'/'max', default 'max') sets image
-    reasoning effort; 'max' renders Vietnamese text most reliably. Pass 'auto'
-    only when speed matters more than text accuracy. model ('gpt-6', ...; default
+    reasoning effort. model ('gpt-6', ...; default
     None = gpt-5-5) picks the orchestrating chat model; see list_models."""
     from cgimg.branding.deck import styled_deck as _sd
     return _sd(ref_image, prompts, aspect=aspect, out_pptx=out_pptx, out_dir=out_dir,
-               thinking=thinking, model=model)
+               thinking=thinking, model=model, upscale=upscale)
 
 
 @mcp.tool()

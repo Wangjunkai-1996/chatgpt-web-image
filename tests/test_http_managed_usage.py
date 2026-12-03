@@ -242,7 +242,7 @@ def test_real_worker_sends_private_failure_evidence_to_parent(account, caplog):
     from cgimg import http_dispatch
 
     work = managed.claim_generation(account, 30)
-    payload = SimpleNamespace(model_dump_json=lambda: '{"prompt":"private-prompt", BROKEN}')
+    payload = SimpleNamespace(model_dump_json=lambda **_: '{"prompt":"private-prompt", BROKEN}')
     with pytest.raises(RuntimeError, match="Managed worker failed"):
         http_dispatch.run_managed(work, payload, timeout=15)
 

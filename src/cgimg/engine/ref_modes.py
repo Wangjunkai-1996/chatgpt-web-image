@@ -3,8 +3,8 @@
 The attached image is always SEEN by the model; the mode decides what it should
 do with it:
   "style"                              - borrow the LOOK only (palette, layout,
-                                         typography); never copy its text/content.
-                                         Used by styled_deck.
+                                         typography); keep the requested content.
+                                         Select the slide wording for slide requests.
   "logo" / "asset"                     - the reference IS a real brand asset; place
                                          it into the image exactly as given.
   "render" / "restyle" / "architecture" - the reference is a 3D render of a real
@@ -14,6 +14,16 @@ do with it:
 from __future__ import annotations
 
 _STYLE_SUFFIX = (
+    " QUAN TRỌNG: Ảnh đính kèm CHỈ là tham chiếu PHONG CÁCH THỊ GIÁC "
+    "(màu sắc, bố cục, ánh sáng và không khí). Hãy tạo ảnh MỚI với nội dung "
+    "đã cho ở trên. KHÔNG sao chép chủ thể, chữ hay nội dung cụ thể từ ảnh "
+    "tham chiếu. (IMPORTANT: use the attached image as a VISUAL-STYLE "
+    "reference only for color, composition, lighting and mood. Create a NEW "
+    "image with the requested content above. Do not copy the reference's "
+    "subjects, text or specific content.)"
+)
+
+_SLIDE_STYLE_SUFFIX = (
     " QUAN TRỌNG: Ảnh đính kèm CHỈ là tham chiếu PHONG CÁCH THIẾT KẾ "
     "(bảng màu, bố cục, kiểu chữ, không khí, hoạ tiết trang trí). TUYỆT ĐỐI "
     "KHÔNG sao chép chữ, tiêu đề, hay nội dung cụ thể trong ảnh tham chiếu. "
@@ -61,10 +71,10 @@ def is_render_mode(ref_mode: str) -> bool:
     return ref_mode in _RENDER_MODES
 
 
-def ref_suffix(ref_mode: str) -> str:
+def ref_suffix(ref_mode: str, *, slide: bool = False) -> str:
     """Pick the reference-image instruction for the given mode (default: style)."""
     if is_render_mode(ref_mode):
         return _RENDER_SUFFIX
     if ref_mode in _LOGO_MODES:
         return _LOGO_SUFFIX
-    return _STYLE_SUFFIX
+    return _SLIDE_STYLE_SUFFIX if slide else _STYLE_SUFFIX

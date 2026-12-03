@@ -1,0 +1,118 @@
+"""Image failure diagnostics across the HTTP, worker and usage boundaries."""
+from types import SimpleNamespace
+import base64
+import io
+import json
+
+from fastapi.testclient import TestClient
+from PIL import Image
+import pytest
+
+from cgimg import http_diagnostics as diag, http_dispatch, http_generate, http_managed_usage as usage
+from cgimg.http_api import ImageRequest, create_app
+from cgimg.http_image_trace import REQUEST_ID_HEADER, observe_conversation
+
+KEY = "diagnostic-fixture-key-long-enough"
+REQUEST_ID = "01234567-89ab-4cde-8f01-23456789abcd"
+
+
+@pytest.mark.parametrize("editing", [False, True])
+@pytest.mark.parametrize("header", [REQUEST_ID.upper(), "invalid-private-id", None])
+def test_request_id_does_not_enter_worker_body_or_http_response(editing, header):
+    seen = []
+    app = create_app(KEY)
+    app.state.accounts = lambda: [object()]
+    app.state.generate = lambda payload: seen.append(payload) or []
+    headers = {"Authorization": f"Bearer {KEY}"}
+    if header is not None:
+        headers[REQUEST_ID_HEADER] = header
+    with TestClient(app) as client:
+        if editing:
+            image = io.BytesIO()
+            Image.new("RGB", (4, 4)).save(image, format="PNG")
+            response = client.post("/v1/images/edits", headers=headers, data={"prompt": "edit"},
+                                   files={"image": ("ref.png", image.getvalue(), "image/png")})
+        else:
+            response = client.post("/v1/images/generations", headers=headers, json={"prompt": "generate"})
+    payload, = seen
+    assert payload._sub2api_request_id == (REQUEST_ID if header == REQUEST_ID.upper() else None)
+    assert response.status_code == 502
+    assert REQUEST_ID_HEADER not in response.headers
+    if header is not None:
+        assert header.lower() not in response.text.lower() and header.lower() not in payload.model_dump_json().lower()
+
+
+@pytest.mark.parametrize("events,output_kind,expected,seen_ref", [
+    ([{"type": "moderation", "blocked": True}, {"done": True}], "message", "moderation_blocked", False),
+    ([{"type": "conversation.event", "tool_invoked": True}], "message", "incomplete_stream", False),
+    ([], "message", "empty_stream", False),
+    ([{"done": True, "tool_invoked": True}], "message", "image_result_missing", False),
+    ([{"done": True, "file_ids": ["private-output-id"]}], "message", "image_result_missing", True),
+    ([{"done": True, "file_ids": ["private-input-id"], "tool_invoked": False}], "message", "text_only_response", False),
+    ([{"done": True}], "result", "missing_image_data", False),
+])
+def test_terminal_evidence_is_safe_and_does_not_change_usage(monkeypatch, caplog, events, output_kind, expected, seen_ref):
+    payload = ImageRequest(prompt="private prompt")
+    work = SimpleNamespace(purpose="generate", sub2api_request_id=REQUEST_ID)
+    account, lease = {"quota_remaining": 5}, {"possibly_submitted": True}
+    usage.begin(account, lease, 0)
+    backend = SimpleNamespace(_cgimg_reference_ids={"private-input-id"})
+    conversation = http_generate.conversation
+
+    def original(*_args, **_kwargs):
+        return iter(events)
+
+    def outputs(_request):
+        for _ in conversation.conversation_events(backend):
+            pass
+        yield SimpleNamespace(kind=output_kind, data=[], text="private upstream reply")
+
+    monkeypatch.setattr(conversation, "conversation_events", original)
+    monkeypatch.setattr(http_generate, "stream_image_outputs_with_pool", outputs)
+    assert http_generate.generate_images(payload, trace=work) == []
+    assert conversation.conversation_events is original
+    usage.settle(account, lease, "no_image", work=work, exit_code=0)
+    event, = usage.receipt(account)["recent_usage"]
+    record = json.loads(caplog.records[-1].getMessage())
+    assert event["charge"] == "unknown" and account["quota_remaining"] == 5
+    assert event["diagnostic"] == {k: record[k] for k in ("id", "stage", "code")}
+    assert record["terminal_reason"] == expected
+    assert record["upstream"]["saw_image_ref"] is seen_ref
+    assert record["sub2api_request_id"] == REQUEST_ID
+    assert "private" not in caplog.text and REQUEST_ID not in json.dumps(event)
+
+
+def test_legacy_and_managed_workers_copy_correlation_without_serializing_it(monkeypatch, caplog):
+    payload = ImageRequest(prompt="private prompt")
+    payload._sub2api_request_id = REQUEST_ID
+    managed = SimpleNamespace(purpose="generate")
+    monkeypatch.setattr(http_dispatch.http_managed, "claim_generation", lambda *_: managed)
+    monkeypatch.setattr(http_dispatch, "run_managed", lambda work, *_: work.sub2api_request_id)
+    assert http_dispatch.run_image("legacy", payload) == REQUEST_ID
+
+    monkeypatch.setattr(http_dispatch.http_managed, "claim_generation", lambda *_: None)
+    monkeypatch.setattr(http_dispatch, "claim_account", lambda *_, **_kw: "lease")
+    monkeypatch.setattr(http_dispatch, "release_account", lambda *_: None)
+
+    def run(_command, **options):
+        assert options["env"]["CGIMG_SUB2API_REQUEST_ID"] == REQUEST_ID
+        assert REQUEST_ID not in options["input"]
+        return SimpleNamespace(returncode=0, stdout='{"data":[]}')
+
+    monkeypatch.setattr(http_dispatch.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="no image"):
+        http_dispatch.run_image("legacy", payload)
+    assert json.loads(caplog.records[-1].getMessage())["sub2api_request_id"] == REQUEST_ID
+
+
+def test_observations_reset_between_legacy_conversations():
+    def events(_backend, items):
+        return iter(items)
+
+    conversation = SimpleNamespace(conversation_events=events)
+    work = SimpleNamespace(purpose="generate")
+    with observe_conversation(conversation, work):
+        list(conversation.conversation_events(object(), [{"blocked": True, "done": True}]))
+        list(conversation.conversation_events(object(), [{"tool_invoked": False}]))
+    assert work.upstream_evidence == {"saw_event": True, "saw_done": False, "moderation_blocked": False,
+                                      "saw_conversation": False, "saw_image_ref": False, "tool_invoked": False}

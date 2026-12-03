@@ -1,11 +1,11 @@
-"""cgimg CLI: login / accounts / logout / models / gen / deck / ppt / branded / styled."""
+"""cgimg CLI for accounts, image generation, local super-resolution and slides."""
 from __future__ import annotations
 import argparse
 import sys
 from typing import get_args
 
 from cgimg.cli_accounts import _cmd_accounts, _cmd_logout
-from cgimg.cli_args import add_brand_args, add_model_arg, add_thinking_arg
+from cgimg.cli_args import IMAGE_ASPECT_HELP, PPTX_ASPECT_HELP, add_brand_args, add_image_args, add_upscale_command
 from cgimg.cli_models import _cmd_models
 from cgimg.console import force_utf8
 from cgimg.types import DECK_THINKING, RefMode, Style
@@ -38,7 +38,7 @@ def _cmd_gen(args: argparse.Namespace) -> int:
                            thinking=args.thinking, brand_colors=brand_colors,
                            reserve_corner=args.reserve_corner,
                            ref_image=args.ref_image, ref_mode=args.ref_mode,
-                           model=args.model)
+                           model=args.model, upscale=args.upscale)
     for p in paths:
         print(p)
     return 0
@@ -78,7 +78,7 @@ def _cmd_deck(args: argparse.Namespace) -> int:
     result = build_slide_deck(_load_prompts(args), aspect=args.aspect, out_pptx=args.out,
                               out_dir=args.out_dir, enhance=args.enhance, style=args.style,
                               brand_colors=brand_colors, reserve_corner=args.reserve_corner,
-                              thinking=args.thinking, model=args.model)
+                              thinking=args.thinking, model=args.model, upscale=args.upscale)
     _print_deck(result)
     return 0
 
@@ -94,7 +94,7 @@ def _cmd_branded(args: argparse.Namespace) -> int:
     result = branded_deck(args.logo_path, args.prompts, aspect=args.aspect,
                           out_pptx=args.out, out_dir=args.out_dir,
                           logo_position=args.position, logo_scale=args.scale,
-                          thinking=args.thinking, model=args.model)
+                          thinking=args.thinking, model=args.model, upscale=args.upscale)
     _print_deck(result, colors=True)
     return 0
 
@@ -103,7 +103,7 @@ def _cmd_styled(args: argparse.Namespace) -> int:
     from cgimg.branding.deck import styled_deck
     result = styled_deck(args.ref_image, args.prompts, aspect=args.aspect,
                          out_pptx=args.out, out_dir=args.out_dir,
-                         thinking=args.thinking, model=args.model)
+                         thinking=args.thinking, model=args.model, upscale=args.upscale)
     _print_deck(result, colors=True)
     return 0
 
@@ -112,6 +112,7 @@ def main(argv: list[str] | None = None) -> int:
     force_utf8()  # UTF-8 output so non-ASCII paths/emails never crash a cp1252 console
     p = argparse.ArgumentParser(prog="cgimg")
     sub = p.add_subparsers(dest="cmd", required=True)
+    add_upscale_command(sub)
 
     lg = sub.add_parser("login", help="log in a ChatGPT account (additive - run again to add more)")
     lg.add_argument("--callback", default=None, help="callback URL or code (step 2)")
@@ -132,29 +133,27 @@ def main(argv: list[str] | None = None) -> int:
 
     g = sub.add_parser("gen")
     g.add_argument("prompt")
-    g.add_argument("--aspect", default="16:9")
+    g.add_argument("--aspect", default="16:9", help=IMAGE_ASPECT_HELP)
     g.add_argument("--n", type=int, default=1)
     g.add_argument("--out", default="out")
-    g.add_argument("--no-enhance", dest="enhance", action="store_false",
-                   help="skip auto-expanding the prompt via the ChatGPT text path")
+    g.add_argument("--no-enhance", dest="enhance", action="store_false", help="skip text-model expansion")
     g.add_argument("--style", default="auto", choices=list(get_args(Style)),
                    help="'slide' = clean editorial; 'fintech' = light-blue dashboard")
-    add_thinking_arg(g)
-    add_model_arg(g)
+    add_image_args(g)
     add_brand_args(g)
     g.add_argument("--ref-image", dest="ref_image", default=None,
                    help="path to a reference image the model SEES while drawing")
     g.add_argument("--ref-mode", dest="ref_mode", default="style",
                    choices=list(get_args(RefMode)),
-                   help="'style' = borrow only its look (default); 'logo'/'asset' = "
-                        "place that real logo into the image; 'render'/'restyle'/"
+                   help="'style' = borrow its look (default), with slide wording for slide/fintech. "
+                        "'logo'/'asset' = ask the model to preserve the logo. 'render'/'restyle'/"
                         "'architecture' = restyle a building render, keep its architecture")
     g.set_defaults(func=_cmd_gen, enhance=True)
 
     pp = sub.add_parser("ppt")
     pp.add_argument("images", nargs="+")
     pp.add_argument("--out", default="deck.pptx")
-    pp.add_argument("--aspect", default="16:9")
+    pp.add_argument("--aspect", default="16:9", help=PPTX_ASPECT_HELP)
     pp.set_defaults(func=_cmd_ppt)
 
     br = sub.add_parser("branded")
@@ -162,11 +161,10 @@ def main(argv: list[str] | None = None) -> int:
     br.add_argument("--prompts", nargs="+", required=True)
     br.add_argument("--out", default="deck.pptx")
     br.add_argument("--out-dir", dest="out_dir", default="out")
-    br.add_argument("--aspect", default="16:9")
+    br.add_argument("--aspect", default="16:9", help=PPTX_ASPECT_HELP)
     br.add_argument("--position", default="top-left")
     br.add_argument("--scale", type=float, default=0.15)
-    add_thinking_arg(br, DECK_THINKING)
-    add_model_arg(br)
+    add_image_args(br, DECK_THINKING)
     br.set_defaults(func=_cmd_branded)
 
     st = sub.add_parser("styled")
@@ -174,9 +172,8 @@ def main(argv: list[str] | None = None) -> int:
     st.add_argument("--prompts", nargs="+", required=True)
     st.add_argument("--out", default="deck.pptx")
     st.add_argument("--out-dir", dest="out_dir", default="out")
-    st.add_argument("--aspect", default="16:9")
-    add_thinking_arg(st, DECK_THINKING)
-    add_model_arg(st)
+    st.add_argument("--aspect", default="16:9", help=PPTX_ASPECT_HELP)
+    add_image_args(st, DECK_THINKING)
     st.set_defaults(func=_cmd_styled)
 
     dk = sub.add_parser("deck", help="generate a multi-slide PPTX (one image per prompt)")
@@ -186,12 +183,11 @@ def main(argv: list[str] | None = None) -> int:
                      help="file with one prompt per line (blank lines and # comments skipped)")
     dk.add_argument("--out", default="deck.pptx")
     dk.add_argument("--out-dir", dest="out_dir", default="out")
-    dk.add_argument("--aspect", default="16:9")
+    dk.add_argument("--aspect", default="16:9", help=PPTX_ASPECT_HELP)
     dk.add_argument("--no-enhance", dest="enhance", action="store_false",
                     help="skip the LLM enhance; a --style still applies via offline template")
     dk.add_argument("--style", default="slide", choices=list(get_args(Style)))
-    add_thinking_arg(dk, DECK_THINKING)
-    add_model_arg(dk)
+    add_image_args(dk, DECK_THINKING)
     add_brand_args(dk)
     dk.set_defaults(func=_cmd_deck, enhance=True)
 

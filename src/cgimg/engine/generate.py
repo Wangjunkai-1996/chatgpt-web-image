@@ -8,13 +8,20 @@ import base64
 import os
 import sys
 import time
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from PIL import Image
 
 # Make the vendored `services.*` / `utils.*` importable; this also sets the
 # vendored config's required auth-key env var (single source: see _vendor_path).
 import cgimg._vendor_path  # noqa: F401  (side-effect: _vendor on sys.path + auth-key env)
 
 from cgimg.sizes import resolve_size
+from cgimg import super_resolution
 from cgimg.types import RefMode, Style, Thinking
+from cgimg.upscale_file import upscale_file
 
 # Importing this wires the multi-account pool into the vendored shim AND forces
 # sequential generation (side effects on import); it also exposes the pool
@@ -55,11 +62,16 @@ def _collect_saved(outputs, n: int, out_dir: str) -> tuple[list[str], str]:
                 b64 = str(item.get("b64_json") or "").strip()
                 if not b64:
                     continue
-                path = os.path.join(
-                    out_dir, f"img-{int(time.time() * 1000)}-{len(saved)}.png"
-                )
-                with open(path, "wb") as f:
-                    f.write(base64.b64decode(b64))
+                data = base64.b64decode(b64)
+                if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                    with Image.open(BytesIO(data)) as image, BytesIO() as png:
+                        if image.mode == "CMYK":
+                            image = image.convert("RGB")
+                        image.save(png, format="PNG")
+                        data = png.getvalue()
+                path = os.path.join(out_dir, f"img-{time.time_ns()}-{len(saved)}.png")
+                with open(path, "xb") as f:
+                    f.write(data)
                 saved.append(path)
         if len(saved) >= n:
             break
@@ -79,6 +91,9 @@ def generate_image(
     brand_colors: list[str] | None = None,
     reserve_corner: str | None = None,
     model: str | None = None,
+    upscale: bool = False,
+    *,
+    slide_reference: bool = False,
 ) -> list[str]:
     """Generate n image(s) and save them as PNGs. Returns saved file paths.
 
@@ -91,7 +106,7 @@ def generate_image(
       ref_mode="style" (default) - match the reference's DESIGN STYLE only
         (palette, layout, typography, mood); its text/content is NOT copied.
       ref_mode="logo" (alias "asset") - the reference IS a real logo/brand asset;
-        the model places it into the image exactly as given (no redraw/invent).
+        ask the model to preserve its text, colors, shape and proportions.
       ref_mode="render" (aliases "restyle", "architecture") - the reference is a
         3D render of a building; keep massing, openings and camera, change only
         materials, lighting and landscaping. All prompt rewriting (enhance and the
@@ -113,6 +128,17 @@ def generate_image(
     chosen server-side. See engine/upstream_model.py.
     """
     size = resolve_size(aspect)
+    encoded: list[str] | None = None
+    if ref_image:
+        ref_path = Path(ref_image)
+        data = ref_path.read_bytes()
+        if not data:
+            raise ValueError("reference image is empty")
+        mime = "image/jpeg" if ref_path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+        encoded = encode_images([(data, mime, ref_path.name)])
+
+    if upscale:
+        super_resolution.ensure_upscale_ready()
     render = bool(ref_image) and is_render_mode(ref_mode)
     if render:
         print("[render] restyling a building render; prompt sent verbatim", file=sys.stderr)
@@ -128,14 +154,8 @@ def generate_image(
                                   reserve_corner=reserve_corner)
         print(f"[template] styled prompt ({len(prompt)} chars, no LLM)", file=sys.stderr)
 
-    encoded: list[str] | None = None
     if ref_image:
-        prompt = prompt + ref_suffix(ref_mode)
-        ext = os.path.splitext(ref_image)[1].lower()
-        mime = "image/jpeg" if ext in (".jpg", ".jpeg") else "image/png"
-        with open(ref_image, "rb") as f:
-            data = f.read()
-        encoded = encode_images([(data, mime, os.path.basename(ref_image))])
+        prompt += ref_suffix(ref_mode, slide=slide_reference or style in _SLIDE_STYLES)
 
     request = ConversationRequest(
         model="gpt-image-2",
@@ -165,4 +185,15 @@ def generate_image(
         raise RuntimeError(
             f"image generation produced no images. Engine said: {message or '(no message)'}"
         )
+    if upscale:
+        for path in map(Path, saved):
+            try:
+                with TemporaryDirectory(dir=path.parent) as staging:
+                    enlarged = Path(staging) / path.name
+                    upscale_file(path, enlarged)
+                    enlarged.replace(path)
+            except Exception as exc:
+                raise super_resolution.SuperResolutionError(
+                    f"Super-resolution failed. Native image saved at {path}: {exc}"
+                ) from exc
     return saved
