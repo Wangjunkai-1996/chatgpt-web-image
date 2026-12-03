@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import partial
 import logging
 import math
 import time
 
 from cgimg import http_diagnostics as diag, http_managed as managed
 from cgimg.auth import reset_at, tokens
+from cgimg.http_image_poll import poll_policy_error
 from cgimg.http_upstream_transport import _safe_json, classify, install_hooks
 from cgimg.http_upstream_errors import UpstreamHTTPError, transport_code
 
@@ -139,10 +141,12 @@ def perform_maintenance(work):
 def outputs(work, request):
     from services.protocol import conversation
     from services.config import config
-    from services.openai_backend_api import ImagePollTimeoutError, ImageStreamHardTimeoutError
+    from services.openai_backend_api import ImagePollTimeoutError, ImageStreamHardTimeoutError, OpenAIBackendAPI
     token = refresh_if_due(work)
     diag.enter(work, "prepare")
     backend = _new_backend(token, work)
+    backend._find_content_policy_error_in_conversation = partial(
+        poll_policy_error, prompt=request.prompt, check=OpenAIBackendAPI._find_content_policy_error_in_conversation)
     stages = {"uploading": "upload", "bootstrapping": "prepare", "getting_token": "prepare",
               "preparing_conversation": "prepare", "starting_generation": "generate",
               "generating": "stream", "receiving_image": "download"}

@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 import time
 from uuid import uuid4
 
-from cgimg import http_accounts as store, http_diagnostics as diag
+from cgimg import http_accounts as store, http_diagnostics as diag, http_leases as leases
 from cgimg.http_managed_schema import (L, M, OBSERVATION_CODES, OBSERVATION_STAGES, _epoch,
                                       safe_int)
 
@@ -130,13 +130,22 @@ def finish(work, code=None, *, exit_code=None):
         rows = store._read_all()
         _, row = store._find(rows, work.account_id)
         lease = row.get(L)
-        if not lease or lease.get("id") != work.lease_id:
+        if (not lease or lease.get("id") != work.lease_id or
+                not lease.get("usage_pending") or row[M]["active_revision"] != work.active_revision):
             if code is None:
                 # A stop raced with stdout validation. Its revocation already finalized this attempt.
                 raise RuntimeError("Managed worker lease was revoked")
             return
-        if settle(row[M], lease, code, work=work, exit_code=exit_code):
-            store._save_all(rows)
+        if code is None and not leases._active(row, time.time()):
+            raise RuntimeError("Managed worker lease expired")
+        settle(row[M], lease, code, work=work, exit_code=exit_code)
+        # A failed child can exit normally with an empty or malformed response
+        # after submission. Only the durable submission flag survives restart.
+        if code is None or (not lease["possibly_submitted"] and code not in {"worker_timeout", "worker_interrupted"}):
+            del row[L]
+            if row[M]["state"] == "draining":
+                row[M]["state"] = "pending_validation"
+        store._save_all(rows)
 
 
 def _safe_time(value):

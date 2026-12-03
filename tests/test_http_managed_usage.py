@@ -57,6 +57,13 @@ def run(account, monkeypatch, outcome):
             if outcome == "invalid":
                 self.returncode = 1
                 return "invalid_image", ""
+            if outcome in {"submitted_empty", "submitted_blank_image", "submitted_bad_json", "submitted_failure"}:
+                managed.mark_submit(work)
+                self.returncode = int(outcome == "submitted_failure")
+                if outcome == "submitted_bad_json":
+                    return '{"data":', ""
+                if outcome == "submitted_blank_image":
+                    return '{"data":[{"b64_json":""}]}', ""
             return json.dumps({"data": [{"b64_json": "synthetic"}] if outcome == "success" else []}), ""
 
         def kill(self):
@@ -66,7 +73,7 @@ def run(account, monkeypatch, outcome):
     if outcome == "success":
         assert dispatch.run_managed(work) == [{"b64_json": "synthetic"}]
     else:
-        with pytest.raises(RuntimeError):
+        with pytest.raises((RuntimeError, ValueError)):
             dispatch.run_managed(work)
     usage.finish(work, "worker_failed")  # A replay or the late worker cannot double-count.
     return latest()
@@ -132,6 +139,45 @@ def test_expired_lease_replacement_and_cycle_change(account, monkeypatch):
     new_cycle = run(account, monkeypatch, "success")
     assert new_cycle["cycle_success_ranges"] == [[1, 1]]
     assert new_cycle["successful_images_total"] == 2
+
+
+@pytest.mark.parametrize("outcome,code", [
+    ("submitted_empty", "no_image"), ("submitted_blank_image", "no_image"),
+    ("submitted_bad_json", "worker_protocol_error"), ("submitted_failure", "worker_failed"),
+])
+def test_submitted_failure_keeps_lease_and_settles_once(account, monkeypatch, outcome, code):
+    row = run(account, monkeypatch, outcome)
+    event, = row["recent_usage"]
+    assert (event["charge"], event["diagnostic"]["code"], row["quota_remaining"]) == ("unknown", code, 2)
+    assert row["successful_images_total"] == 0
+    with pytest.raises(RuntimeError, match="unavailable"):
+        managed.claim_generation(account, 30)
+
+
+def test_failed_settlement_remains_claimed_until_recovery(account, monkeypatch):
+    from cgimg import http_dispatch
+
+    work = managed.claim_generation(account, 30)
+
+    def failed_start(*args, **kwargs):
+        raise FileNotFoundError("worker unavailable")
+
+    def failed_save(rows):
+        raise OSError("account storage unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(http_dispatch.subprocess, "Popen", failed_start)
+        patch.setattr(store, "_save_all", failed_save)
+        with pytest.raises(OSError):
+            http_dispatch.run_managed(work)
+    assert latest()["recent_usage"] == []
+    with pytest.raises(RuntimeError, match="unavailable"):
+        managed.claim_generation(account, 30)
+    usage.finish(work, "worker_start_failed")
+    next_work = managed.claim_generation(account, 30)
+    usage.finish(work, "worker_start_failed")
+    assert managed.can_finish(next_work)
+    assert [event["charge"] for event in latest()["recent_usage"]] == ["unused"]
 
 
 def test_legacy_records_and_explicit_total(account):

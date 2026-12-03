@@ -205,6 +205,13 @@ def install_hooks(backend, work):
                 report(issue)
                 raise issue
             yield raw
+            if isinstance(payload, dict) and payload.get("type") == "moderation":
+                moderation = payload.get("moderation_response")
+                if isinstance(moderation, dict) and moderation.get("blocked") is True:
+                    from services.openai_backend_api import ImageContentPolicyError
+                    # The upstream explicitly blocked this submission. Stop even if
+                    # it emitted no human-readable message. Its charge is unknown.
+                    raise ImageContentPolicyError("Image request blocked by upstream moderation.")
 
     backend.session.request = guarded_request
     backend._stream_picture_conversation = guarded_stream

@@ -12,7 +12,7 @@ import anyio.to_thread
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from cgimg.http_accounts import load_dispatch_accounts
 from cgimg.http_dispatch import CapacityError, Dispatcher
@@ -20,6 +20,7 @@ from cgimg.http_edits import MAX_REFERENCE_IMAGES, read_edit_request, validate_r
 from cgimg import http_dispatch, http_management_api
 from cgimg.http_maintenance import Maintenance
 from cgimg.http_image_models import ImageModel, IMPLEMENTED_WEB_MODELS, MAX_GIF_FRAMES, MAX_GIF_PIXELS
+from cgimg.http_image_trace import REQUEST_ID_HEADER, request_id
 from cgimg.http_image_validation import ImageOptionError, ImageQuality, invalid_image_fields
 from cgimg.sizes import resolve_size
 from cgimg.super_resolution import SuperResolutionError
@@ -27,6 +28,7 @@ from cgimg.super_resolution import SuperResolutionError
 
 class ImageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    _sub2api_request_id: str | None = PrivateAttr(default=None)
     model: ImageModel = "gpt-image-2"
     prompt: str = Field(min_length=1, max_length=32000)
     n: int = Field(default=1, ge=1, le=4, strict=True)
@@ -151,12 +153,14 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
                 "created": 0, "owned_by": "chatgpt-web-image"} for model in IMPLEMENTED_WEB_MODELS]}
 
     @app.post("/v1/images/generations", dependencies=[Depends(authenticate)])
-    def generate(payload: ImageRequest):
+    def generate(payload: ImageRequest, request: Request):
+        payload._sub2api_request_id = request_id(request.headers.get(REQUEST_ID_HEADER))
         if not app.state.accounts():
             raise failure(503, "upstream_not_configured", "Import a ChatGPT account first.")
         try:
             data = app.state.generate(payload)
-        except CapacityError:
+        except CapacityError as exc:
+            exc.log_rejection(payload._sub2api_request_id)
             raise failure(429, "server_busy", "Image workers or eligible accounts are busy.",
                           **{"Retry-After": "10"}) from None
         except SuperResolutionError:
@@ -175,13 +179,15 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
         try:
             edit_uploads.acquire_nowait()
         except anyio.WouldBlock:
+            CapacityError("Reference upload validation is busy.", reason="edit_upload_busy",
+                          max_workers=max_concurrency).log_rejection(request.headers.get(REQUEST_ID_HEADER))
             raise failure(429, "server_busy", "Reference upload validation is busy.",
                           **{"Retry-After": "10"}) from None
         try:
             payload = await read_edit_request(request, ImageEditRequest)
         finally:
             edit_uploads.release()
-        return await anyio.to_thread.run_sync(generate, payload)
+        return await anyio.to_thread.run_sync(generate, payload, request)
 
     if management:
         http_management_api.mount(app, management, api_key, http_dispatch.cancel_managed)

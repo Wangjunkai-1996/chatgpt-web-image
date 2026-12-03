@@ -1,6 +1,7 @@
 """Bounded image scheduling: separate processes, one job per ChatGPT account."""
 from __future__ import annotations
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
@@ -11,6 +12,7 @@ import time
 
 from cgimg.auth import reset_at
 from cgimg.http_accounts import account_aliases, cooldown_account, load_dispatch_accounts
+from cgimg.http_capacity import CapacityError, busy_account_reason, positive_quota_hint
 from cgimg.http_leases import busy_aliases, claim_account, release_account
 from cgimg import http_diagnostics as diag, http_managed, http_managed_usage
 from cgimg.super_resolution import SuperResolutionError
@@ -38,7 +40,6 @@ def _run_managed(work, payload, timeout, channel_args):
     args = [sys.executable, "-m", "cgimg.http_worker", work.account_id, work.lease_id]
     if work.purpose != "generate":
         args.append("--maintenance")
-    uncertain = False
     failure = "worker_start_failed"
     exit_code = None
     try:
@@ -54,7 +55,6 @@ def _run_managed(work, payload, timeout, channel_args):
         try:
             stdout, _ = process.communicate(payload.model_dump_json() if payload else "", timeout=timeout)
         except subprocess.TimeoutExpired as exc:
-            uncertain = True
             failure = "worker_timeout"
             process.kill()
             process.communicate()
@@ -67,8 +67,7 @@ def _run_managed(work, payload, timeout, channel_args):
                 failure = "worker_interrupted"
             elif stdout.strip() == "invalid_image":
                 failure = "invalid_image"
-            uncertain = exit_code < 0 or http_managed.may_have_submitted(work)
-            if stdout.strip() == "upscale_failed":
+            elif stdout.strip() == "upscale_failed":
                 failure = "upscale_failed"
                 raise SuperResolutionError("Local AI upscaling failed")
             raise RuntimeError("Managed worker failed")
@@ -82,7 +81,7 @@ def _run_managed(work, payload, timeout, channel_args):
         if not isinstance(result, list) or (result and not isinstance(result[0], dict)):
             raise ValueError("Invalid managed worker result")
         failure = "no_image"
-        if not result or not isinstance(result[0].get("b64_json"), str):
+        if not result or not isinstance(result[0].get("b64_json"), str) or not result[0]["b64_json"].strip():
             raise RuntimeError("Managed worker returned no image")
         failure = None
         return result[:1]
@@ -95,15 +94,10 @@ def _run_managed(work, payload, timeout, channel_args):
     finally:
         with _process_lock:
             _processes.pop((work.account_id, work.lease_id), None)
-        try:
+        if work.purpose == "generate":
             http_managed_usage.finish(work, failure, exit_code=exit_code)
-        finally:
-            if not uncertain:
-                http_managed.release(work)
-
-
-class CapacityError(RuntimeError):
-    """Every execution slot or eligible account is currently unavailable."""
+        elif failure not in {"worker_timeout", "worker_interrupted"}:
+            http_managed.release(work)
 
 
 def run_image(account_id, payload):
@@ -164,22 +158,33 @@ class Dispatcher:
         with self._lock:
             slots = min(count, self.max_concurrency - len(self._active))
             if slots <= 0:
-                raise CapacityError("All image workers are busy.")
+                raise CapacityError("All image workers are busy.", reason="worker_limit",
+                                    active_workers=len(self._active), max_workers=self.max_concurrency)
             now = time.time()
             accounts = sorted(self._load(), key=lambda a: self._last_used.get(a["_cgimg_http_id"], 0))
             used = set().union(*self._active.values()) if self._active else set()
             used.update(busy_aliases(accounts, now))
             chosen = []
+            excluded = Counter()
             for account in accounts:
                 aliases = account_aliases(account)
                 restore = reset_at.to_epoch(account.get("restore_at"), now) or 0
                 try:
                     refresh_error = float(account.get("refresh_error_at") or 0)
                 except (TypeError, ValueError):
+                    excluded["invalid_refresh_hint"] += 1
                     continue
-                if not account.get("access_token") or used & aliases or restore > now:
+                if not account.get("access_token"):
+                    excluded["missing_token"] += 1
+                    continue
+                if used & aliases:
+                    excluded[busy_account_reason(account, self._active, now)] += 1
+                    continue
+                if restore > now:
+                    excluded["quota_cooldown"] += 1
                     continue
                 if refresh_error and now - refresh_error < 300:
+                    excluded["refresh_cooldown"] += 1
                     continue
                 identifier = account["_cgimg_http_id"]
                 self._active[identifier] = aliases
@@ -189,7 +194,10 @@ class Dispatcher:
                 if len(chosen) == slots:
                     break
             if not chosen:
-                raise CapacityError("No idle account with available quota hints.")
+                raise CapacityError("No idle account with available quota hints.", reason="no_eligible_accounts",
+                                    sampled_at=now, active_workers=len(self._active), max_workers=self.max_concurrency,
+                                    candidate_rows=len(accounts), eligible_rows=0, excluded_rows=dict(excluded),
+                                    positive_quota_rows=sum(positive_quota_hint(account) for account in accounts))
             return chosen
 
     def _execute(self, identifier, payload):
@@ -204,7 +212,7 @@ class Dispatcher:
             return self._generate(payload)
         # Multiple CPU inference processes can exceed the container's memory limit.
         if not self._upscale_lock.acquire(blocking=False):
-            raise CapacityError("Local AI upscaling is busy")
+            raise CapacityError("Local AI upscaling is busy", reason="upscale_busy", max_workers=self.max_concurrency)
         try:
             return self._generate(payload)
         finally:
