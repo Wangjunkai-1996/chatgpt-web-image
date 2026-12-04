@@ -15,6 +15,7 @@ from cgimg.http_managed_schema import (L, OBSERVATION_CODES, TERMINAL_ENDPOINTS,
 def _checked(m):
     m["checked_at"] = timestamp()
     m["failures"] = 0
+    m["quota_failures"] = 0
 
 
 def _quota(m, remaining, reset, total):
@@ -119,6 +120,7 @@ class UpstreamIssue(Exception):
     delay: int | None = None
     personal: bool = False
     recorded: bool = False
+    observed_user: str | None = None
 
 
 def record_issue(work, issue, *, generation_evidence=True):
@@ -130,8 +132,23 @@ def record_issue(work, issue, *, generation_evidence=True):
             usage.note_issue(row.get(L), issue)
         if m["state"] in {"reauth_required", "review_required"}:
             return
-        if work.purpose == "validate":
-            _observe(m, work, issue)
+        if (work.purpose in {"validate", "maintain"} and m["state"] != "draining"
+                and issue.kind == "transient" and (issue.stage, issue.endpoint, issue.code) == (
+                    "quota", "web_conversation_init", "quota_unknown")):
+            _observe(m, work, issue, None if work.purpose == "validate" else m["web_user_id"])
+            # Count missing-quota responses across maintenance workers. Only a
+            # verified proof or a new management revision starts a fresh budget.
+            failures = m["quota_failures"] = min(m.get("quota_failures", 0) + 1, 3)
+            if failures < 3:
+                if work.purpose == "maintain":
+                    m["state"] = "quota_wait"
+                _backoff(m, 60 * 2 ** (failures - 1))
+            else:
+                m.update(state="review_required", next_check_at=None)
+                m.pop("pending", None)
+                row.pop(L, None)
+        elif work.purpose == "validate":
+            _observe(m, work, issue, issue.observed_user)
             if issue.kind in {"transient", "rate_limit", "integration_error"}:
                 _backoff(m, issue.delay)
             else:
@@ -153,7 +170,7 @@ def record_issue(work, issue, *, generation_evidence=True):
             if issue.kind == "auth_invalid" and m["observation"] is None:
                 _observe(m, work, issue, m["web_user_id"])
         else:
-            _observe(m, work, issue, m["web_user_id"])
+            _observe(m, work, issue, issue.observed_user if issue.kind == "identity_conflict" else m["web_user_id"])
             if issue.kind == "auth_invalid":
                 m.update(state="reauth_required", next_check_at=None)
             elif issue.kind in {"rate_limit", "transient", "integration_error"}:

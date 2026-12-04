@@ -1,15 +1,15 @@
 """Managed upstream account checks, rotation, and image execution."""
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from functools import partial
 import logging
-import math
 import re
 import time
 
 from cgimg import http_diagnostics as diag, http_managed as managed
-from cgimg.auth import reset_at, tokens
+from cgimg.auth import tokens
+from cgimg.http_account_proof import Proof, parse_proof, validate_account, validate_identity
 from cgimg.http_image_poll import poll_policy_error
 from cgimg.http_upstream_transport import _safe_json, classify, install_hooks
 from cgimg.http_upstream_errors import UpstreamHTTPError, transport_code
@@ -18,55 +18,12 @@ Issue = managed.UpstreamIssue
 logging.getLogger("chatgpt2api").disabled = True
 
 
-@dataclass(frozen=True)
-class Proof:
-    user_id: str
-    email: str
-    workspace_id: str
-    remaining: int
-    reset: str | None
-    total: int | None = None
-
-
 def _new_backend(access_token, work):
     import cgimg._vendor_path  # noqa: F401
     from services.openai_backend_api import OpenAIBackendAPI
     # Account lookup only supplies optional transport hints. It must never select,
     # refresh, or fall back to another account for managed work.
     return install_hooks(OpenAIBackendAPI(access_token=access_token), work)
-
-
-def parse_proof(me, account, init):
-    if (not isinstance(me, dict) or not managed.nonblank(me.get("id"))
-            or not managed.nonblank(me.get("email"))):
-        raise Issue("identity_conflict", "identity", "web_me", "identity_mismatch")
-    if not isinstance(account, dict) or not managed.nonblank(account.get("plan_type")):
-        raise Issue("plan_unconfirmed", "plan", "web_accounts", "plan_missing")
-    if account.get("is_deactivated") is True:
-        raise Issue("workspace_issue", "plan", "web_accounts", "deactivated_workspace")
-    plan = account["plan_type"].lower()
-    # A verified Free default account can omit account_structure. Reject an
-    # explicit conflict and keep the personal marker required for paid evidence.
-    default_structure = "personal" if plan == "free" else None
-    if (account.get("account_structure", default_structure) != "personal"
-            or not managed.nonblank(account.get("account_id"))):
-        raise Issue("plan_unconfirmed", "plan", "web_accounts", "plan_conflict")
-    if plan != "free":
-        if plan in {"plus", "pro", "team", "business", "enterprise", "edu"}:
-            raise Issue("plan_paid", "plan", "web_accounts", "paid_plan")
-        raise Issue("plan_unconfirmed", "plan", "web_accounts", "plan_conflict")
-    entries = init.get("limits_progress") if isinstance(init, dict) else None
-    quotas = [entry for entry in entries if isinstance(entry, dict) and entry.get("feature_name") == "image_gen"] if isinstance(entries, list) else []
-    if len(quotas) != 1 or not managed.safe_int(quotas[0].get("remaining")):
-        raise Issue("plan_unconfirmed", "quota", "web_conversation_init", "quota_unknown")
-    now = time.time()
-    reset = reset_at._parse(quotas[0].get("reset_after"), now)
-    reset = managed.timestamp(reset) if reset is not None and math.isfinite(reset) and reset <= now + 7 * 86400 else None
-    total = quotas[0].get("total")
-    if not managed.safe_int(total, quotas[0]["remaining"]):
-        total = None
-    return Proof(me["id"].strip(), me["email"].strip(), account["account_id"].strip(),
-                 quotas[0]["remaining"], reset, total)
 
 
 def refresh_if_due(work):
@@ -111,9 +68,15 @@ def refresh_if_due(work):
 def inspect(work):
     row, m = managed.snapshot(work)
     token = m["pending"]["access_token"] if work.purpose == "validate" else refresh_if_due(work)
+    expected_identity = {"email": m["pending"]["expected_email"] if work.purpose == "validate" else m["email"],
+                         "user_id": m["web_user_id"], "workspace_id": m["workspace_id"]}
     backend = _new_backend(token, work)
     try:
-        return parse_proof(backend._get_me(), backend._get_default_account(), backend._get_conversation_init())
+        me = backend._get_me()
+        user_id, _ = validate_identity(me, expected_identity)
+        account = backend._get_default_account()
+        validate_account(account, expected_identity, observed_user=user_id)
+        return parse_proof(me, account, backend._get_conversation_init(), expected_identity=expected_identity)
     finally:
         backend.close()
 

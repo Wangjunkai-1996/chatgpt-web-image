@@ -72,7 +72,7 @@ def receive(source, account_id, command, key, cancel=lambda *_: None):
             row = {store.ID_FIELD: uuid.uuid4().hex, M: m}
             rows.append(row)
         m.update(accepted_revision=revision, operation_id=operation, desired_state=state,
-                 permanent=command["permanent"], digest=fingerprint, failures=0)
+                 permanent=command["permanent"], digest=fingerprint, failures=0, quota_failures=0)
         m.pop("pending", None)
         m["next_check_at"] = None
         if state == "active":
