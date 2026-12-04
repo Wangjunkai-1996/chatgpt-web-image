@@ -24,7 +24,26 @@
 
 编辑以生成结果原文件为输入。目视确认杯身和把手由蓝色改为红色，黄色圆形、杯型、构图及背景保留。以 NewAPI 请求 ID 逐笔核对消费记录，以响应的 `X-Request-ID` 对上 `8d84620` 图服的诊断事件。两笔在核账时均未见错误、取消、退款或重复扣费记录。
 
-公开用量查询被 Cloudflare 返回 403/1010，逐笔核账通过服务器内网的同一鉴权接口完成。两笔请求均未出现 429。单次样本中图服耗时最长的是上游流阶段，输出编码和参考图接收未显出需要优先优化的瓶颈。并发时的 429、端到端 p95 和质量对照仍需更多样本。脱敏请求记录、图服事件及图片保存在本机 `.deploy/business-acceptance-20261204T011727Z/`。
+首次公开用量查询被 Cloudflare 返回 403/1010，当时逐笔核账通过服务器内网的同一鉴权接口完成。公网查询已于后续收尾中修正验收客户端并复验，详见下节。两笔生图请求均未出现 429。单次样本中图服耗时最长的是上游流阶段，输出编码和参考图接收未显出需要优先优化的瓶颈。并发时的 429、端到端 p95 和质量对照仍需更多样本。脱敏请求记录、图服事件及图片保存在本机 `.deploy/business-acceptance-20261204T011727Z/`。
+
+### 公网查账 403 收尾
+
+2026-12-04 09:47–09:51（北京时间），在同一 Mac、同一 Key、同一路径下复验。初次请求返回 403，响应带有 `CF-Ray`，缺少 NewAPI 请求 ID。验收客户端补上自身产品标识后，公网用量和日志接口都返回 HTTP 200、业务成功及 NewAPI 请求 ID。这次变更仅涉及验收客户端，Cloudflare 的具体拦截规则未经核查。
+
+| 公网 GET | 有效 Key、显式客户端标识 | 无 Key、相同客户端标识 |
+| --- | --- | --- |
+| `/api/usage/token/` | HTTP 200，`code: true`，Token 有效 | HTTP 401，`Token not provided` |
+| `/api/log/token` | HTTP 200，`success: true`，两笔消费记录匹配 | HTTP 401，`Token not provided` |
+
+本机验收脚本 `.deploy/business-acceptance-20261204T011727Z/reconcile.py` 已固定客户端标识，并改为从 Mac 直接查询公开 HTTPS 接口。图服事件仍按原两笔请求 ID 通过 SSH 读取。原内网证据保留在 `accounting-and-traces.json`，新增公网证据单独保存为 `public-accounting-and-traces.json`；不发起新的生图请求。对比和未鉴权检查的脱敏记录保存在 `.deploy/closeout-20261204T014753Z/`。这些本机验收资产不纳入 Git。
+
+以下命令均通过，公网证据再次核对了两张图片的尺寸、参考图身份、各一笔消费、图服处理结果和租约释放。本次只修正本机验收脚本及记录，没有生产应用或 Cloudflare 配置变更，无需重新部署或运行全量测试。
+
+```sh
+python3 -B .deploy/business-acceptance-20261204T011727Z/reconcile.py
+python3 -B .deploy/business-acceptance-20261204T011727Z/verify.py public-accounting-and-traces.json
+git diff --check
+```
 
 ## 发布后发现的交付边界
 
