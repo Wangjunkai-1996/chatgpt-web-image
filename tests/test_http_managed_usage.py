@@ -106,14 +106,22 @@ def test_error_is_local_to_work_and_charge_needs_evidence(account, monkeypatch, 
     assert event.get("http_status") == (401 if outcome == "issue" else None)
     assert "secret-" not in json.dumps(row)
     if outcome == "timeout":
-        # The unknown debit blocks attribution until a real quota check, including across restart.
+        assert (row["state"], row["quota_remaining"]) == ("quota_wait", None)
+        assert managed.claim_maintenance() is None  # Preserve the submitted request's live lease.
         with store._locked():
             rows = store._read_all()
             rows[0][managed.L]["expires"] = 0
             store._save_all(rows)
-        after = run(account, monkeypatch, "success")
-        assert "slot" not in after["recent_usage"][-1]
-        assert len(after["recent_usage"]) == 2
+        assert store.load_dispatch_accounts() == []
+        with pytest.raises(RuntimeError, match="unavailable"):
+            managed.claim_generation(account, 30)
+        check = managed.claim_maintenance()
+        managed.complete_maintenance(check, upstream.Proof("user", "sample@example.test", "personal", 0,
+                                                           row["quota_reset_at"], 5))
+        managed.release(check)
+        assert (latest()["state"], latest()["quota_remaining"]) == ("quota_wait", 0)
+        assert latest()["recent_usage"] == row["recent_usage"]
+        assert store.load_dispatch_accounts() == []
 
 
 def test_expired_lease_replacement_and_cycle_change(account, monkeypatch):
@@ -124,21 +132,39 @@ def test_expired_lease_replacement_and_cycle_change(account, monkeypatch):
         rows = store._read_all()
         rows[0][managed.L]["expires"] = expired_at
         store._save_all(rows)
-    after = run(account, monkeypatch, "success")
-    assert usage._epoch(after["recent_usage"][0]["at"]) == expired_at
-    assert [(e["charge"], e.get("slot")) for e in after["recent_usage"]] == [("unknown", None), ("used", None)]
-    with store._locked():
-        rows = store._read_all()
-        rows[0][managed.M]["next_check_at"] = None
-        store._save_all(rows)
+    assert store.load_dispatch_accounts() == []
+    with pytest.raises(RuntimeError, match="unavailable"):
+        managed.claim_generation(account, 30)
     check = managed.claim_maintenance()
+    after = latest()
+    assert usage._epoch(after["recent_usage"][0]["at"]) == expired_at
+    assert [(e["charge"], e.get("slot")) for e in after["recent_usage"]] == [("unknown", None)]
     managed.complete_maintenance(check, upstream.Proof("user", "sample@example.test", "personal", 5,
                                 managed.timestamp(time.time() + 900), 5))
     managed.release(check)
     assert latest()["last_used_at"] == after["last_used_at"]
     new_cycle = run(account, monkeypatch, "success")
     assert new_cycle["cycle_success_ranges"] == [[1, 1]]
-    assert new_cycle["successful_images_total"] == 2
+    assert new_cycle["successful_images_total"] == 1
+
+
+def test_legacy_uncertain_balance_is_rechecked_and_respects_backoff(account, monkeypatch):
+    row = run(account, monkeypatch, "submitted_failure")
+    with store._locked():
+        rows = store._read_all()
+        rows[0][managed.L]["expires"] = 0
+        rows[0][managed.M].update(state="ready", next_check_at=managed.timestamp(time.time() + 3600))
+        store._save_all(rows)
+    assert (latest()["state"], latest()["quota_remaining"]) == ("quota_wait", None)
+    assert store.load_dispatch_accounts() == []
+    with pytest.raises(RuntimeError, match="unavailable"):
+        managed.claim_generation(account, 30)
+    check = managed.claim_maintenance()
+    assert latest()["usage_revision"] > row["usage_revision"]
+    managed.record_issue(check, upstream.classify(429, {}, "quota", "web_conversation_init", "600"))
+    managed.release(check)
+    assert managed.claim_maintenance() is None
+    assert store.load_dispatch_accounts() == []
 
 
 @pytest.mark.parametrize("outcome,code", [
@@ -148,7 +174,7 @@ def test_expired_lease_replacement_and_cycle_change(account, monkeypatch):
 def test_submitted_failure_keeps_lease_and_settles_once(account, monkeypatch, outcome, code):
     row = run(account, monkeypatch, outcome)
     event, = row["recent_usage"]
-    assert (event["charge"], event["diagnostic"]["code"], row["quota_remaining"]) == ("unknown", code, 2)
+    assert (event["charge"], event["diagnostic"]["code"], row["quota_remaining"]) == ("unknown", code, None)
     assert row["successful_images_total"] == 0
     with pytest.raises(RuntimeError, match="unavailable"):
         managed.claim_generation(account, 30)
@@ -228,7 +254,7 @@ def test_same_cycle_missing_total_preserves_verified_quota(account, monkeypatch)
 
 
 @pytest.mark.parametrize("mode,charge,remaining", [("upscale_preflight", "unused", 2),
-                         ("upscale_submitted", "unknown", 2), ("upscale_debited", "used", 1)])
+                         ("upscale_submitted", "unknown", None), ("upscale_debited", "used", 1)])
 def test_local_upscale_error_only_claims_observed_charge(account, monkeypatch, mode, charge, remaining):
     row = run(account, monkeypatch, mode)
     event, = row["recent_usage"]

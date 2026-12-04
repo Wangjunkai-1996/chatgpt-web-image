@@ -98,14 +98,17 @@ def _save_all(accounts: list[dict]) -> None:
 
 def load_dispatch_accounts() -> list[dict]:
     """Return token-bearing rows, assigning durable dispatch IDs under a file lock."""
+    from cgimg.http_managed_usage import needs_quota_recheck
+
     with _locked():
         accounts = _read_all()
+        now = time.time()
         ready, seen, changed = [], set(), False
         for account in accounts:
             if not isinstance(account, dict) or not str(account.get("access_token") or "").strip():
                 continue
             managed = account.get(MANAGED_FIELD)
-            if managed and managed["state"] != "ready":
+            if managed and (managed["state"] != "ready" or needs_quota_recheck(account, now)):
                 continue
             identity = account.get(ID_FIELD)
             if not isinstance(identity, str) or not identity.strip() or identity in seen:

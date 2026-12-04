@@ -5,11 +5,27 @@ from uuid import uuid4
 
 from cgimg import http_accounts as store, http_diagnostics as diag, http_leases as leases
 from cgimg.http_managed_schema import (L, M, OBSERVATION_CODES, OBSERVATION_STAGES, _epoch,
-                                      safe_int)
+                                      safe_int, timestamp)
 
 HISTORY_LIMIT = 64
 RANGE_LIMIT = 256
 LOCAL_CODES = diag.LOCAL_CODES
+
+
+def needs_quota_recheck(row, now):
+    if row[M].get("usage_balance_uncertain"):
+        return True
+    # A worker can die after sending the request but before settling its lease.
+    lease = row.get(L)
+    return (isinstance(lease, dict) and lease.get("purpose") == "generate"
+            and lease.get("possibly_submitted") and not lease.get("usage_debited")
+            and not leases._active(row, now))
+
+
+def require_quota_recheck(m, now):
+    m["usage_balance_uncertain"] = True
+    if m.get("state") == "ready":
+        m.update(state="quota_wait", next_check_at=timestamp(now))
 
 
 def advance(m):
@@ -109,7 +125,7 @@ def settle(m, lease, code=None, *, ended_at=None, work=None, exit_code=None):
             event["charge"] = "unknown" if lease["possibly_submitted"] else "unused"
         if event["charge"] == "unknown":
             event.pop("slot", None)
-            m["usage_balance_uncertain"] = True
+            require_quota_recheck(m, now)
     else:
         event["charge"] = "used"
         if "slot" in event:

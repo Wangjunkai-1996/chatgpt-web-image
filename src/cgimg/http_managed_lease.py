@@ -27,20 +27,27 @@ def _claimable(rows, row, purpose, now):
     if _binding_aliases(row) & leases.busy_aliases(rows, now):
         return False
     if purpose == "generate":
-        return m["state"] == "ready" and m["desired_state"] == "active" and bool(m["quota_remaining"])
+        return (m["state"] == "ready" and m["desired_state"] == "active" and bool(m["quota_remaining"])
+                and not usage.needs_quota_recheck(row, now))
     due = _epoch(m["next_check_at"]) <= now
     if purpose == "validate":
         return m["state"] in {"pending_validation", "draining"} and due
-    return m["state"] in {"ready", "quota_wait"} and due
+    return (m["state"] in {"ready", "quota_wait"} and due
+            or m["state"] == "ready" and usage.needs_quota_recheck(row, now))
 
 
 def _claim(row, purpose, duration, now):
+    m = row[M]
+    recheck = purpose == "maintain" and usage.needs_quota_recheck(row, now)
     expired = row.get(L)
     if expired:
-        usage.settle(row[M], expired, "worker_interrupted", ended_at=expired["expires"])
+        usage.settle(m, expired, "worker_interrupted", ended_at=expired["expires"])
+    if recheck and m["state"] == "ready":
+        # Republish older rows whose unknown debit was recorded before the dispatch guard.
+        usage.require_quota_recheck(m, now)
+        usage.advance(m)
     lease_id = uuid.uuid4().hex
     row[L] = {"id": lease_id, "expires": now + duration, "purpose": purpose, "possibly_submitted": False}
-    m = row[M]
     if purpose == "generate":
         usage.begin(m, row[L], now)
     if purpose == "validate":

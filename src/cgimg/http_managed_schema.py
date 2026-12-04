@@ -169,6 +169,10 @@ def receipt(item):
     from cgimg import http_managed_usage as usage
     result = {key: item[key] for key in RECEIPT_FIELDS}
     result.update(usage.receipt(item))
+    if item.get("usage_balance_uncertain"):
+        result["quota_remaining"] = None
+        if result["state"] == "ready":
+            result["state"] = "quota_wait"
     if result["observation"] is not None:
         result["observation"] = {key: item["observation"].get(key) for key in OBSERVATION_FIELDS}
     return result
