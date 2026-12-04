@@ -14,7 +14,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
-from cgimg.http_accounts import load_dispatch_accounts
+from cgimg.http_accounts import read_dispatch_pool
+from cgimg.http_capacity import NoAccountsConfigured, eligible_account_count
 from cgimg.http_dispatch import CapacityError, Dispatcher
 from cgimg.http_edits import MAX_REFERENCE_IMAGES, read_edit_request, validate_reference_sources
 from cgimg import http_diagnostics as diag, http_dispatch, http_management_api
@@ -133,7 +134,7 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.generate = dispatcher.generate
-    app.state.accounts = load_dispatch_accounts
+    app.state.accounts = read_dispatch_pool
     edit_uploads = anyio.CapacityLimiter(1)
 
     async def authenticate(request: Request) -> None:
@@ -161,8 +162,12 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
 
     @app.get("/readyz", dependencies=[Depends(authenticate)])
     def ready():
-        count = len(app.state.accounts())
-        if not count:
+        accounts = app.state.accounts()
+        if app.state.accounts is read_dispatch_pool:
+            configured, count = accounts.configured, eligible_account_count(accounts)
+        else:
+            configured = count = len(accounts)
+        if not configured:
             raise failure(503, "upstream_not_configured", "Import a ChatGPT account first.")
         return {"status": "configured", "accounts": count,
                 "max_concurrency": max_concurrency, "active_images": dispatcher.active_count,
@@ -176,10 +181,12 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
     @app.post("/v1/images/generations", dependencies=[Depends(authenticate)])
     def generate(payload: ImageRequest, request: Request):
         payload._sub2api_request_id = request_id(request.headers.get(REQUEST_ID_HEADER))
-        if not app.state.accounts():
-            raise failure(503, "upstream_not_configured", "Import a ChatGPT account first.")
         try:
+            if app.state.accounts is not read_dispatch_pool and not app.state.accounts():
+                raise NoAccountsConfigured()
             data = app.state.generate(payload)
+        except NoAccountsConfigured:
+            raise failure(503, "upstream_not_configured", "Import a ChatGPT account first.") from None
         except CapacityError as exc:
             exc.log_rejection(payload._sub2api_request_id)
             raise failure(429, "server_busy", "Image workers or eligible accounts are busy.",

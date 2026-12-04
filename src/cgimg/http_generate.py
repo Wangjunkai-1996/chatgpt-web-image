@@ -9,9 +9,11 @@ import time
 import cgimg._vendor_path  # noqa: F401
 from cgimg.engine import account_wiring, image_thinking  # installs existing hooks
 from cgimg.engine.upstream_model import use_upstream_model
+from cgimg.http_accounts import StoreUnavailable
 from cgimg.http_image_output import InvalidImageOutput, checked_image
 from cgimg.http_image_models import IMPLEMENTED_WEB_MODELS
 from cgimg.http_image_trace import no_image_reason, observe_conversation
+from cgimg.http_leases import LeaseBusy
 from cgimg.http_web_gif import use_gif_results
 from cgimg.http_web_edit import use_edit_uploads
 from cgimg.http_upscale_slots import inference_slot
@@ -96,6 +98,7 @@ def _generate_images(payload, work, trace):
     saw_message = saw_result = False
     try:
         if work is not None:
+            from cgimg import http_managed
             from cgimg.http_upstream import outputs
             stream = outputs(work, request)
         else:
@@ -105,6 +108,16 @@ def _generate_images(payload, work, trace):
             if output.kind != "result":
                 continue
             saw_result = True
+            streamed_id = getattr(work, "stream_conversation_id", None)
+            correlated = bool(streamed_id and streamed_id == getattr(output, "conversation_id", None))
+
+            def record_source():
+                if evidence := getattr(work, "upstream_evidence", None):
+                    evidence["source_validated"] = True
+                    evidence["source_correlated"] = correlated
+                if correlated:
+                    http_managed.generated(work)
+
             for item in output.data:
                 encoded = item.get("b64_json")
                 if not encoded:
@@ -113,10 +126,15 @@ def _generate_images(payload, work, trace):
                 try:
                     checked = checked_image(encoded, payload.output_format, convert_static=True,
                                             target_size=target_size, upscale=upscale,
-                                            frame_count=payload.frame_count,
-                                            frame_duration_ms=payload.frame_duration_ms, trace=trace)
+                                            frame_count=payload.frame_count, frame_duration_ms=payload.frame_duration_ms,
+                                            trace=trace, on_validated=record_source if work is not None else None)
                 except super_resolution.SuperResolutionError as exc:
                     diag.capture(trace, exc, code="upscale_failed")
+                    raise
+                except LeaseBusy as exc:
+                    diag.capture(trace, exc, code="lease_revoked")
+                    raise
+                except StoreUnavailable:
                     raise
                 except Exception as exc:
                     # PIL also uses OSError without an errno for malformed data.
@@ -127,8 +145,7 @@ def _generate_images(payload, work, trace):
                     raise InvalidImageOutput("invalid upstream image output") from None
                 data.append({"b64_json": checked})
                 if len(data) >= payload.n:
-                    if work is not None:
-                        from cgimg import http_managed
+                    if work is not None and not correlated:
                         http_managed.generated(work)
                     return data
     except (InvalidImageOutput, super_resolution.SuperResolutionError):

@@ -65,9 +65,12 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
+        from cgimg.http_capacity import PreSubmissionRejection
         from cgimg.http_image_output import InvalidImageOutput
         from cgimg.super_resolution import SuperResolutionError
-        if isinstance(exc, InvalidImageOutput):
+        if isinstance(exc, PreSubmissionRejection) and exc.reason in {"quota_zero", "quota_stale"}:
+            print(exc.reason)
+        elif isinstance(exc, InvalidImageOutput):
             print("invalid_image")
         elif isinstance(exc, SuperResolutionError):
             print("upscale_failed")

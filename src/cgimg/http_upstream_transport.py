@@ -4,10 +4,12 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 import json
+from queue import Empty
 import time
 from urllib.parse import urlsplit
 
 from cgimg import http_diagnostics as diag, http_managed as managed
+from cgimg.http_accounts import _unique_object
 from cgimg.http_upstream_errors import transport_code
 
 Issue = managed.UpstreamIssue
@@ -21,15 +23,37 @@ def _close_rejected_stream(response):
         pass
 
 
-def _safe_json(response):
+def _safe_json(response, *, reject_duplicates=False):
     try:
         text = response.text
         if not isinstance(text, str) or len(text) > 65536:
             return {}
-        payload = json.loads(text)
+        payload = json.loads(text, object_pairs_hook=_unique_object if reject_duplicates else None)
         return payload if isinstance(payload, dict) else {}
-    except (ValueError, TypeError, UnicodeError):
+    except (ValueError, TypeError, RecursionError):
         return {}
+
+
+def _rejected_submit_json(response, work):
+    """Read only the rejected response through the bounded curl_cffi stream queue."""
+    from curl_cffi.requests.models import Response, STREAM_END
+
+    if not isinstance(response, Response) or response.queue is None:
+        return _safe_json(response, reject_duplicates=True)
+    deadline = min(time.monotonic() + 0.25, getattr(work, "deadline", float("inf")))
+    body = bytearray()
+    try:
+        while (remaining := deadline - time.monotonic()) > 0:
+            chunk = response.queue.get(timeout=remaining)
+            if chunk is STREAM_END:
+                payload = json.loads(body, object_pairs_hook=_unique_object)
+                return payload if isinstance(payload, dict) else {}
+            if not isinstance(chunk, bytes) or len(body) + len(chunk) > 65536:
+                break
+            body.extend(chunk)
+    except (Empty, ValueError, TypeError, RecursionError):
+        pass
+    return {}
 
 
 def _error_code(payload):
@@ -157,7 +181,7 @@ def install_hooks(backend, work):
         kwargs["timeout"] = min(timeout, remaining)
         return True
 
-    def report(issue, cause=None, *, cleanup=False):
+    def report(issue, cause=None, *, cleanup=False, rejected_submit=False):
         nonlocal halted
         # Acceptance and maintenance still publish their existing account contract.
         if getattr(work, "purpose", None) != "generate" and issue.code not in managed.OBSERVATION_CODES:
@@ -167,7 +191,10 @@ def install_hooks(backend, work):
             managed.record_issue(work, issue, generation_evidence=False)
         else:
             diag.capture(work, issue if cause is None else cause, code=issue.code, status=issue.status)
-            managed.record_issue(work, issue)
+            if rejected_submit:
+                managed.record_issue(work, issue, rejected_submit=True)
+            else:
+                managed.record_issue(work, issue)
         halted = True
 
     def guarded_request(method, url, **kwargs):
@@ -194,8 +221,9 @@ def install_hooks(backend, work):
             elif stage == "poll" and parsed.path.endswith("/download"):
                 stage = "download"
             diag.enter(work, stage)
-        if parsed.scheme == "https" and parsed.netloc == "chatgpt.com" and (
-                parsed.path == "/backend-api/f/conversation"):
+        submit = parsed.scheme == "https" and parsed.netloc == "chatgpt.com" and (
+                parsed.path == "/backend-api/f/conversation")
+        if submit:
             if str(method).upper() != "POST" or not trusted:
                 raise RuntimeError("Untrusted image submission")
             managed.mark_submit(work)
@@ -214,10 +242,20 @@ def install_hooks(backend, work):
             if not trusted:
                 return response
             status = response.status_code
-            payload = _safe_json(response) if status >= 400 else {}
+            if submit and status == 429:
+                payload = _rejected_submit_json(response, work)
+            else:
+                payload = _safe_json(response) if status >= 400 and not submit else {}
             retry_after = response.headers.get("Retry-After")
             issue = classify(status, payload, *endpoint, retry_after)
             if issue:
+                if submit and status == 429:
+                    try:
+                        report(issue, rejected_submit=issue.code == "quota_exhausted")
+                    finally:
+                        if kwargs.get("stream"):
+                            _close_rejected_stream(response)
+                    raise issue
                 if (status in {500, 502, 503, 504} and issue.code == "upstream_5xx"
                         and _error_code(payload) is None and retry_poll(method, url, kwargs, issue, retry_after)):
                     continue

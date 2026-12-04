@@ -2,11 +2,25 @@
 from contextlib import suppress
 import json
 import logging
+import math
 import time
 
-from cgimg.http_accounts import ID_FIELD, MANAGED_FIELD
+from cgimg.auth import reset_at
+from cgimg.http_accounts import ID_FIELD, MANAGED_FIELD, account_aliases
 from cgimg.http_image_trace import request_id
-from cgimg.http_leases import LEASE_FIELD, _active
+from cgimg.http_leases import LEASE_FIELD, _active, busy_aliases
+
+
+class NoAccountsConfigured(RuntimeError):
+    """There are no configured image accounts in the current pool."""
+
+
+class PreSubmissionRejection(RuntimeError):
+    """A specific image attempt was rejected before generation submission."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
 
 
 class CapacityError(RuntimeError):
@@ -19,16 +33,45 @@ class CapacityError(RuntimeError):
 
     def log_rejection(self, correlation):
         entry = self.snapshot.copy()
-        if valid_id := request_id(correlation):
-            entry["sub2api_request_id"] = valid_id
-        # A broken diagnostic sink must not turn a pre-dispatch 429 into a 500.
-        with suppress(Exception):
-            logging.getLogger(__name__).warning("%s", json.dumps(entry, separators=(",", ":")))
+        log_admission(entry, correlation)
+
+
+def log_admission(entry, correlation, *, routine=False):
+    if valid_id := request_id(correlation):
+        entry["sub2api_request_id"] = valid_id
+    with suppress(Exception):
+        logger = logging.getLogger("uvicorn.error" if routine else __name__)
+        logger.log(logging.INFO if routine else logging.WARNING, "%s", json.dumps(entry, separators=(",", ":")))
+
+
+def dispatch_lease_reasons(rows, now):
+    reasons = {}
+    for account in rows:
+        if _active(account, now):
+            lease = account[LEASE_FIELD]
+            purpose = lease.get("purpose") if isinstance(lease, dict) else None
+            reason = "maintenance_lease" if purpose in ("validate", "maintain") else "generation_lease"
+            for alias in account_aliases(account):
+                if reasons.get(alias) != "maintenance_lease":
+                    reasons[alias] = reason
+    return reasons
+
+
+def dispatch_block_reason(row, now, aliases_to_reasons):
+    from cgimg.http_managed_usage import quota_block_reason
+
+    if reason := quota_block_reason(row, now):
+        return reason
+    blockers = {aliases_to_reasons.get(alias) for alias in account_aliases(row)}
+    for reason in ("maintenance_lease", "generation_lease"):
+        if reason in blockers:
+            return reason
+    return None
 
 
 def busy_account_reason(account, active, now):
     """Assign one exclusion per candidate, prioritizing the current local worker."""
-    if account[ID_FIELD] in active:
+    if account.get(ID_FIELD) in active:
         return "active_worker"
     if not _active(account, now):
         return "alias_conflict"
@@ -41,6 +84,44 @@ def busy_account_reason(account, active, now):
                 return "retained_generation_lease"
             return "pending_generation_lease"
     return "other_lease"
+
+
+def candidate_exclusion(account, aliases, now, used, *, active=(), rejected=()):
+    try:
+        restore = reset_at.to_epoch(account.get("restore_at"), now) or 0
+    except (OverflowError, OSError, ValueError):
+        return "invalid_quota_hint"
+    if not math.isfinite(restore):
+        return "invalid_quota_hint"
+    try:
+        refresh_error = float(account.get("refresh_error_at") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return "invalid_refresh_hint"
+    if not math.isfinite(refresh_error):
+        return "invalid_refresh_hint"
+    if not account.get("access_token"):
+        return "missing_token"
+    if not aliases.isdisjoint(rejected):
+        return "pre_submission_rejected"
+    if aliases & used:
+        return busy_account_reason(account, active, now)
+    if restore > now:
+        return "quota_cooldown"
+    if refresh_error and now - refresh_error < 300:
+        return "refresh_cooldown"
+    return None
+
+
+def eligible_account_count(pool):
+    now = time.time()
+    used = busy_aliases(pool.rows, now)
+    count = 0
+    for account in pool.candidates:
+        aliases = account_aliases(account)
+        if not candidate_exclusion(account, aliases, now, used):
+            used.update(aliases)
+            count += 1
+    return count
 
 
 def positive_quota_hint(account):

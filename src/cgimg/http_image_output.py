@@ -68,7 +68,8 @@ def _fit_static_image(image: Image.Image, target_size: tuple[int, int] | None,
 
 def checked_image(encoded: str, output_format: str, *, convert_static: bool = False, upscale: bool = False,
                   target_size: tuple[int, int] | None = None,
-                  frame_count: int | None = None, frame_duration_ms: int | None = None, trace=None) -> str:
+                  frame_count: int | None = None, frame_duration_ms: int | None = None,
+                  trace=None, on_validated=None) -> str:
     """Validate images and optionally convert or resize static output."""
     started = time.monotonic()
     if output_format not in _FORMATS:
@@ -111,6 +112,8 @@ def checked_image(encoded: str, output_format: str, *, convert_static: bool = Fa
         elif frames != 1:
             raise ValueError("animated output requires GIF format")
         diag.timing(trace, "validate", time.monotonic() - started)
+        if on_validated is not None:
+            on_validated()
         if not convert_static or output_format == "gif":
             return encoded
         image.seek(0)

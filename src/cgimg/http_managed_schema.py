@@ -44,9 +44,9 @@ def nonblank(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def timestamp(epoch=None):
+def timestamp(epoch=None, *, timespec="seconds"):
     return datetime.fromtimestamp(time.time() if epoch is None else epoch, UTC).isoformat(
-        timespec="seconds").replace("+00:00", "Z")
+        timespec=timespec).replace("+00:00", "Z")
 
 
 def _epoch(iso):

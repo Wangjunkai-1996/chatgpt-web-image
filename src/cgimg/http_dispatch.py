@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 import json
 import os
 import subprocess
@@ -11,16 +12,17 @@ import threading
 import time
 from types import SimpleNamespace
 
-from cgimg.auth import reset_at
-from cgimg.http_accounts import account_aliases, cooldown_account, load_dispatch_accounts
-from cgimg.http_capacity import CapacityError, busy_account_reason, positive_quota_hint
+from cgimg.http_accounts import account_aliases, cooldown_account, load_dispatch_pool
+from cgimg.http_capacity import (CapacityError, NoAccountsConfigured, PreSubmissionRejection,
+                                 candidate_exclusion, log_admission, positive_quota_hint)
 from cgimg.http_image_trace import WORKER_DEADLINE_ENV
-from cgimg.http_leases import busy_aliases, claim_account, release_account
+from cgimg.http_leases import LeaseBusy, busy_aliases, claim_account, release_account
 from cgimg import http_diagnostics as diag, http_managed, http_managed_usage, http_upscale_slots
 from cgimg.super_resolution import SuperResolutionError, inference_threads
 
 _processes = {}
 _process_lock = threading.Lock()
+_QUOTA_REJECTIONS = {"quota_zero", "quota_stale"}
 
 
 def cancel_managed(account_id, lease_id):
@@ -82,6 +84,8 @@ def _run_managed(work, payload, timeout, channel_args):
             elif stdout.strip() == "upscale_failed":
                 failure = "upscale_failed"
                 raise SuperResolutionError("Local AI upscaling failed")
+            elif exit_code == 1 and stdout.strip() in _QUOTA_REJECTIONS:
+                failure = stdout.strip()
             raise RuntimeError("Managed worker failed")
         if work.purpose != "generate":
             return None
@@ -109,10 +113,13 @@ def _run_managed(work, payload, timeout, channel_args):
         if work.purpose == "generate":
             work.image_outcome = failure or "success"
             try:
-                work.image_lease = http_managed_usage.finish(work, failure, exit_code=exit_code)
+                settlement = {"require_unsubmitted": True} if failure in _QUOTA_REJECTIONS else {}
+                work.image_lease = http_managed_usage.finish(work, failure, exit_code=exit_code, **settlement)
             except Exception:
                 work.image_outcome = "settlement_failed"
                 raise
+            if failure in _QUOTA_REJECTIONS and work.image_lease == "released":
+                raise PreSubmissionRejection(failure) from None
         elif failure not in {"worker_timeout", "worker_interrupted"}:
             http_managed.release(work)
 
@@ -121,7 +128,10 @@ def run_image(account_id, payload):
     # Account credentials stay in the locked store, never in argv or stdout.
     timeout = int(os.environ.get("CGIMG_TASK_TIMEOUT", "900"))
     correlation = payload._sub2api_request_id
-    managed_work = http_managed.claim_generation(account_id, timeout + 900)
+    try:
+        managed_work = http_managed.claim_generation(account_id, timeout + 900)
+    except LeaseBusy:
+        raise PreSubmissionRejection("lease_conflict") from None
     trace = managed_work if managed_work is not None else SimpleNamespace(purpose="generate")
     trace.sub2api_request_id = correlation
     trace.image_route = "edit" if getattr(payload, "reference_images", ()) else "generate"
@@ -139,7 +149,10 @@ def run_image(account_id, payload):
 
 
 def _run_legacy(account_id, payload, timeout, trace, channel_args):
-    lease = claim_account(account_id, seconds=timeout + 900)
+    try:
+        lease = claim_account(account_id, seconds=timeout + 900)
+    except LeaseBusy:
+        raise PreSubmissionRejection("lease_conflict") from None
     uncertain = False
     try:
         stdin = payload.model_dump_json(ensure_ascii=True)
@@ -179,9 +192,15 @@ def _run_legacy(account_id, payload, timeout, trace, channel_args):
     return data[:1]
 
 
+@dataclass(eq=False)
+class Reservation:
+    identifier: str
+    aliases: set[str]
+    approved: bool = False
+
+
 class Dispatcher:
-    def __init__(self, max_concurrency=4, run_image=run_image,
-                 load_accounts=load_dispatch_accounts):
+    def __init__(self, max_concurrency=4, run_image=run_image, load_accounts=None):
         if not 1 <= max_concurrency <= 128:
             raise ValueError("CGIMG_MAX_CONCURRENCY must be between 1 and 128")
         http_upscale_slots.concurrency()
@@ -199,40 +218,37 @@ class Dispatcher:
         with self._lock:
             return len(self._active)
 
-    def _reserve(self, count):
+    def _reserve(self, count, rejected_aliases):
         with self._lock:
             slots = min(count, self.max_concurrency - len(self._active))
             if slots <= 0:
                 raise CapacityError("All image workers are busy.", reason="worker_limit",
                                     active_workers=len(self._active), max_workers=self.max_concurrency)
+            counts = {}
+            if self._load is None:
+                pool = load_dispatch_pool()
+                if not pool.configured:
+                    raise NoAccountsConfigured()
+                counts["configured_rows"] = pool.configured
+                counts["pool_lock_wait_ms"] = round(pool.lock_wait_ms, 3)
+                rows, candidates, excluded = pool.rows, pool.candidates, pool.excluded
+            else:
+                rows = candidates = self._load()
+                excluded = Counter()
             now = time.time()
-            accounts = sorted(self._load(), key=lambda a: self._last_used.get(a["_cgimg_http_id"], 0))
-            used = set().union(*self._active.values()) if self._active else set()
-            used.update(busy_aliases(accounts, now))
-            chosen = {}
-            excluded = Counter()
+            accounts = sorted(candidates, key=lambda a: self._last_used.get(a["_cgimg_http_id"], 0))
+            used = busy_aliases(rows, now)
+            for reservation in self._active.values():
+                used.update(reservation.aliases)
+            chosen = []
             for account in accounts:
                 aliases = account_aliases(account)
-                restore = reset_at.to_epoch(account.get("restore_at"), now) or 0
-                try:
-                    refresh_error = float(account.get("refresh_error_at") or 0)
-                except (TypeError, ValueError):
-                    excluded["invalid_refresh_hint"] += 1
-                    continue
-                if not account.get("access_token"):
-                    excluded["missing_token"] += 1
-                    continue
-                if used & aliases:
-                    excluded[busy_account_reason(account, self._active, now)] += 1
-                    continue
-                if restore > now:
-                    excluded["quota_cooldown"] += 1
-                    continue
-                if refresh_error and now - refresh_error < 300:
-                    excluded["refresh_cooldown"] += 1
+                reason = candidate_exclusion(account, aliases, now, used, active=self._active, rejected=rejected_aliases)
+                if reason:
+                    excluded[reason] += 1
                     continue
                 identifier = account["_cgimg_http_id"]
-                chosen[identifier] = aliases
+                chosen.append(Reservation(identifier, aliases))
                 used.update(aliases)
                 if len(chosen) == slots:
                     break
@@ -240,62 +256,117 @@ class Dispatcher:
                 raise CapacityError("No idle account with available quota hints.", reason="no_eligible_accounts",
                                     sampled_at=now, active_workers=len(self._active), max_workers=self.max_concurrency,
                                     candidate_rows=len(accounts), eligible_rows=0, excluded_rows=dict(excluded),
-                                    positive_quota_rows=sum(positive_quota_hint(account) for account in accounts))
+                                    positive_quota_rows=sum(positive_quota_hint(account) for account in accounts),
+                                    **counts)
             # Publish reservations only after every selected row has been checked.
-            for identifier in chosen:
-                self._last_used[identifier] = time.monotonic()
-            self._active.update(chosen)
-            return list(chosen)
+            for reservation in chosen:
+                self._last_used[reservation.identifier] = time.monotonic()
+                self._active[reservation.identifier] = reservation
+            return chosen, counts.get("pool_lock_wait_ms", 0.0)
 
-    def _execute(self, identifier, payload):
+    def _execute(self, reservation, payload):
+        with self._lock:
+            if (self._active.get(reservation.identifier) is not reservation or not reservation.approved):
+                return []
         try:
-            return self._run(identifier, payload)
+            return self._run(reservation.identifier, payload)
         finally:
             with self._lock:
-                self._active.pop(identifier, None)
+                self._active.pop(reservation.identifier)
+
+    def _submit_batch(self, reservations, payload):
+        futures = {}
+        with self._lock:
+            try:
+                for reservation in reservations:
+                    future = self._executor.submit(self._execute, reservation, payload.model_copy(update={"n": 1}))
+                    futures[future] = reservation
+                    reservation.approved = True
+            except Exception as exc:
+                # submit() may raise after enqueuing the task. Only the wrappers
+                # still holding their approved reservation can claim an account.
+                for reservation in reservations[len(futures):]:
+                    self._active.pop(reservation.identifier)
+                return futures, exc
+        return futures, None
 
     def generate(self, payload):
         data = []
-        while len(data) < payload.n:
-            try:
-                identifiers = self._reserve(payload.n - len(data))
-            except Exception:
-                # A later admission failure cannot undo an earlier worker's result.
-                if data:
-                    return data
-                raise
-            futures = []
-            submit_error = None
-            try:
-                for identifier in identifiers:
-                    futures.append(self._executor.submit(self._execute, identifier,
-                                   payload.model_copy(update={"n": 1})))
-            except Exception as exc:
-                submit_error = exc
-                with self._lock:
-                    for identifier in identifiers[len(futures):]:
-                        self._active.pop(identifier, None)
-            failed = submit_error is not None
-            upscale_error = None
-            for future in as_completed(futures):
+        excluded_aliases = set()
+        rejection_counts = Counter()
+        retry_count = retry_success = retry_unavailable = 0
+        initial_attempts = initial_conflicts = 0
+        pool_lock_wait_ms = 0.0
+        retry_limit = 0
+        retry_used = False
+        try:
+            while len(data) < payload.n:
+                limit = retry_limit or payload.n - len(data)
                 try:
-                    images = future.result()
-                    if not images:
-                        failed = True
-                    data.extend(images[:1])
-                except SuperResolutionError as exc:
-                    upscale_error = exc
-                    failed = True
-                except Exception:
-                    failed = True
-            if failed:
-                # An upstream attempt may have consumed quota; never resubmit it.
-                if data:
+                    reservations, wait_ms = self._reserve(limit, excluded_aliases)
+                    pool_lock_wait_ms += wait_ms
+                except Exception as exc:
+                    if isinstance(exc, CapacityError):
+                        pool_lock_wait_ms += exc.snapshot.get("pool_lock_wait_ms", 0.0)
+                    if retry_limit and isinstance(exc, (CapacityError, NoAccountsConfigured)):
+                        retry_unavailable += retry_limit
+                    if data:
+                        return data
+                    raise
+                futures, submit_error = self._submit_batch(reservations, payload)
+                other_failure = submit_error is not None
+                upscale_error = None
+                rejected = 0
+                if retry_limit:
+                    retry_count += len(futures)
+                    retry_unavailable += retry_limit - len(reservations)
+                else:
+                    initial_attempts += len(futures)
+                for future in as_completed(futures):
+                    try:
+                        images = future.result()
+                        if not images:
+                            other_failure = True
+                        data.extend(images[:1])
+                        if retry_limit and images:
+                            retry_success += 1
+                    except PreSubmissionRejection as exc:
+                        rejected += 1
+                        excluded_aliases.update(futures[future].aliases)
+                        rejection_counts[exc.reason] += 1
+                        if not retry_limit and exc.reason == "lease_conflict":
+                            initial_conflicts += 1
+                    except SuperResolutionError as exc:
+                        upscale_error = exc
+                    except Exception:
+                        other_failure = True
+                if other_failure or upscale_error is not None:
+                    if data:
+                        return data
+                    if not other_failure:
+                        raise upscale_error
+                    raise RuntimeError("No image worker succeeded") from submit_error
+                if rejected:
+                    if retry_used:
+                        if data:
+                            return data
+                        raise CapacityError("Account eligibility changed.", reason="eligibility_changed")
+                    retry_used = True
+                    retry_limit = rejected
+                    continue
+                if retry_limit and len(reservations) < retry_limit:
                     return data
-                if upscale_error is not None:
-                    raise upscale_error
-                raise RuntimeError("No image worker succeeded") from submit_error
-        return data
+                retry_limit = 0
+            return data
+        finally:
+            if initial_attempts:
+                event = "image_admission_reselection" if rejection_counts else "image_admission_attempts"
+                log_admission({"event": event, "rejected": dict(rejection_counts),
+                               "initial_attempts": initial_attempts, "initial_conflicts": initial_conflicts,
+                               "pool_lock_wait_ms": round(pool_lock_wait_ms, 3),
+                               "retry_attempts": retry_count, "retry_successes": retry_success,
+                               "retry_unavailable": retry_unavailable},
+                              payload._sub2api_request_id, routine=not rejection_counts)
 
     def close(self):
         self._executor.shutdown(wait=True)

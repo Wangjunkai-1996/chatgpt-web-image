@@ -1,5 +1,6 @@
 """Partial submission and uncertain worker-exit handling, without real processes."""
 from concurrent.futures import Future
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,7 +9,9 @@ import pytest
 from cgimg import http_dispatch
 from cgimg.http_accounts import StoreUnavailable
 from cgimg.http_api import ImageRequest
+from cgimg.http_capacity import CapacityError, NoAccountsConfigured, PreSubmissionRejection
 from cgimg.http_dispatch import Dispatcher
+from cgimg.http_leases import LeaseBusy
 from cgimg.super_resolution import SuperResolutionError
 from tests.test_http_api import HEADERS, IMAGE, api, post
 from tests.test_http_dispatch import accounts
@@ -18,7 +21,7 @@ from tests.test_http_edits import post as edit
 @pytest.mark.parametrize("results, expected", [
     ([SuperResolutionError("upscale failed"), [{"b64_json": "second"}]], "second"),
     ([[{"b64_json": "first"}], SuperResolutionError("upscale failed")], "first"),
-    ([RuntimeError("worker failed"), SuperResolutionError("upscale failed")], SuperResolutionError),
+    ([RuntimeError("worker failed"), SuperResolutionError("upscale failed")], RuntimeError),
 ])
 def test_batch_settles_started_workers_before_return(monkeypatch, results, expected):
     completed = []
@@ -50,8 +53,8 @@ def test_batch_settles_started_workers_before_return(monkeypatch, results, expec
     monkeypatch.setattr(http_dispatch, "as_completed", ordered)
     request = ImageRequest(prompt="Draw a tree", size="3840x2160", n=2)
     try:
-        if expected is SuperResolutionError:
-            with pytest.raises(SuperResolutionError, match="upscale failed"):
+        if expected is RuntimeError:
+            with pytest.raises(RuntimeError, match="No image worker succeeded"):
                 dispatcher.generate(request)
         else:
             assert dispatcher.generate(request) == [{"b64_json": expected}]
@@ -59,6 +62,39 @@ def test_batch_settles_started_workers_before_return(monkeypatch, results, expec
         assert dispatcher.active_count == 0
     finally:
         dispatcher.close()
+
+
+@pytest.mark.parametrize("other_failure,status,code", [
+    (PreSubmissionRejection("lease_conflict"), 503, "upscale_failed"),
+    (LeaseBusy("lease no longer active"), 502, "image_generation_failed"),
+    (RuntimeError("upstream result unknown"), 502, "image_generation_failed"),
+    (None, 502, "image_generation_failed"),
+])
+def test_mixed_upscale_failure_uses_request_outcome(api, request, monkeypatch, other_failure, status, code):
+    app, client = api
+
+    def run(identifier, _payload):
+        if identifier == "0":
+            raise SuperResolutionError("upscale failed")
+        if other_failure is not None:
+            raise other_failure
+        pytest.fail("failed executor submission started a worker")
+
+    dispatcher = Dispatcher(run_image=run, load_accounts=lambda: accounts(2))
+    request.addfinalizer(dispatcher.close)
+    if other_failure is None:
+        submit = dispatcher._executor.submit
+
+        def submit_first(function, reservation, payload):
+            if reservation.identifier == "1":
+                raise RuntimeError("executor unavailable")
+            return submit(function, reservation, payload)
+
+        monkeypatch.setattr(dispatcher._executor, "submit", submit_first)
+    app.state.generate = dispatcher.generate
+    response = post(client, n=2)
+    assert response.status_code == status and response.json()["error"]["code"] == code
+    assert dispatcher.active_count == 0
 
 
 def test_partial_executor_submission_keeps_completed_image_and_releases_slots(monkeypatch):
@@ -92,14 +128,78 @@ def test_partial_executor_submission_keeps_completed_image_and_releases_slots(mo
         dispatcher.close()
 
 
+@pytest.mark.parametrize("fail_on", [1, 2])
+def test_failed_enqueue_cannot_run_when_already_in_executor_queue(monkeypatch, fail_on):
+    first_finished = Event()
+    calls, adjustments = [], 0
+
+    def run(identifier, _payload):
+        assert first_finished.wait(2)
+        calls.append(identifier)
+        return [{"b64_json": identifier}]
+
+    dispatcher = Dispatcher(2, run_image=run, load_accounts=lambda: accounts(2))
+    adjust = dispatcher._executor._adjust_thread_count
+
+    def adjust_or_fail():
+        nonlocal adjustments
+        adjustments += 1
+        if adjustments == fail_on:
+            first_finished.set()
+            raise RuntimeError("thread start failed after enqueue")
+        adjust()
+
+    monkeypatch.setattr(dispatcher._executor, "_adjust_thread_count", adjust_or_fail)
+    try:
+        payload = ImageRequest(prompt="tree", n=2)
+        if fail_on == 1:
+            with pytest.raises(RuntimeError, match="No image worker succeeded"):
+                dispatcher.generate(payload)
+            assert not calls and dispatcher.active_count == 0
+            # A new submission starts a thread that also drains the failed wrapper.
+            assert len(dispatcher.generate(payload)) == 2
+        else:
+            assert dispatcher.generate(payload) == [{"b64_json": "0"}]
+    finally:
+        first_finished.set()
+        dispatcher.close()
+    assert sorted(calls) == (["0", "1"] if fail_on == 1 else ["0"])
+    assert dispatcher.active_count == 0
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_initial_claim_conflict_has_explicit_pre_submission_evidence(monkeypatch, managed):
+    def busy(*_args, **_kwargs):
+        raise LeaseBusy("account busy")
+
+    monkeypatch.setattr(http_dispatch.http_managed, "claim_generation", busy if managed else lambda *_: None)
+    monkeypatch.setattr(http_dispatch, "claim_account", busy)
+    with pytest.raises(PreSubmissionRejection, match="lease_conflict"):
+        http_dispatch.run_image("first", ImageRequest(prompt="tree"))
+
+
+@pytest.mark.parametrize("settlement", ["released", "unconfirmed", "revoked"])
+def test_worker_quota_response_requires_durable_unsubmitted_evidence(monkeypatch, settlement):
+    work = SimpleNamespace(purpose="generate", account_id="test", lease_id="lease")
+    worker = SimpleNamespace(returncode=1, communicate=lambda *_a, **_kw: ("quota_stale\n", ""))
+    monkeypatch.setattr(http_dispatch.subprocess, "Popen", lambda *_a, **_kw: worker)
+    monkeypatch.setattr(http_dispatch.http_managed, "can_finish", lambda _: True)
+
+    def finish(_work, code, *, exit_code, require_unsubmitted):
+        assert code == "quota_stale" and exit_code == 1 and require_unsubmitted
+        return settlement
+
+    monkeypatch.setattr(http_dispatch.http_managed_usage, "finish", finish)
+    with pytest.raises(RuntimeError) as rejected:
+        http_dispatch.run_managed(work)
+    assert isinstance(rejected.value, PreSubmissionRejection) == (settlement == "released")
+
+
 @pytest.mark.parametrize("editing", [False, True])
-@pytest.mark.parametrize("completed,failure", [
-    (0, StoreUnavailable()), (1, StoreUnavailable()),
-    (1, [accounts(2)[1], {"_cgimg_http_id": "bad", "access_token": "bad-token", "restore_at": 10**400}]),
-])
-def test_reservation_failure_preserves_completed_images(api, request, editing, completed, failure):
+@pytest.mark.parametrize("completed", [0, 1])
+def test_reservation_failure_preserves_completed_images(api, request, editing, completed):
     app, client = api
-    load = Mock(side_effect=[accounts(1)] * completed + [failure])
+    load = Mock(side_effect=[accounts(1)] * completed + [StoreUnavailable()])
     run = Mock(return_value=[IMAGE])
     dispatcher = Dispatcher(run_image=run, load_accounts=load)
     request.addfinalizer(dispatcher.close)
@@ -110,6 +210,49 @@ def test_reservation_failure_preserves_completed_images(api, request, editing, c
     else:
         assert response.status_code == 502 and response.json()["error"]["code"] == "image_generation_failed"
     assert run.call_count == completed and load.call_count == 1 + completed
+    assert dispatcher.active_count == 0
+
+
+@pytest.mark.parametrize("failure", [CapacityError("no capacity"), NoAccountsConfigured()])
+def test_final_reselection_rejection_preserves_existing_images(api, request, monkeypatch, failure):
+    app, client = api
+    dispatched = []
+
+    def run(identifier, _payload):
+        dispatched.append(identifier)
+        if identifier == "1":
+            raise PreSubmissionRejection("lease_conflict")
+        return [IMAGE]
+
+    dispatcher = Dispatcher(run_image=run, load_accounts=lambda: accounts(2))
+    request.addfinalizer(dispatcher.close)
+    reserve = dispatcher._reserve
+
+    def reserve_until_retry(count, excluded):
+        if excluded:
+            raise failure
+        return reserve(count, excluded)
+
+    monkeypatch.setattr(dispatcher, "_reserve", reserve_until_retry)
+    app.state.generate = dispatcher.generate
+    response = post(client, n=2)
+    assert response.status_code == 200 and response.json()["data"] == [IMAGE]
+    assert sorted(dispatched) == ["0", "1"]
+    assert not dispatcher.active_count
+
+
+@pytest.mark.parametrize("editing", [False, True])
+def test_malformed_legacy_quota_hint_keeps_healthy_accounts_available(api, request, editing):
+    app, client = api
+    rows = accounts(2)
+    rows[0]["restore_at"] = 10**400
+    run = Mock(return_value=[IMAGE])
+    dispatcher = Dispatcher(run_image=run, load_accounts=lambda: rows)
+    request.addfinalizer(dispatcher.close)
+    app.state.generate = dispatcher.generate
+    response = edit(client, fields={"n": 1}, headers=HEADERS) if editing else post(client)
+    assert response.status_code == 200 and response.json()["data"] == [IMAGE]
+    assert run.call_args.args[0] == "1"
     assert dispatcher.active_count == 0
 
 

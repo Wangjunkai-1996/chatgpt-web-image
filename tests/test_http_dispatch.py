@@ -6,6 +6,7 @@ from threading import Event, Lock
 import pytest
 
 from cgimg.http_api import ImageRequest
+from cgimg.http_capacity import PreSubmissionRejection
 from cgimg.http_dispatch import CapacityError, Dispatcher
 
 
@@ -179,6 +180,45 @@ def test_partial_failure_keeps_images_without_retrying_failed_work(make_dispatch
     results = dispatcher.generate(payload(3))
     assert {item["b64_json"] for item in results} == {"1", "2"}
     assert sorted(calls) == ["0", "1", "2"]
+    assert dispatcher.active_count == 0
+
+
+@pytest.mark.parametrize("other_fails", [False, True])
+def test_submission_preflight_retry_skips_alias_and_stops_on_ambiguous_failure(make_dispatcher, other_fails):
+    rows = accounts(5)
+    rows[2]["email"] = rows[0]["email"]
+    calls = []
+
+    def run(identifier, _payload):
+        calls.append(identifier)
+        if identifier == "0":
+            raise PreSubmissionRejection("lease_conflict")
+        if identifier == "1" and other_fails:
+            raise RuntimeError("upstream result unknown")
+        return image(identifier)
+
+    dispatcher = make_dispatcher(rows, run)
+    if other_fails:
+        with pytest.raises(RuntimeError, match="No image worker succeeded"):
+            dispatcher.generate(payload(2))
+        assert sorted(calls) == ["0", "1"]
+    else:
+        assert {item["b64_json"] for item in dispatcher.generate(payload(2))} == {"1", "3"}
+        assert sorted(calls) == ["0", "1", "3"]
+    assert dispatcher.active_count == 0
+
+
+def test_submission_preflight_retry_has_one_round(make_dispatcher):
+    calls = []
+
+    def run(identifier, _payload):
+        calls.append(identifier)
+        raise PreSubmissionRejection("lease_conflict")
+
+    dispatcher = make_dispatcher(accounts(3), run)
+    with pytest.raises(CapacityError, match="eligibility changed"):
+        dispatcher.generate(payload())
+    assert calls == ["0", "1"]
     assert dispatcher.active_count == 0
 
 

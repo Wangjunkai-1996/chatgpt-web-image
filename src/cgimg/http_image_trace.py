@@ -28,12 +28,23 @@ def observe_conversation(conversation, work):
         evidence = work.upstream_evidence = {"saw_event": False, "saw_done": False,
                                              "moderation_blocked": False, "saw_conversation": False,
                                              "saw_image_ref": False}
+        work.stream_conversation_id = None
         for event in original(backend, *args, **kwargs):
             done = event.get("done") is True
             evidence["saw_event"] |= not done
             evidence["saw_done"] |= done
             evidence["moderation_blocked"] |= event.get("blocked") is True
             evidence["saw_conversation"] |= bool(event.get("conversation_id"))
+            # The normalized ID can come from a text search. Early accounting
+            # requires an explicit ID on this submission's structured stream.
+            raw = event.get("raw")
+            if isinstance(raw, dict):
+                value = raw.get("v")
+                nested_id = value.get("conversation_id") if isinstance(value, dict) else None
+                for identifier in (raw.get("conversation_id"), nested_id):
+                    if isinstance(identifier, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", identifier):
+                        previous = work.stream_conversation_id
+                        work.stream_conversation_id = identifier if previous in (None, identifier) else ""
             if type(event.get("tool_invoked")) is bool:
                 evidence["tool_invoked"] = evidence.get("tool_invoked", False) or event["tool_invoked"]
             if not evidence["saw_image_ref"]:

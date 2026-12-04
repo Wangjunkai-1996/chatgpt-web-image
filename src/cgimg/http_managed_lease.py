@@ -7,6 +7,9 @@ import uuid
 
 from cgimg import http_accounts as store, http_leases as leases, http_managed_usage as usage
 from cgimg.http_managed_schema import CREDENTIAL_FIELDS, L, M, _binding_aliases, _epoch, nonblank, safe_int
+from cgimg.http_quota_freshness import (
+    MAINTENANCE_PRIORITY, maintenance_due, quota_block_reason, quota_checked_at, stale_since,
+)
 
 
 @dataclass
@@ -20,20 +23,19 @@ class Work:
     operation_id: str
 
 
-def _claimable(rows, row, purpose, now):
+def _claimable(busy, row, purpose, now):
     m = row[M]
     if leases._active(row, now) or m["terminal_blocked"]:
         return False
-    if _binding_aliases(row) & leases.busy_aliases(rows, now):
+    if _binding_aliases(row) & busy:
         return False
     if purpose == "generate":
         return (m["state"] == "ready" and m["desired_state"] == "active" and bool(m["quota_remaining"])
-                and not usage.needs_quota_recheck(row, now))
+                and quota_block_reason(row, now) is None)
     due = _epoch(m["next_check_at"]) <= now
     if purpose == "validate":
         return m["state"] in {"pending_validation", "draining"} and due
-    return (m["state"] in {"ready", "quota_wait"} and due
-            or m["state"] == "ready" and usage.needs_quota_recheck(row, now))
+    return m["state"] in {"ready", "quota_wait"} and maintenance_due(row, now) <= now
 
 
 def _claim(row, purpose, duration, now):
@@ -66,7 +68,7 @@ def claim_generation(account_id, duration):
         if M not in row:
             return None
         now = time.time()
-        if not _claimable(rows, row, "generate", now):
+        if not _claimable(leases.busy_aliases(rows, now), row, "generate", now):
             raise leases.LeaseBusy("Managed account is unavailable")
         work = _claim(row, "generate", duration, now)
         store._save_all(rows)
@@ -77,13 +79,23 @@ def claim_maintenance(duration=240):
     with store._locked():
         rows = store._read_all()
         now = time.time()
-        managed = [row for row in rows if M in row]
-        for purpose in ("validate", "maintain"):
-            for row in sorted(managed, key=lambda a: _epoch(a[M]["next_check_at"])):
-                if _claimable(rows, row, purpose, now):
-                    work = _claim(row, purpose, duration, now)
-                    store._save_all(rows)
-                    return work
+        busy = leases.busy_aliases(rows, now)
+        candidates = []
+        for row in rows:
+            if M not in row:
+                continue
+            if _claimable(busy, row, "validate", now):
+                due = _epoch(row[M]["next_check_at"] or row[M].get("validation_requested_at"))
+                candidates.append((due - MAINTENANCE_PRIORITY, "validate", row))
+            elif _claimable(busy, row, "maintain", now):
+                due = maintenance_due(row, now)
+                priority = MAINTENANCE_PRIORITY if quota_block_reason(row, now) else 0
+                candidates.append((due - priority, "maintain", row))
+        if candidates:
+            _, purpose, row = min(candidates, key=lambda candidate: candidate[0])
+            work = _claim(row, purpose, duration, now)
+            store._save_all(rows)
+            return work
     return None
 
 
@@ -157,11 +169,17 @@ def release(work):
 
 
 def mark_submit(work):
+    from cgimg.http_capacity import PreSubmissionRejection
+
     with store._locked():
-        rows, _, m, lease = _locked_work(work)
+        rows, row, m, lease = _locked_work(work)
         if (work.purpose != "generate" or lease["possibly_submitted"]
                 or m["state"] not in {"ready", "draining"}):
             raise leases.LeaseBusy("Image submission is no longer permitted")
+        if m["quota_remaining"] == 0:
+            raise PreSubmissionRejection("quota_zero")
+        if stale_since(m, time.time()) is not None:
+            raise PreSubmissionRejection("quota_stale")
         lease["possibly_submitted"] = True
         store._save_all(rows)
 
@@ -175,6 +193,9 @@ def rotate(work, fields):
         if not safe_int(revision, 1):
             raise store.StoreUnavailable("Managed credential revision exhausted")
         row.update({k: fields[k] for k in CREDENTIAL_FIELDS if nonblank(fields.get(k))})
+        if quota_checked_at(m):
+            # OAuth refresh preserves this verified binding and does not renew the quota timestamp.
+            m["quota_checked_revision"] = [m["active_revision"], revision]
         m["credential_revision"] = revision
         store._save_all(rows)
         work.credential_revision = revision

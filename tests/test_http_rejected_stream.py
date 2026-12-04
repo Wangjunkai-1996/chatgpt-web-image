@@ -1,11 +1,14 @@
 """Preserve trusted account evidence when rejected-stream cleanup fails."""
 import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Event, Thread
 from types import SimpleNamespace
 
+from curl_cffi import requests
 import pytest
 
 from cgimg import http_managed as managed
-from cgimg.http_upstream_transport import install_hooks
+from cgimg.http_upstream_transport import _error_code, _rejected_submit_json, install_hooks
 
 
 @pytest.mark.parametrize("method,path,status,code,kind,endpoint", [
@@ -40,9 +43,10 @@ def test_rejected_stream_preserves_issue_and_attempts_cleanup(
         assert actual is work
         events.append("submit")
 
-    def report(actual, issue):
+    def report(actual, issue, *, rejected_submit=False):
         assert actual is work
-        assert events[-1] == "close"
+        assert rejected_submit is (status == 429)
+        assert events[-1] == ("request" if rejected_submit else "close")
         events.append("report")
         issues.append(issue)
         if report_fails:
@@ -71,5 +75,55 @@ def test_rejected_stream_preserves_issue_and_attempts_cleanup(
         assert caught.value is issues[0]
         with pytest.raises(RuntimeError, match="Managed upstream request stopped"):
             session.request("GET", "https://chatgpt.com/backend-api/me")
-    assert events == ["snapshot", *(["submit"] if method == "POST" else []),
-                      "request", "close", "report"]
+    cleanup = ["report", "close"] if status == 429 else ["close", "report"]
+    assert events == ["snapshot", *(["submit"] if method == "POST" else []), "request", *cleanup]
+
+
+def test_real_streamed_rejection_checks_deadline_and_complete_body():
+    delayed = Event()
+    payload = b'{"error":{"code":"quota_exhausted"}}'
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = {
+                "/oversize": b" " * 65537,
+                "/duplicate": b'{"error":{"code":"other","code":"quota_exhausted"}}',
+                "/nested": b'{"error":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            }.get(self.path, payload)
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body) + (32 if self.path == "/truncated" else 0)))
+            self.end_headers()
+            if self.path == "/slow":
+                self.wfile.write(body[:5])
+                self.wfile.flush()
+                delayed.wait(2)
+                self.wfile.write(body[5:])
+            else:
+                self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            with requests.Session(trust_env=False) as session:
+                base = f"http://127.0.0.1:{server.server_port}"
+                with session.stream("POST", base + "/full", timeout=2) as response:
+                    assert response.text == ""
+                    assert _rejected_submit_json(response, object()) == json.loads(payload)
+                for path in ("/oversize", "/duplicate", "/truncated"):
+                    with session.stream("POST", base + path, timeout=2) as response:
+                        assert _rejected_submit_json(response, object()) == {}
+                with session.stream("POST", base + "/nested", timeout=2) as response:
+                    assert _error_code(_rejected_submit_json(response, object())) is None
+                with session.stream("POST", base + "/slow", timeout=2) as response:
+                    try:
+                        assert _rejected_submit_json(response, object()) == {}
+                    finally:
+                        delayed.set()
+        finally:
+            server.shutdown()
+            thread.join()

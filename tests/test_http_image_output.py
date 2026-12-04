@@ -8,7 +8,7 @@ from threading import Event
 import pytest
 from PIL import Image
 
-from cgimg import http_image_output as output
+from cgimg import http_image_output as output, http_upscale_slots
 
 
 def image_bytes(fmt="PNG", frames=1, duration=None):
@@ -152,9 +152,11 @@ def test_super_resolution_enlarges_content_before_fitting(monkeypatch, target, e
     assert calls == ([(8, 6)] if uses_model else [])
 
 
-def test_only_actual_enlargement_waits_for_inference_slot(monkeypatch):
+def test_only_actual_enlargement_waits_for_inference_slot(monkeypatch, tmp_path):
     attempted = Event()
     flock = fcntl.flock
+    monkeypatch.setattr(http_upscale_slots, "_LOCK_DIR", tmp_path)
+    monkeypatch.setenv("CGIMG_UPSCALE_CONCURRENCY", "1")
 
     def observe_lock(handle, mode):
         attempted.set()
@@ -162,7 +164,7 @@ def test_only_actual_enlargement_waits_for_inference_slot(monkeypatch):
 
     monkeypatch.setattr(fcntl, "flock", observe_lock)
     monkeypatch.setattr(output.super_resolution, "upscale_to_fit", lambda image, size: image.resize(size))
-    with open(output.__file__, "rb") as held, ThreadPoolExecutor(1) as workers:
+    with (tmp_path / "slot-0.lock").open("a+b") as held, ThreadPoolExecutor(1) as workers:
         flock(held, fcntl.LOCK_EX)
         try:
             pending = workers.submit(check, image_bytes(), "png", convert_static=True,

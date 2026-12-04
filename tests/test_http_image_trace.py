@@ -11,6 +11,7 @@ import pytest
 from cgimg import http_diagnostics as diag, http_dispatch, http_generate, http_managed_usage as usage
 from cgimg.http_api import ImageRequest, create_app
 from cgimg.http_image_trace import REQUEST_ID_HEADER, observe_conversation
+from cgimg.http_leases import LeaseBusy
 
 KEY = "diagnostic-fixture-key-long-enough"
 REQUEST_ID = "01234567-89ab-4cde-8f01-23456789abcd"
@@ -116,3 +117,63 @@ def test_observations_reset_between_legacy_conversations():
         list(conversation.conversation_events(object(), [{"tool_invoked": False}]))
     assert work.upstream_evidence == {"saw_event": True, "saw_done": False, "moderation_blocked": False,
                                       "saw_conversation": False, "saw_image_ref": False, "tool_invoked": False}
+
+
+@pytest.mark.parametrize("raw_ids,output_id,outcome,expected", [
+    (["stream-id"], "stream-id", "upscale_failed", ["debit", "process"]),
+    (["stream-id"], "stream-id", "invalid_image", []),
+    (["stream-id"], "stream-id", "lease_revoked", ["debit"]),
+    ([], "stream-id", "upscale_failed", ["process"]),
+    (["stream-id"], "recovered-id", "upscale_failed", ["process"]),
+    (["stream-id", "second-id"], "second-id", "upscale_failed", ["process"]),
+    (["stream-id"], "recovered-id", "success", ["process", "debit"]),
+])
+def test_source_debit_requires_structured_current_conversation(
+    monkeypatch, raw_ids, output_id, outcome, expected,
+):
+    from cgimg import http_image_output, http_managed, http_upstream
+    from cgimg.super_resolution import SuperResolutionError
+
+    source = io.BytesIO()
+    Image.new("RGB", (4, 4)).save(source, format="PNG")
+    source_valid = outcome != "invalid_image"
+    image_bytes = source.getvalue() if source_valid else b"incomplete image data"
+    work = SimpleNamespace(purpose="generate")
+    calls = []
+
+    def debit(_):
+        calls.append("debit")
+        if outcome == "lease_revoked":
+            raise LeaseBusy("revoked before accounting")
+
+    monkeypatch.setattr(http_managed, "generated", debit)
+    events = [{"conversation_id": "stream-id"}]
+    events.extend({"raw": {"v": {"conversation_id": item}}} for item in raw_ids)
+    monkeypatch.setattr(http_generate.conversation, "conversation_events", lambda *_: iter(events))
+
+    def outputs(*_):
+        list(http_generate.conversation.conversation_events(None))
+        yield SimpleNamespace(kind="result", conversation_id=output_id,
+                              data=[{"b64_json": base64.b64encode(image_bytes).decode()}])
+
+    def process(image, *_):
+        calls.append("process")
+        if outcome == "upscale_failed":
+            raise SuperResolutionError("test processing failure")
+        return image
+
+    monkeypatch.setattr(http_upstream, "outputs", outputs)
+    monkeypatch.setattr(http_image_output, "_fit_static_image", process)
+    payload = ImageRequest(prompt="draw")
+    if outcome == "success":
+        assert http_generate.generate_images(payload, work)
+    else:
+        failure = {"upscale_failed": SuperResolutionError, "invalid_image": http_generate.InvalidImageOutput,
+                   "lease_revoked": LeaseBusy}[outcome]
+        with pytest.raises(failure):
+            http_generate.generate_images(payload, work)
+        assert work.diagnostic_fault["code"] == outcome
+    assert calls == expected
+    assert work.upstream_evidence.get("source_validated", False) is source_valid
+    assert work.upstream_evidence.get("source_correlated", False) is (expected[:1] == ["debit"])
+    assert "stream-id" not in json.dumps(work.upstream_evidence)

@@ -127,7 +127,8 @@ def test_real_progress_and_failure_receipt(tmp_path, monkeypatch, backend, caplo
     row = managed.query("model-test", 1)["row"]
     event = row["recent_usage"][-1]
     detail = event["diagnostic"]
-    assert (event["outcome"], event["charge"], row["quota_remaining"]) == ("failure", charge, 2)
+    expected_balance = 2 if fault == "prepare_429" else None
+    assert (event["outcome"], event["charge"], row["quota_remaining"]) == ("failure", charge, expected_balance)
     assert (detail["stage"], detail["code"]) == (stage, code)
     assert event.get("http_status") == (429 if fault.endswith("_429") else None)
     logs = [json.loads(record.getMessage()) for record in caplog.records if record.name == "cgimg.http_diagnostics"]
@@ -197,7 +198,7 @@ def test_model_scope_restored_after_failure_or_generator_close(monkeypatch, prev
 
     monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", outputs)
     payload = ImageRequest(prompt="Draw", model="gpt-image-2.6-flare")
-    if outcome == "early_close":
+    if outcome in {"early_close", "close_error"}:
         assert len(adapter.generate_images(payload)) == 1
     else:
         with pytest.raises(RuntimeError, match="synthetic"):

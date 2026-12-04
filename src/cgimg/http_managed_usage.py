@@ -4,28 +4,12 @@ import time
 from uuid import uuid4
 
 from cgimg import http_accounts as store, http_diagnostics as diag, http_leases as leases
-from cgimg.http_managed_schema import (L, M, OBSERVATION_CODES, OBSERVATION_STAGES, _epoch,
-                                      safe_int, timestamp)
+from cgimg.http_managed_schema import L, M, OBSERVATION_CODES, OBSERVATION_STAGES, _epoch, safe_int
+from cgimg.http_quota_freshness import needs_quota_recheck, quota_block_reason, require_quota_recheck
 
 HISTORY_LIMIT = 64
 RANGE_LIMIT = 256
 LOCAL_CODES = diag.LOCAL_CODES
-
-
-def needs_quota_recheck(row, now):
-    if row[M].get("usage_balance_uncertain"):
-        return True
-    # A worker can die after sending the request but before settling its lease.
-    lease = row.get(L)
-    return (isinstance(lease, dict) and lease.get("purpose") == "generate"
-            and lease.get("possibly_submitted") and not lease.get("usage_debited")
-            and not leases._active(row, now))
-
-
-def require_quota_recheck(m, now):
-    m["usage_balance_uncertain"] = True
-    if m.get("state") == "ready":
-        m.update(state="quota_wait", next_check_at=timestamp(now))
 
 
 def advance(m):
@@ -119,7 +103,10 @@ def settle(m, lease, code=None, *, ended_at=None, work=None, exit_code=None):
         event["diagnostic"] = diagnostic
         if status is not None:
             event["http_status"] = status
-        if lease.get("usage_debited"):
+        if lease.get("submit_rejected"):
+            event["charge"] = "unused"
+            event.pop("slot", None)
+        elif lease.get("usage_debited"):
             event["charge"] = "used"
         else:
             event["charge"] = "unknown" if lease["possibly_submitted"] else "unused"
@@ -139,7 +126,7 @@ def settle(m, lease, code=None, *, ended_at=None, work=None, exit_code=None):
     return True
 
 
-def finish(work, code=None, *, exit_code=None):
+def finish(work, code=None, *, exit_code=None, require_unsubmitted=False):
     if work.purpose != "generate":
         return
     with store._locked():
@@ -152,16 +139,21 @@ def finish(work, code=None, *, exit_code=None):
                 # A stop raced with stdout validation. Its revocation already finalized this attempt.
                 raise RuntimeError("Managed worker lease was revoked")
             return "revoked"
-        if code is None and not leases._active(row, time.time()):
+        live = leases._active(row, time.time())
+        if code is None and not live:
             raise RuntimeError("Managed worker lease expired")
+        unsubmitted = live and not lease["possibly_submitted"]
         settle(row[M], lease, code, work=work, exit_code=exit_code)
         # A failed child can exit normally with an empty or malformed response
         # after submission. Only the durable submission flag survives restart.
-        if code is None or (not lease["possibly_submitted"] and code not in {"worker_timeout", "worker_interrupted"}):
+        if (code is None or lease.get("submit_rejected") or lease.get("usage_debited")
+                or (not lease["possibly_submitted"] and code not in {"worker_timeout", "worker_interrupted"})):
             del row[L]
             if row[M]["state"] == "draining":
                 row[M]["state"] = "pending_validation"
         store._save_all(rows)
+        if require_unsubmitted and not unsubmitted:
+            return "unconfirmed"
         return "retained" if L in row else "released"
 
 

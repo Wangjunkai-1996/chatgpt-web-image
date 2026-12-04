@@ -300,8 +300,53 @@ def test_managed_accounting_failure_cannot_become_success(monkeypatch, tmp_path,
     http_managed_usage.finish(work, "worker_failed", exit_code=1)
     row = http_managed.query("model-test", 1)["row"]
     event, = row["recent_usage"]
-    assert row["quota_remaining"] == 2
+    assert row["quota_remaining"] is None and row["state"] == "quota_wait"
+    with http_accounts._locked():
+        _, stored = http_accounts._find(http_accounts._read_all(), work.account_id)
+        assert stored[http_accounts.MANAGED_FIELD]["quota_remaining"] == 2
     assert (event["outcome"], event["charge"]) == ("failure", "unknown")
+
+
+@pytest.mark.parametrize("editing", [False, True])
+@pytest.mark.parametrize("correlated", [False, True])
+def test_managed_4k_processing_failure_settles_only_a_correlated_source(
+    monkeypatch, tmp_path, editing, correlated,
+):
+    from cgimg import http_managed, http_managed_usage, http_upstream
+    from tests.test_http_web_models import generation_work
+
+    work = generation_work(tmp_path, monkeypatch)
+    image = encoded_image()
+    reference = "data:image/png;base64," + image
+    options = dict(prompt="Draw", size="3840x2160")
+    payload = ImageEditRequest(**options, reference_images=(reference,)) if editing else ImageRequest(**options)
+    event = {"conversation_id": "test-conversation"}
+    if correlated:
+        event["raw"] = {"conversation_id": "test-conversation"}
+    monkeypatch.setattr(adapter.conversation, "conversation_events", lambda *_: iter([event]))
+
+    def outputs(actual, request):
+        assert request.images == ([reference] if editing else [])
+        http_managed.mark_submit(actual)
+        list(adapter.conversation.conversation_events(None))
+        output = result(image)
+        output.conversation_id = "test-conversation"
+        yield output
+
+    def fail_upscale(*_):
+        raise adapter.super_resolution.SuperResolutionError("synthetic inference failure")
+
+    monkeypatch.setattr(http_upstream, "outputs", outputs)
+    monkeypatch.setattr(adapter.super_resolution, "upscale_to_fit", fail_upscale)
+    with pytest.raises(adapter.super_resolution.SuperResolutionError):
+        adapter.generate_images(payload, work)
+    http_managed_usage.finish(work, "upscale_failed")
+    http_managed_usage.finish(work, "upscale_failed")
+    row = http_managed.query("model-test", 1)["row"]
+    attempt, = row["recent_usage"]
+    assert (attempt["outcome"], attempt["charge"]) == ("failure", "used" if correlated else "unknown")
+    assert row["successful_images_total"] == 0
+    assert row["quota_remaining"] == (1 if correlated else None)
 
 
 @pytest.mark.parametrize("managed", [False, True])

@@ -10,37 +10,44 @@ from cgimg import http_accounts as store, http_managed_usage as usage
 from cgimg.http_managed_lease import _locked_work
 from cgimg.http_managed_schema import (L, OBSERVATION_CODES, TERMINAL_ENDPOINTS, _clear_quota, _duplicates, _epoch,
                                      _wipe, safe_int, timestamp)
-
-
-def _checked(m):
-    m["checked_at"] = timestamp()
-    m["failures"] = 0
-    m["quota_failures"] = 0
+from cgimg.http_quota_freshness import expired_cycle_at, quota_checked_at
 
 
 def _quota(m, remaining, reset, total):
-    _checked(m)
     usage.observe_quota(m, remaining, reset, total)
     m["state"] = "ready" if remaining else "quota_wait"
     now = time.time()
+    checked = timestamp(now, timespec="microseconds")
+    m.update(checked_at=checked, quota_checked_at=checked, quota_observation_at=checked,
+             failures=0, quota_failures=0,
+             quota_checked_revision=[m["active_revision"], m["credential_revision"]])
     next_check = now + random.uniform(5.5 * 3600, 6.5 * 3600)
     if not remaining:
-        next_check = max(now + 60, _epoch(reset)) if reset else now + 3600
+        next_check = _zero_balance_check(now, reset)
     m["next_check_at"] = timestamp(next_check)
 
 
+def _zero_balance_check(now, reset):
+    scheduled_reset = _epoch(reset)
+    return max(now + 60, scheduled_reset) if scheduled_reset > now else now + 3600
+
+
 def _observe(m, work, issue, observed_user=None):
+    checked = timestamp(timespec="microseconds")
+    if quota_checked_at(m):
+        # Current observations preserve the last quota proof. Older writers only update checked_at.
+        m["quota_observation_at"] = checked
+    m["checked_at"] = checked
     # Unclassified transport failures still back off. Only protocol evidence
     # goes into the account observation, which older readers validate strictly.
     if (work.purpose == "generate" and issue.kind in {"transient", "integration_error"}
             and issue.code not in OBSERVATION_CODES):
-        m["checked_at"] = timestamp()
         return
     revision = work.accepted_revision if work.purpose == "validate" else work.active_revision
     o = {"id": str(uuid.uuid4()), "kind": issue.kind, "stage": issue.stage, "source_endpoint": issue.endpoint,
          "observed_web_user_id": observed_user, "http_status": issue.status, "code": issue.code,
-         "managed_revision": revision, "credential_revision": work.credential_revision, "checked_at": timestamp()}
-    m.update(observation=o, checked_at=o["checked_at"])
+         "managed_revision": revision, "credential_revision": work.credential_revision, "checked_at": checked}
+    m["observation"] = o
 
 
 def _backoff(m, delay=None):
@@ -98,15 +105,19 @@ def complete_maintenance(work, proof):
 def generated(work):
     with store._locked():
         rows, _, m, lease = _locked_work(work)
-        if m["state"] in {"ready", "draining"} and not lease.get("usage_debited"):
+        if (m["state"] in {"ready", "draining"} and not lease.get("usage_debited")
+                and not lease.get("submit_rejected")):
             lease["usage_debited"] = True
             usage.advance(m)
+            now = time.time()
+            if expired_cycle_at(m, now) is not None:
+                usage.require_quota_recheck(m, now)
+                store._save_all(rows)
+                return
             m["quota_remaining"] = max((m["quota_remaining"] or 0) - 1, 0)
             if m["quota_remaining"] == 0 and m["state"] == "ready":
                 m["state"] = "quota_wait"
-                now = time.time()
-                m["next_check_at"] = timestamp(max(now + 60, _epoch(m["quota_reset_at"]))
-                                                if m["quota_reset_at"] else now + 3600)
+                m["next_check_at"] = timestamp(_zero_balance_check(now, m["quota_reset_at"]))
             store._save_all(rows)
 
 
@@ -123,11 +134,18 @@ class UpstreamIssue(Exception):
     observed_user: str | None = None
 
 
-def record_issue(work, issue, *, generation_evidence=True):
+def record_issue(work, issue, *, generation_evidence=True, rejected_submit=False):
     if issue.recorded:
         return
     with store._locked():
         rows, row, m, _ = _locked_work(work)
+        if rejected_submit:
+            lease = row[L]
+            if (work.purpose == "generate" and lease["possibly_submitted"] and not lease.get("usage_debited")
+                    and (issue.endpoint, issue.status, issue.code) == ("web_generation", 429, "quota_exhausted")):
+                lease["submit_rejected"] = True
+                # Let the rate-limit branch below keep the actual backoff.
+                m["usage_balance_uncertain"] = True
         if generation_evidence:
             usage.note_issue(row.get(L), issue)
         if m["state"] in {"reauth_required", "review_required"}:
@@ -142,6 +160,7 @@ def record_issue(work, issue, *, generation_evidence=True):
             if failures < 3:
                 if work.purpose == "maintain":
                     m["state"] = "quota_wait"
+                    m["usage_balance_uncertain"] = True
                 _backoff(m, 60 * 2 ** (failures - 1))
             else:
                 m.update(state="review_required", next_check_at=None)
@@ -167,7 +186,10 @@ def record_issue(work, issue, *, generation_evidence=True):
         elif m["state"] == "draining":
             # The pending operation owns the next transition. A genuine personal terminal
             # result above still fences off both the active and pending credentials.
-            if issue.kind == "auth_invalid" and m["observation"] is None:
+            if issue.kind == "rate_limit" and issue.status == 429:
+                _observe(m, work, issue, m["web_user_id"])
+                _backoff(m, issue.delay)
+            elif issue.kind == "auth_invalid" and m["observation"] is None:
                 _observe(m, work, issue, m["web_user_id"])
         else:
             _observe(m, work, issue, issue.observed_user if issue.kind == "identity_conflict" else m["web_user_id"])

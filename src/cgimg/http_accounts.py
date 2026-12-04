@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import base64
-from contextlib import contextmanager
+from collections import Counter
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
@@ -43,9 +45,10 @@ def _locked():
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     with os.fdopen(fd, "a") as handle:
+        started = time.monotonic_ns()
         fcntl.flock(handle, fcntl.LOCK_EX)
         try:
-            yield
+            yield (time.monotonic_ns() - started) / 1_000_000
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
@@ -96,29 +99,59 @@ def _save_all(accounts: list[dict]) -> None:
         Path(name).unlink(missing_ok=True)
 
 
-def load_dispatch_accounts() -> list[dict]:
-    """Return token-bearing rows, assigning durable dispatch IDs under a file lock."""
-    from cgimg.http_managed_usage import needs_quota_recheck
+@dataclass
+class DispatchPool:
+    rows: list[dict]
+    candidates: list[dict]
+    configured: int
+    excluded: Counter
+    lock_wait_ms: float
 
-    with _locked():
-        accounts = _read_all()
+
+def load_dispatch_pool(*, assign_ids=True):
+    """Read configured and eligible accounts from the same local snapshot."""
+    from cgimg.http_managed_usage import quota_block_reason
+
+    # The read-only probe can use the atomic file snapshot without touching the lock file.
+    with (_locked() if assign_ids else nullcontext(0.0)) as lock_wait_ms:
+        accounts = _read_all(migrate=False)
         now = time.time()
-        ready, seen, changed = [], set(), False
+        ready, seen, excluded = [], set(), Counter()
+        configured, changed = 0, False
         for account in accounts:
-            if not isinstance(account, dict) or not str(account.get("access_token") or "").strip():
-                continue
+            token = str(account.get("access_token") or "").strip()
             managed = account.get(MANAGED_FIELD)
-            if managed and (managed["state"] != "ready" or needs_quota_recheck(account, now)):
+            if managed:
+                if managed["state"] == "removed":
+                    continue
+                configured += 1
+                reason = quota_block_reason(account, now)
+                if reason or managed["state"] != "ready" or managed["desired_state"] != "active":
+                    excluded[reason or "account_not_ready"] += 1
+                    continue
+            elif token:
+                configured += 1
+            if not token:
+                excluded["missing_token"] += 1
                 continue
             identity = account.get(ID_FIELD)
-            if not isinstance(identity, str) or not identity.strip() or identity in seen:
+            if assign_ids and (not isinstance(identity, str) or not identity.strip() or identity in seen):
                 account[ID_FIELD] = identity = uuid.uuid4().hex
                 changed = True
-            seen.add(identity)
+            if isinstance(identity, str):
+                seen.add(identity)
             ready.append(account)
         if changed:
             _save_all(accounts)
-        return ready
+        return DispatchPool(accounts, ready, configured, excluded, lock_wait_ms)
+
+
+def load_dispatch_accounts() -> list[dict]:
+    return load_dispatch_pool().candidates
+
+
+def read_dispatch_pool():
+    return load_dispatch_pool(assign_ids=False)
 
 
 def _claims(token: str) -> dict:
