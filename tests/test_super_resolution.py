@@ -1,6 +1,9 @@
 import numpy as np
 from PIL import Image
 import pytest
+from hashlib import sha256
+import sys
+from types import SimpleNamespace
 
 from cgimg import super_resolution as sr
 
@@ -34,3 +37,28 @@ def test_fractional_fit_avoids_oversize_working_canvas_and_matches_full_resize(m
     result = np.asarray(sr.upscale_to_fit(image, size)).astype(int)
     assert result.shape == (92, 97, 3)
     assert np.abs(expected - result).max() <= 1
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_inference_thread_configuration_and_preflight_release(monkeypatch, threads):
+    sr._session.cache_clear()
+    calls = []
+    weights = b"verified-model"
+    monkeypatch.setattr(sr, "_MODEL", SimpleNamespace(read_bytes=lambda: weights))
+    monkeypatch.setattr(sr, "_SHA256", sha256(weights).hexdigest())
+    monkeypatch.setenv("CGIMG_UPSCALE_THREADS", str(threads))
+
+    def create(model, options, providers):
+        calls.append((model, options.intra_op_num_threads, providers))
+        return object()
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(
+        SessionOptions=SimpleNamespace, InferenceSession=create))
+    try:
+        sr.ensure_upscale_ready()
+        assert calls == [(weights, threads, ["CPUExecutionProvider"])]
+        assert sr._session.cache_info().currsize == 1
+        sr.release_upscale_session()
+        assert sr._session.cache_info().currsize == 0
+    finally:
+        sr._session.cache_clear()

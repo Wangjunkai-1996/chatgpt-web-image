@@ -48,7 +48,7 @@ def test_batch_settles_started_workers_before_return(monkeypatch, results, expec
     dispatcher._run = run
     monkeypatch.setattr(dispatcher._executor, "submit", submit)
     monkeypatch.setattr(http_dispatch, "as_completed", ordered)
-    request = ImageRequest(prompt="Draw a tree", size="2048x1024", n=2)
+    request = ImageRequest(prompt="Draw a tree", size="3840x2160", n=2)
     try:
         if expected is SuperResolutionError:
             with pytest.raises(SuperResolutionError, match="upscale failed"):

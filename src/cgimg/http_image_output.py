@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import base64
-import fcntl
 import io
 import time
 
@@ -10,6 +9,7 @@ from PIL import Image, ImageOps
 
 from cgimg.http_image_models import MAX_GIF_FRAMES, MAX_GIF_PIXELS
 from cgimg import http_diagnostics as diag, super_resolution
+from cgimg.http_upscale_slots import inference_slot
 
 MAX_IMAGE_BYTES = 64 * 1024 * 1024
 MAX_IMAGE_PIXELS = 20_000_000
@@ -46,13 +46,12 @@ def _fit_static_image(image: Image.Image, target_size: tuple[int, int] | None,
     fitted_height = max(1, round(image.height * scale))
     fitted_size = (fitted_width, fitted_height)
     if upscale and scale > 1:
-        # All HTTP workers share this read-only inode within the running gateway.
-        # The kernel releases the inference slot even if a timed-out worker is killed.
-        with open(__file__, "rb") as lock:
-            with diag.measure(trace, "upscale_wait"):
-                fcntl.flock(lock, fcntl.LOCK_EX)
+        with inference_slot(trace):
             with diag.measure(trace, "upscale"):
-                image = super_resolution.upscale_to_fit(image, fitted_size)
+                try:
+                    image = super_resolution.upscale_to_fit(image, fitted_size)
+                finally:
+                    super_resolution.release_upscale_session()
     elif image.size != fitted_size:
         image = image.resize(fitted_size, Image.Resampling.LANCZOS)
     if image.size == target_size and not flatten:

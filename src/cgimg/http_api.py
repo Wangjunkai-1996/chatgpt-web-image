@@ -39,8 +39,10 @@ class ImageRequest(BaseModel):
     stream: Literal[False] = False
     output_format: Literal["png", "jpeg", "webp", "gif"] = "png"
     upscale: bool | None = Field(default=None, strict=True, description=(
-        "For static images, automatically upscale when an explicit WxH needs a larger image. "
-        "Pass false to disable AI upscaling, or true to also double the native image without a WxH."
+        "For static images, automatically use AI upscaling only for an explicit WxH above "
+        "4,194,304 pixels when enlargement is needed; smaller targets use ordinary resizing. "
+        "Pass false to disable AI upscaling, or true to enable it at any size and double the "
+        "native image without a WxH."
     ))
     frame_count: int | None = Field(default=None, ge=2, le=MAX_GIF_FRAMES, strict=True)
     frame_duration_ms: int | None = Field(default=None, ge=10, le=655350, multiple_of=10, strict=True)
@@ -59,7 +61,10 @@ class ImageRequest(BaseModel):
 
     @property
     def allow_ai_upscale(self) -> bool:
-        return self.explicit_upscale or (self.upscale is None and self.target_size is not None)
+        if self.upscale is not None:
+            return self.upscale
+        target = self.target_size
+        return target is not None and target[0] * target[1] > 2048 * 2048
 
     @model_validator(mode="after")
     def valid_animation(self) -> Self:

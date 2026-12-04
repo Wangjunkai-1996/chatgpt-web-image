@@ -1,6 +1,7 @@
 """Local 2x super-resolution with the bundled Real-ESRGAN general x4v3 model."""
 from functools import lru_cache
 from hashlib import sha256
+import os
 from pathlib import Path
 
 from PIL import Image
@@ -17,6 +18,13 @@ class SuperResolutionError(RuntimeError):
     """Local image processing failed."""
 
 
+def inference_threads() -> int:
+    value = int(os.environ.get("CGIMG_UPSCALE_THREADS", "2"))
+    if not 1 <= value <= 2:
+        raise ValueError("CGIMG_UPSCALE_THREADS must be between 1 and 2")
+    return value
+
+
 @lru_cache(maxsize=1)
 def _session():
     try:
@@ -26,7 +34,7 @@ def _session():
         if sha256(weights).hexdigest() != _SHA256:
             raise SuperResolutionError("Bundled Real-ESRGAN model failed its SHA-256 check")
         options = ort.SessionOptions()
-        options.intra_op_num_threads = 2
+        options.intra_op_num_threads = inference_threads()
         return ort.InferenceSession(weights, options, providers=["CPUExecutionProvider"])
     except SuperResolutionError:
         raise
@@ -37,6 +45,11 @@ def _session():
 def ensure_upscale_ready() -> None:
     """Check the local runtime and weights before starting a web image request."""
     _session()
+
+
+def release_upscale_session() -> None:
+    """Drop an HTTP preflight session before waiting on upstream generation."""
+    _session.cache_clear()
 
 
 def _upscale_tile(tile: Image.Image, session) -> Image.Image:

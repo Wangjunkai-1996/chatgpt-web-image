@@ -14,6 +14,7 @@ from cgimg.http_image_models import IMPLEMENTED_WEB_MODELS
 from cgimg.http_image_trace import no_image_reason, observe_conversation
 from cgimg.http_web_gif import use_gif_results
 from cgimg.http_web_edit import use_edit_uploads
+from cgimg.http_upscale_slots import inference_slot
 from cgimg import http_diagnostics as diag, super_resolution
 from cgimg.sizes import resolve_size
 from services.protocol import conversation
@@ -30,7 +31,11 @@ def generate_images(payload, work=None, *, trace=None) -> list[dict[str, str]]:
         raise ValueError("unsupported web image model")
     if payload.explicit_upscale:
         try:
-            super_resolution.ensure_upscale_ready()
+            with inference_slot(trace):
+                try:
+                    super_resolution.ensure_upscale_ready()
+                finally:
+                    super_resolution.release_upscale_session()
         except super_resolution.SuperResolutionError as exc:
             diag.capture(trace, exc, code="upscale_failed")
             raise

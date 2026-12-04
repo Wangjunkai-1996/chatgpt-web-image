@@ -21,6 +21,8 @@ services:
       CGIMG_API_KEY_FILE: /run/secrets/cgimg_api_key
       CGIMG_MAX_CONCURRENCY: ${CGIMG_MAX_CONCURRENCY:-128}
       CGIMG_TASK_TIMEOUT: ${CGIMG_TASK_TIMEOUT:-900}
+      CGIMG_UPSCALE_CONCURRENCY: ${CGIMG_UPSCALE_CONCURRENCY:-2}
+      CGIMG_UPSCALE_THREADS: ${CGIMG_UPSCALE_THREADS:-2}
     volumes:
       - ./data:/data
       - ./secrets/api-key:/run/secrets/cgimg_api_key:ro

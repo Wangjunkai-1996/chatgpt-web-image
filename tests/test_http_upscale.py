@@ -32,7 +32,7 @@ def test_routes_run_the_local_model(monkeypatch, edit):
     with TestClient(app) as client:
         if edit:
             response = client.post("/v1/images/edits", headers=headers,
-                                   data={"prompt": "Edit", "size": "96x96"},
+                                   data={"prompt": "Edit", "size": "96x96", "upscale": "true"},
                                    files={"image": ("reference.png", raw, "image/png")})
         else:
             response = client.post("/v1/images/generations", headers=headers, json={"prompt": "Draw", "upscale": True})
@@ -57,6 +57,13 @@ def test_missing_runtime_aborts_before_web_generation(monkeypatch):
 
 
 @pytest.mark.parametrize("size,upscale,native,expected,uses_model", [
+    ("1024x1024", None, (128, 128), (1024, 1024), False),
+    ("1536x1024", None, (192, 128), (1536, 1024), False),
+    ("2048x2048", None, (128, 128), (2048, 2048), False),
+    ("2560x1440", None, (128, 72), (2560, 1440), False),
+    ("1440x2560", None, (72, 128), (1440, 2560), False),
+    ("4096x1024", None, (128, 32), (4096, 1024), False),
+    ("2048x2049", None, (128, 128), (2048, 2049), True),
     ("3840x2160", None, (128, 72), (3840, 2160), True),
     ("2160x3840", None, (72, 128), (2160, 3840), True),
     ("3840x2160", None, (3840, 2160), (3840, 2160), False),

@@ -77,23 +77,21 @@ def test_one_four_image_request_runs_four_accounts_simultaneously(make_dispatche
     assert dispatcher.active_count == 0
 
 
-def test_upscale_jobs_run_one_at_a_time_alongside_normal_jobs(make_dispatcher):
-    run = BlockingRunner(1)
+def test_upscale_requests_do_not_serialize_upstream_generation(make_dispatcher):
+    run = BlockingRunner(3)
     dispatcher = make_dispatcher(accounts(4), lambda account, req: run(account, req) if req.upscale else image(account))
     request = ImageRequest(prompt="a tree", n=2, upscale=True)
-    with ThreadPoolExecutor(max_workers=1) as callers:
+    with ThreadPoolExecutor(max_workers=2) as callers:
         first = callers.submit(dispatcher.generate, request)
+        second = callers.submit(dispatcher.generate, request.model_copy(update={"n": 1}))
         try:
             assert run.entered.wait(5)
-            with pytest.raises(CapacityError) as rejected:
-                dispatcher.generate(request)
-            assert rejected.value.snapshot["reason"] == "upscale_busy"
-            assert "candidate_rows" not in rejected.value.snapshot
             assert len(dispatcher.generate(payload())) == 1
         finally:
             run.release.set()
         assert len(first.result(timeout=5)) == 2
-    assert run.peak == 1
+        assert len(second.result(timeout=5)) == 1
+    assert run.peak == 3
 
 
 def test_separate_requests_run_on_different_accounts(make_dispatcher):

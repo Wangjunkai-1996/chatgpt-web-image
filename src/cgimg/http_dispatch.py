@@ -16,8 +16,8 @@ from cgimg.http_accounts import account_aliases, cooldown_account, load_dispatch
 from cgimg.http_capacity import CapacityError, busy_account_reason, positive_quota_hint
 from cgimg.http_image_trace import WORKER_DEADLINE_ENV
 from cgimg.http_leases import busy_aliases, claim_account, release_account
-from cgimg import http_diagnostics as diag, http_managed, http_managed_usage
-from cgimg.super_resolution import SuperResolutionError
+from cgimg import http_diagnostics as diag, http_managed, http_managed_usage, http_upscale_slots
+from cgimg.super_resolution import SuperResolutionError, inference_threads
 
 _processes = {}
 _process_lock = threading.Lock()
@@ -184,11 +184,12 @@ class Dispatcher:
                  load_accounts=load_dispatch_accounts):
         if not 1 <= max_concurrency <= 128:
             raise ValueError("CGIMG_MAX_CONCURRENCY must be between 1 and 128")
+        http_upscale_slots.concurrency()
+        inference_threads()
         self.max_concurrency = max_concurrency
         self._run = run_image
         self._load = load_accounts
         self._lock = threading.Lock()
-        self._upscale_lock = threading.Lock()
         self._active = {}
         self._last_used = {}
         self._executor = ThreadPoolExecutor(max_workers=max_concurrency)
@@ -254,21 +255,10 @@ class Dispatcher:
                 self._active.pop(identifier, None)
 
     def generate(self, payload):
-        if not payload.explicit_upscale:
-            return self._generate(payload)
-        # Multiple CPU inference processes can exceed the container's memory limit.
-        if not self._upscale_lock.acquire(blocking=False):
-            raise CapacityError("Local AI upscaling is busy", reason="upscale_busy", max_workers=self.max_concurrency)
-        try:
-            return self._generate(payload)
-        finally:
-            self._upscale_lock.release()
-
-    def _generate(self, payload):
         data = []
         while len(data) < payload.n:
             try:
-                identifiers = self._reserve(1 if payload.explicit_upscale else payload.n - len(data))
+                identifiers = self._reserve(payload.n - len(data))
             except Exception:
                 # A later admission failure cannot undo an earlier worker's result.
                 if data:
