@@ -15,6 +15,14 @@ class NoAccountsConfigured(RuntimeError):
     """There are no configured image accounts in the current pool."""
 
 
+class AuthenticationUnavailable(RuntimeError):
+    """Known unsubmitted authentication failures exhausted local reselection."""
+
+
+class RequestDeadlineExceeded(RuntimeError):
+    """The request's shared worker budget expired before another attempt."""
+
+
 class PreSubmissionRejection(RuntimeError):
     """A specific image attempt was rejected before generation submission."""
 

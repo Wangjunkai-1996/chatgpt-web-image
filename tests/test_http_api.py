@@ -141,7 +141,7 @@ def test_formats_and_animation_options_reach_dispatch(api, output_format, option
     assert request.frame_count == options.get("frame_count")
     assert request.frame_duration_ms == options.get("frame_duration_ms")
     assert post(client, **fields).status_code == 200
-    assert seen == [request]
+    assert [payload.model_dump() for payload in seen] == [request.model_dump()]
 
 
 @pytest.mark.parametrize("fields", [

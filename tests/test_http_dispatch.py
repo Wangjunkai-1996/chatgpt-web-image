@@ -208,17 +208,19 @@ def test_submission_preflight_retry_skips_alias_and_stops_on_ambiguous_failure(m
     assert dispatcher.active_count == 0
 
 
-def test_submission_preflight_retry_has_one_round(make_dispatcher):
+@pytest.mark.parametrize("count", [1, 4])
+def test_submission_preflight_retries_share_three_rounds(make_dispatcher, count):
     calls = []
 
     def run(identifier, _payload):
         calls.append(identifier)
-        raise PreSubmissionRejection("lease_conflict")
+        reason = ("lease_conflict", "quota_zero", "quota_stale")[int(identifier) % 3]
+        raise PreSubmissionRejection(reason)
 
-    dispatcher = make_dispatcher(accounts(3), run)
+    dispatcher = make_dispatcher(accounts(5 * count), run)
     with pytest.raises(CapacityError, match="eligibility changed"):
-        dispatcher.generate(payload())
-    assert calls == ["0", "1"]
+        dispatcher.generate(payload(count))
+    assert sorted(calls, key=int) == [str(i) for i in range(4 * count)]
     assert dispatcher.active_count == 0
 
 

@@ -13,7 +13,8 @@ import time
 from types import SimpleNamespace
 
 from cgimg.http_accounts import account_aliases, cooldown_account, load_dispatch_pool
-from cgimg.http_capacity import (CapacityError, NoAccountsConfigured, PreSubmissionRejection,
+from cgimg.http_capacity import (AuthenticationUnavailable, CapacityError, NoAccountsConfigured,
+                                 PreSubmissionRejection, RequestDeadlineExceeded,
                                  candidate_exclusion, log_admission, positive_quota_hint)
 from cgimg.http_image_trace import WORKER_DEADLINE_ENV
 from cgimg.http_leases import LeaseBusy, busy_aliases, claim_account, release_account
@@ -23,6 +24,16 @@ from cgimg.super_resolution import SuperResolutionError, inference_threads
 _processes = {}
 _process_lock = threading.Lock()
 _QUOTA_REJECTIONS = {"quota_zero", "quota_stale"}
+_MAX_RESELECTION_ROUNDS = 3
+
+
+def remaining_time(payload):
+    if payload._deadline is None:
+        payload._deadline = time.monotonic() + int(os.environ.get("CGIMG_TASK_TIMEOUT", "900"))
+    remaining = payload._deadline - time.monotonic()
+    if remaining <= 0:
+        raise RequestDeadlineExceeded("Image request deadline exceeded")
+    return remaining
 
 
 def cancel_managed(account_id, lease_id):
@@ -47,7 +58,7 @@ def _run_managed(work, payload, timeout, channel_args):
     if work.purpose != "generate":
         args.append("--maintenance")
     else:
-        deadline = time.monotonic() + timeout
+        deadline = getattr(payload, "_deadline", None) or time.monotonic() + timeout
         env = {**channel_args.get("env", os.environ), WORKER_DEADLINE_ENV: str(deadline)}
         channel_args = {**channel_args, "env": env}
     failure = "worker_start_failed"
@@ -56,6 +67,8 @@ def _run_managed(work, payload, timeout, channel_args):
         # Registration and cancellation are ordered. Check after registration so a
         # pause racing with process creation still stops the just-started worker.
         with _process_lock:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise RequestDeadlineExceeded("Image request deadline exceeded before worker start")
             process = subprocess.Popen(args, stdin=subprocess.PIPE, text=True,
                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **channel_args)
             _processes[(work.account_id, work.lease_id)] = process
@@ -120,13 +133,15 @@ def _run_managed(work, payload, timeout, channel_args):
                 raise
             if failure in _QUOTA_REJECTIONS and work.image_lease == "released":
                 raise PreSubmissionRejection(failure) from None
+            if work.image_lease == "auth_rejected":
+                raise PreSubmissionRejection("auth_invalid") from None
         elif failure not in {"worker_timeout", "worker_interrupted"}:
             http_managed.release(work)
 
 
 def run_image(account_id, payload):
     # Account credentials stay in the locked store, never in argv or stdout.
-    timeout = int(os.environ.get("CGIMG_TASK_TIMEOUT", "900"))
+    timeout = remaining_time(payload)
     correlation = payload._sub2api_request_id
     try:
         managed_work = http_managed.claim_generation(account_id, timeout + 900)
@@ -149,6 +164,7 @@ def run_image(account_id, payload):
 
 
 def _run_legacy(account_id, payload, timeout, trace, channel_args):
+    timeout = remaining_time(payload)
     try:
         lease = claim_account(account_id, seconds=timeout + 900)
     except LeaseBusy:
@@ -159,7 +175,9 @@ def _run_legacy(account_id, payload, timeout, trace, channel_args):
         result = subprocess.run(
             [sys.executable, "-m", "cgimg.http_worker", account_id],
             input=stdin, text=True, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, timeout=timeout, **channel_args,
+            stderr=subprocess.DEVNULL, timeout=remaining_time(payload),
+            **{**channel_args, "env": {**channel_args.get("env", os.environ),
+                                       WORKER_DEADLINE_ENV: str(payload._deadline)}},
         )
         trace.image_ipc_bytes = {"request": len(stdin), "response": len(result.stdout)}
         if result.returncode < 0:
@@ -269,6 +287,7 @@ class Dispatcher:
             if (self._active.get(reservation.identifier) is not reservation or not reservation.approved):
                 return []
         try:
+            remaining_time(payload)
             return self._run(reservation.identifier, payload)
         finally:
             with self._lock:
@@ -291,6 +310,10 @@ class Dispatcher:
         return futures, None
 
     def generate(self, payload):
+        # Copies for all initial/batch/replacement workers retain one deadline.
+        # Keep a reusable caller-owned model free of this request's timing state.
+        payload = payload.model_copy()
+        remaining_time(payload)
         data = []
         excluded_aliases = set()
         rejection_counts = Counter()
@@ -298,11 +321,12 @@ class Dispatcher:
         initial_attempts = initial_conflicts = 0
         pool_lock_wait_ms = 0.0
         retry_limit = 0
-        retry_used = False
+        retry_rounds = 0
         try:
             while len(data) < payload.n:
                 limit = retry_limit or payload.n - len(data)
                 try:
+                    remaining_time(payload)
                     reservations, wait_ms = self._reserve(limit, excluded_aliases)
                     pool_lock_wait_ms += wait_ms
                 except Exception as exc:
@@ -312,10 +336,14 @@ class Dispatcher:
                         retry_unavailable += retry_limit
                     if data:
                         return data
+                    if rejection_counts["auth_invalid"] and isinstance(
+                            exc, (CapacityError, NoAccountsConfigured, RequestDeadlineExceeded)):
+                        raise AuthenticationUnavailable("No replacement for an unauthenticated account") from None
                     raise
                 futures, submit_error = self._submit_batch(reservations, payload)
                 other_failure = submit_error is not None
                 upscale_error = None
+                deadline_error = None
                 rejected = 0
                 if retry_limit:
                     retry_count += len(futures)
@@ -338,20 +366,28 @@ class Dispatcher:
                             initial_conflicts += 1
                     except SuperResolutionError as exc:
                         upscale_error = exc
+                    except RequestDeadlineExceeded as exc:
+                        deadline_error = exc
                     except Exception:
                         other_failure = True
-                if other_failure or upscale_error is not None:
+                if other_failure or upscale_error is not None or deadline_error is not None:
                     if data:
                         return data
                     if not other_failure:
-                        raise upscale_error
+                        if upscale_error is not None:
+                            raise upscale_error
+                        if rejection_counts["auth_invalid"]:
+                            raise AuthenticationUnavailable("No time remains for account reselection")
+                        raise deadline_error
                     raise RuntimeError("No image worker succeeded") from submit_error
                 if rejected:
-                    if retry_used:
+                    if retry_rounds >= _MAX_RESELECTION_ROUNDS:
                         if data:
                             return data
+                        if rejection_counts["auth_invalid"]:
+                            raise AuthenticationUnavailable("Account authentication reselection exhausted")
                         raise CapacityError("Account eligibility changed.", reason="eligibility_changed")
-                    retry_used = True
+                    retry_rounds += 1
                     retry_limit = rejected
                     continue
                 if retry_limit and len(reservations) < retry_limit:

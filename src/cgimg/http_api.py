@@ -15,7 +15,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from cgimg.http_accounts import read_dispatch_pool
-from cgimg.http_capacity import NoAccountsConfigured, eligible_account_count
+from cgimg.http_capacity import (AuthenticationUnavailable, NoAccountsConfigured,
+                                 RequestDeadlineExceeded, eligible_account_count)
 from cgimg.http_dispatch import CapacityError, Dispatcher
 from cgimg.http_edits import MAX_REFERENCE_IMAGES, read_edit_request, validate_reference_sources
 from cgimg import http_diagnostics as diag, http_dispatch, http_management_api
@@ -31,6 +32,7 @@ _IMAGE_FAILURE = "Image generation failed before an image was returned. The upst
 class ImageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     _sub2api_request_id: str | None = PrivateAttr(default=None)
+    _deadline: float | None = PrivateAttr(default=None)
     model: ImageModel = "gpt-image-2"
     prompt: str = Field(min_length=1, max_length=32000)
     n: int = Field(default=1, ge=1, le=4, strict=True)
@@ -143,6 +145,8 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
         if not secrets.compare_digest(actual, expected):
             raise failure(401, "invalid_api_key", "Invalid API key.",
                           **{"WWW-Authenticate": "Bearer"})
+        if request.url.path in {"/v1/images/generations", "/v1/images/edits"}:
+            request.state.image_deadline = time.monotonic() + int(os.environ.get("CGIMG_TASK_TIMEOUT", "900"))
 
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exc: HTTPException):
@@ -181,6 +185,7 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
     @app.post("/v1/images/generations", dependencies=[Depends(authenticate)])
     def generate(payload: ImageRequest, request: Request):
         payload._sub2api_request_id = request_id(request.headers.get(REQUEST_ID_HEADER))
+        payload._deadline = request.state.image_deadline
         try:
             if app.state.accounts is not read_dispatch_pool and not app.state.accounts():
                 raise NoAccountsConfigured()
@@ -191,6 +196,12 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
             exc.log_rejection(payload._sub2api_request_id)
             raise failure(429, "server_busy", "Image workers or eligible accounts are busy.",
                           **{"Retry-After": "10"}) from None
+        except AuthenticationUnavailable:
+            raise failure(502, "image_auth_unavailable",
+                          "Upstream account authentication failed before image generation was submitted. "
+                          "No usable replacement account completed the request.") from None
+        except RequestDeadlineExceeded:
+            raise failure(504, "image_request_timeout", "The image request deadline was exceeded.") from None
         except SuperResolutionError:
             raise failure(503, "upscale_failed", "Local AI upscaling failed. Check the gateway model and runtime.") from None
         except Exception:

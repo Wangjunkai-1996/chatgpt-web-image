@@ -4,6 +4,7 @@ import time
 from uuid import uuid4
 
 from cgimg import http_accounts as store, http_diagnostics as diag, http_leases as leases
+from cgimg.http_image_trace import request_id
 from cgimg.http_managed_schema import L, M, OBSERVATION_CODES, OBSERVATION_STAGES, _epoch, safe_int
 from cgimg.http_quota_freshness import needs_quota_recheck, quota_block_reason, require_quota_recheck
 
@@ -89,6 +90,8 @@ def settle(m, lease, code=None, *, ended_at=None, work=None, exit_code=None):
     at = datetime.fromtimestamp(now, UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     total = _successful_images(m)
     event = {"seq": advance(m), "at": at, "outcome": "failure" if code else "success"}
+    if correlation := request_id(getattr(work, "sub2api_request_id", None)):
+        event["sub2api_request_id"] = correlation
     cycle = lease.get("usage_cycle")
     if cycle and _epoch(cycle) > now and cycle == m.get("quota_reset_at"):
         event["cycle_reset_at"] = cycle
@@ -126,6 +129,32 @@ def settle(m, lease, code=None, *, ended_at=None, work=None, exit_code=None):
     return True
 
 
+def _auth_rejected_before_submit(m, lease, work):
+    issue, observation = lease.get("usage_error"), m.get("observation")
+    if not isinstance(issue, dict) or not isinstance(observation, dict):
+        return False
+    expires = lease.get("expires")
+    # _active treats malformed deadlines as busy; that is not proof of a live attempt.
+    if type(expires) not in (int, float) or not time.time() < expires < float("inf"):
+        return False
+    # The child may have refreshed credentials; its durable observation, rather
+    # than the parent's older credential revision, identifies the rejected token.
+    return (lease.get("purpose") == "generate" and lease.get("usage_pending") is True
+            and lease.get("possibly_submitted") is False
+            and not lease.get("usage_debited") and not lease.get("submit_rejected")
+            and m["state"] == "reauth_required" and m["desired_state"] == "active"
+            and not m["terminal_blocked"] and m["accepted_revision"] == work.accepted_revision
+            and m["operation_id"] == work.operation_id
+            and issue.get("http_status") == 401 and issue.get("stage") == "generate"
+            and issue.get("code") in {"upstream_401", "token_revoked"}
+            and observation.get("kind") == "auth_invalid"
+            and observation.get("source_endpoint") == "web_generation"
+            and observation.get("managed_revision") == work.active_revision
+            and observation.get("credential_revision") == m["credential_revision"]
+            and observation.get("checked_at") == m["checked_at"]
+            and all(observation.get(key) == issue.get(key) for key in ("http_status", "stage", "code")))
+
+
 def finish(work, code=None, *, exit_code=None, require_unsubmitted=False):
     if work.purpose != "generate":
         return
@@ -143,6 +172,8 @@ def finish(work, code=None, *, exit_code=None, require_unsubmitted=False):
         if code is None and not live:
             raise RuntimeError("Managed worker lease expired")
         unsubmitted = live and not lease["possibly_submitted"]
+        auth_rejected = (code == "worker_failed" and type(exit_code) is int and exit_code == 1
+                         and live and _auth_rejected_before_submit(row[M], lease, work))
         settle(row[M], lease, code, work=work, exit_code=exit_code)
         # A failed child can exit normally with an empty or malformed response
         # after submission. Only the durable submission flag survives restart.
@@ -152,6 +183,8 @@ def finish(work, code=None, *, exit_code=None, require_unsubmitted=False):
             if row[M]["state"] == "draining":
                 row[M]["state"] = "pending_validation"
         store._save_all(rows)
+        if auth_rejected:
+            return "auth_rejected"
         if require_unsubmitted and not unsubmitted:
             return "unconfirmed"
         return "retained" if L in row else "released"
@@ -203,6 +236,8 @@ def receipt(m):
     public_events = []
     for event in events:
         public = {key: event[key] for key in fields if key in event}
+        if correlation := request_id(event.get("sub2api_request_id")):
+            public["sub2api_request_id"] = correlation
         detail = event.get("diagnostic")
         if event["outcome"] == "failure" and diag.valid(detail):
             public["diagnostic"] = detail.copy()

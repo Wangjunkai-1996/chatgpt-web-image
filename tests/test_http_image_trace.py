@@ -80,7 +80,8 @@ def test_terminal_evidence_is_safe_and_does_not_change_usage(monkeypatch, caplog
     assert record["terminal_reason"] == expected
     assert record["upstream"]["saw_image_ref"] is seen_ref
     assert record["sub2api_request_id"] == REQUEST_ID
-    assert "private" not in caplog.text and REQUEST_ID not in json.dumps(event)
+    assert event["sub2api_request_id"] == REQUEST_ID
+    assert "private" not in caplog.text and "private" not in json.dumps(event)
 
 
 def test_legacy_and_managed_workers_copy_correlation_without_serializing_it(monkeypatch, caplog):

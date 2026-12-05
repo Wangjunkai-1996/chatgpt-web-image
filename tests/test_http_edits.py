@@ -55,7 +55,9 @@ def test_uploads_reuse_generation_dispatch(api, field, count):
     assert (payload.model, payload.n, payload.size, payload.quality) == ("gpt-image-2.5-sunburst", 2, "1536x1024", "high")
     assert len(payload.reference_images) == count
     assert all(base64.b64decode(value.partition(",")[2]) == raw for value in payload.reference_images)
-    assert ImageEditRequest.model_validate_json(payload.model_dump_json()) == payload
+    restored = ImageEditRequest.model_validate_json(payload.model_dump_json())
+    assert restored.model_dump() == payload.model_dump()
+    assert restored._deadline is None and payload._deadline is not None
 
 
 def test_mixed_image_aliases_preserve_order(api):

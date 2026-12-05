@@ -260,6 +260,8 @@ def test_malformed_legacy_quota_hint_keeps_healthy_accounts_available(api, reque
 def test_worker_lease_is_retained_only_for_uncertain_exit(monkeypatch, outcome):
     events = []
     monkeypatch.setenv("CGIMG_TASK_TIMEOUT", "20")
+    monkeypatch.setattr(http_dispatch, "time", SimpleNamespace(monotonic=lambda: 100.0,
+                                                              time=http_dispatch.time.time))
 
     def claim(account_id, seconds):
         events.append(("claim", account_id, seconds))
