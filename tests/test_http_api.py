@@ -88,7 +88,9 @@ def test_readiness_does_not_expose_account_credentials(api):
     {"prompt": "x" * 32001}, {"n": 0}, {"n": 5},
     {"size": "bogus"}, {"size": "../../auth.json"},
     {"quality": "ultra"}, {"response_format": "url"},
-    {"stream": True}, {"output_format": "tiff"},
+    {"stream": "true"}, {"stream": 1}, {"stream": None}, {"stream": []},
+    {"partial_images": False}, {"partial_images": 0.0}, {"partial_images": -1},
+    {"partial_images": "0"}, {"partial_images": 1}, {"output_format": "tiff"},
     {"out_dir": "/tmp/escape"},
     {"upscale": "true"},
 ])
@@ -202,7 +204,8 @@ def test_local_upscale_failure_is_actionable_and_redacted(api):
     assert "private model path" not in response.text
 
 
-def test_exhausted_dispatch_capacity_returns_retryable_error(api):
+@pytest.mark.parametrize("stream", [False, True])
+def test_exhausted_dispatch_capacity_returns_retryable_error(api, stream):
     from cgimg.http_dispatch import CapacityError
 
     app, client = api
@@ -210,7 +213,7 @@ def test_exhausted_dispatch_capacity_returns_retryable_error(api):
         raise CapacityError("private account details")
 
     app.state.generate = generate
-    response = post(client)
+    response = post(client, stream=stream)
     assert_error(response, 429)
     assert response.headers["Retry-After"] == "10"
     assert "private account" not in response.text

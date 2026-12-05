@@ -9,14 +9,15 @@ from pydantic import ValidationError
 
 from cgimg import http_edits
 from cgimg.http_api import ImageEditRequest, create_app
+from cgimg.http_capacity import NoAccountsConfigured, RequestDeadlineExceeded
 from cgimg.http_dispatch import CapacityError
 
 KEY = "edit-api-key-long-enough-for-local-tests"
 HEADERS = {"Authorization": f"Bearer {KEY}"}
 
 
-def picture(fmt="PNG", *, animated=False):
-    image = Image.new("RGB", (4, 4), "red")
+def picture(fmt="PNG", *, animated=False, color="red"):
+    image = Image.new("RGB", (4, 4), color)
     output = io.BytesIO()
     options = {"save_all": True, "append_images": [Image.new("RGB", (4, 4), "blue")]} if animated else {}
     image.save(output, format=fmt, **options)
@@ -76,7 +77,8 @@ def test_forwarded_default_options_are_accepted(api):
 
 
 @pytest.mark.parametrize("fields", [
-    {"n": "1.0"}, {"n": "true"}, {"n": 0}, {"n": 5}, {"stream": "true"},
+    {"n": "1.0"}, {"n": "true"}, {"n": 0}, {"n": 5}, {"stream": "True"}, {"stream": "1"},
+    {"partial_images": "true"}, {"partial_images": "1"}, {"partial_images": "0.0"},
     {"input_fidelity": "high"}, {"background": "transparent"}, {"moderation": "low"}, {"response_format": "url"},
     {"image": "https://invalid.test/private.png"}, {"image[]": "data:image/png;base64,aA=="},
     {"reference_images": "file:///tmp/private.png"}, {"prompt": " "},
@@ -100,6 +102,7 @@ def test_reference_count_is_bounded(api, count):
 
 @pytest.mark.parametrize("extra", [
     [("n", (None, "1")), ("n", (None, "2"))],
+    [("stream", (None, "false")), ("stream", (None, "true"))],
     [("mask", ("private-name.png", b"private-body", "image/png"))],
 ])
 def test_duplicate_scalars_and_unsupported_files_are_rejected(api, extra):
@@ -145,7 +148,7 @@ def test_upload_resources_are_bounded(api, monkeypatch, limit, value, count, sta
 
 def test_authentication_and_json_edits_rejection(api):
     _, client, seen = api
-    assert post(client, headers={}).status_code == 401
+    assert post(client, fields={"stream": "true"}, headers={}).status_code == 401
     assert client.post("/v1/images/edits", headers=HEADERS, json={"prompt": "edit", "image": "https://invalid.test/a"}).status_code == 400
     assert seen == []
 
@@ -164,14 +167,17 @@ def test_internal_payload_cannot_become_a_path_or_url(reference):
         ImageEditRequest(prompt="edit", reference_images=[reference])
 
 
-@pytest.mark.parametrize("error,status", [(CapacityError("private-account"), 429), (RuntimeError("secret-token"), 502)])
-def test_dispatch_failures_share_generation_error_contract(api, error, status):
+@pytest.mark.parametrize("stream", ["false", "true"])
+@pytest.mark.parametrize("error,status", [(CapacityError("private-account"), 429), (RuntimeError("secret-token"), 502),
+                                          (NoAccountsConfigured(), 503), (RequestDeadlineExceeded(), 504)])
+def test_dispatch_failures_share_generation_error_contract(api, error, status, stream):
     app, client, _ = api
     def fail(_):
         raise error
     app.state.generate = fail
-    response = post(client)
+    response = post(client, fields={"stream": stream})
     assert response.status_code == status
+    assert response.headers["content-type"] == "application/json"
     assert "private-account" not in response.text and "secret-token" not in response.text
 
 

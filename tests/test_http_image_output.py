@@ -97,7 +97,9 @@ def test_static_output_applies_exif_orientation(fmt, target):
     image.getexif()[274] = 6
     buffer = io.BytesIO()
     image.save(buffer, format="JPEG", exif=image.getexif())
-    result = check(buffer.getvalue(), fmt, convert_static=True, target_size=target)
+    metadata = {}
+    result = check(buffer.getvalue(), fmt, convert_static=True, target_size=target, output_metadata=metadata)
+    assert metadata == {"size": "6x12", "output_format": fmt}
     with Image.open(io.BytesIO(base64.b64decode(result))) as image:
         assert image.size == (6, 12)
         assert image.getextrema() == ((0, 0), (0, 0), (0, 0))
@@ -142,7 +144,10 @@ def test_super_resolution_enlarges_content_before_fitting(monkeypatch, target, e
         return Image.new("RGB", fitted_size, "red")
 
     monkeypatch.setattr(output.super_resolution, "upscale_to_fit", upscale)
-    actual = check(image_bytes(), "png", convert_static=True, target_size=target, upscale=True)
+    metadata = {}
+    actual = check(image_bytes(), "png", convert_static=True, target_size=target, upscale=True,
+                   output_metadata=metadata)
+    assert metadata == {"size": f"{expected[0]}x{expected[1]}", "output_format": "png"}
     with Image.open(io.BytesIO(base64.b64decode(actual))) as image:
         assert image.size == expected
         assert image.getpixel((image.width // 2, image.height // 2)) == (

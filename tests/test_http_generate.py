@@ -179,7 +179,8 @@ def test_managed_image_validation_keeps_original_exception(monkeypatch, fault, c
     assert fault.__traceback__ is not None
 
 
-def test_base64_transport_only_decodes_during_validation(monkeypatch):
+@pytest.mark.parametrize("stream", [False, True])
+def test_base64_transport_only_decodes_during_validation(monkeypatch, stream):
     encoded = encoded_image()
     second = encoded_image("JPEG")
     original_formatter = adapter.conversation.format_image_result
@@ -224,8 +225,10 @@ def test_base64_transport_only_decodes_during_validation(monkeypatch):
     monkeypatch.setattr(base64, "b64decode", decode)
     monkeypatch.setattr(adapter.conversation, "save_image_bytes", save)
     monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", outputs)
-    data = adapter.generate_images(ImageRequest(prompt="Draw"))
-    assert len(data) == 1 and data[0].keys() == {"b64_json"}
+    data = adapter.generate_images(ImageRequest(prompt="Draw", stream=stream))
+    item, = data
+    assert {key: value for key, value in item.items() if key != "b64_json"} == (
+        {"size": "8x6", "output_format": "png"} if stream else {})
     assert decoded == [(encoded, True)]
     assert stored == []
     assert adapter.conversation.format_image_result is original_formatter
@@ -350,7 +353,8 @@ def test_managed_4k_processing_failure_settles_only_a_correlated_source(
 
 
 @pytest.mark.parametrize("managed", [False, True])
-def test_gif_uses_web_route_and_keeps_hooks_until_stream_closes(monkeypatch, managed):
+@pytest.mark.parametrize("stream", [False, True])
+def test_gif_uses_web_route_and_keeps_hooks_until_stream_closes(monkeypatch, managed, stream):
     from cgimg import http_upstream
     from cgimg import http_managed
     from services.openai_backend_api import OpenAIBackendAPI
@@ -383,8 +387,11 @@ def test_gif_uses_web_route_and_keeps_hooks_until_stream_closes(monkeypatch, man
     monkeypatch.setattr(http_upstream, "outputs", lambda actual, req: outputs(req) if actual is work else pytest.fail("wrong lease"))
     monkeypatch.setattr(http_managed, "generated", generated.append)
     payload = ImageRequest(prompt="Draw", model="gpt-image-2.6-flare", size="64x64", output_format="gif",
-                           frame_count=2, frame_duration_ms=100)
-    assert adapter.generate_images(payload, work) == [{"b64_json": encoded}]
+                           frame_count=2, frame_duration_ms=100, stream=stream)
+    expected = {"b64_json": encoded}
+    if stream:
+        expected.update(size="8x6", output_format="gif")
+    assert adapter.generate_images(payload, work) == [expected]
     assert closed == [True]
     assert generated == ([work] if managed else [])
     assert config.default_upstream_model_name == "gpt-5-5"

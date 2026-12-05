@@ -30,7 +30,8 @@ HTTP 支持 `GET /v1/models`、`POST /v1/images/generations` 和 `POST /v1/image
 `quality` 支持 `auto`、`low`、`medium`、`high`。所有型号的生成和编辑都接受别名
 `standard`（按 `auto` 处理）和 `max`（按 `high` 处理）。
 `quality` 通过提示词表达画质偏好。HTTP 生图推理等级沿用 `auto`，静态输出画布由 `size` 决定。
-`response_format` 可省略或传 `b64_json`，从 `data[].b64_json` 读取图片。`stream=false`。
+`response_format` 可省略或传 `b64_json`。省略 `stream` 或传 `false` 时，从 JSON 的
+`data[].b64_json` 读取图片。生成和编辑均可传 `stream=true` 接收 SSE 完成事件。
 `output_format` 默认 `png`，也支持 `jpeg`、`webp`。
 2.6 还支持 `output_format=gif`，返回真实多帧 GIF 原件。
 
@@ -79,7 +80,7 @@ GIF 保留原始动画，显式请求 GIF 超分返回 400。
 
 参考图编辑使用 `multipart/form-data`，传入 `model`、`prompt` 及 1–8 个 `image` 或
 `image[]` 文件，按上传顺序交给网页绘图工具。参考图支持静态 PNG、JPEG 和 WebP，
-单图上限 32 MiB，合计上限 64 MiB。编辑与生成均返回 `data[].b64_json`。
+单图上限 32 MiB，合计上限 64 MiB。
 
 在提示词中按上传顺序给每张参考图分配用途。以下请求让绘图工具保留第一张图的商品，
 并借用第二张图的色彩和光影。
@@ -93,7 +94,33 @@ curl "$IMAGE_API_BASE/v1/images/edits" \
   -F 'image[]=@lighting.png'
 ```
 
-不支持遮罩、远程参考图 URL、URL 输出、流式输出、文字接口或异步 `/images/batches`。
+**通过 SSE 接收成图**
+
+JSON 请求使用布尔值 `true`，编辑表单使用文本 `true`。直连请求示例：
+
+```sh
+curl -N "$IMAGE_API_BASE/v1/images/generations" \
+  -H "Authorization: Bearer $IMAGE_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gpt-image-2","prompt":"A red bicycle","stream":true}'
+
+curl -N "$IMAGE_API_BASE/v1/images/edits" \
+  -H "Authorization: Bearer $IMAGE_API_KEY" \
+  -F 'prompt=把车身改成蓝色' -F 'image[]=@bicycle.png' -F 'stream=true'
+```
+
+生成返回 `image_generation.completed`，编辑返回 `image_edit.completed`。每个事件的
+`data` 行含一张完整图片的 `b64_json`、实际 `size`、`output_format` 和 Unix 秒 `created_at`，
+最后一条为 `data: [DONE]`。客户端应按 SSE 空行组装事件，一个网络数据块可能只含部分图片。
+当前只提供最终成图，`partial_images` 可省略或传 0，正数返回 400。
+
+图服在本批生成结束并确认有成图后才发送响应头，等待期间没有图服心跳。
+调用方和代理的响应头等待时限应覆盖约定的生图时长，整次请求另留图片传输时间。
+直连调用先检查 HTTP 状态，出错时读取 JSON 错误；流中断时不要自动重提交同一笔生成。
+多图按实际成图数量发送完成事件。经 Sub2API 的多图请求走现有批量 JSON 路径，
+由外层网关决定最终的事件格式。
+
+目前不支持遮罩、远程参考图 URL、URL 输出、文字接口或异步 `/images/batches`。
 未知参数返回 400；执行槽或可用账号全忙时返回 429。可以并发提交单张请求；
 `n=4` 也会拆成单张任务，在有足够空闲账号时并行处理。
 多张请求中断时返回已经成功生成的图片，以实际 `data` 数组长度为准。

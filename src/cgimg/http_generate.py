@@ -123,11 +123,14 @@ def _generate_images(payload, work, trace):
                 if not encoded:
                     continue
                 diag.enter(trace, "process")
+                result_item = {}
                 try:
-                    checked = checked_image(encoded, payload.output_format, convert_static=True,
-                                            target_size=target_size, upscale=upscale,
-                                            frame_count=payload.frame_count, frame_duration_ms=payload.frame_duration_ms,
-                                            trace=trace, on_validated=record_source if work is not None else None)
+                    result_item["b64_json"] = checked_image(
+                        encoded, payload.output_format, convert_static=True, target_size=target_size, upscale=upscale,
+                        frame_count=payload.frame_count, frame_duration_ms=payload.frame_duration_ms,
+                        trace=trace, on_validated=record_source if work is not None else None,
+                        output_metadata=result_item if payload.stream else None,
+                    )
                 except super_resolution.SuperResolutionError as exc:
                     diag.capture(trace, exc, code="upscale_failed")
                     raise
@@ -143,7 +146,7 @@ def _generate_images(payload, work, trace):
                     code = "invalid_image" if invalid else "local_processing_error"
                     diag.capture(trace, exc, code=code)
                     raise InvalidImageOutput("invalid upstream image output") from None
-                data.append({"b64_json": checked})
+                data.append(result_item)
                 if len(data) >= payload.n:
                     if work is not None and not correlated:
                         http_managed.generated(work)

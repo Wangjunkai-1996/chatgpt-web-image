@@ -22,8 +22,9 @@ from cgimg.http_edits import MAX_REFERENCE_IMAGES, read_edit_request, validate_r
 from cgimg import http_diagnostics as diag, http_dispatch, http_management_api
 from cgimg.http_maintenance import Maintenance
 from cgimg.http_image_models import ImageModel, IMPLEMENTED_WEB_MODELS, MAX_GIF_FRAMES, MAX_GIF_PIXELS
+from cgimg.http_image_stream import completed_image_response
 from cgimg.http_image_trace import REQUEST_ID_HEADER, request_id
-from cgimg.http_image_validation import ImageOptionError, ImageQuality, invalid_image_fields
+from cgimg.http_image_validation import ImageOptionError, ImageQuality, ImageStream, invalid_image_fields
 from cgimg.sizes import resolve_size
 from cgimg.super_resolution import SuperResolutionError
 
@@ -39,7 +40,8 @@ class ImageRequest(BaseModel):
     size: str = "1:1"
     quality: ImageQuality = "auto"
     response_format: Literal["b64_json"] = "b64_json"
-    stream: Literal[False] = False
+    stream: ImageStream = False
+    partial_images: int = Field(default=0, ge=0, le=0, strict=True, exclude=True)
     output_format: Literal["png", "jpeg", "webp", "gif"] = "png"
     upscale: bool | None = Field(default=None, strict=True, description=(
         "For static images, automatically use AI upscaling only for an explicit WxH above "
@@ -190,6 +192,9 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
             if app.state.accounts is not read_dispatch_pool and not app.state.accounts():
                 raise NoAccountsConfigured()
             data = app.state.generate(payload)
+            if payload.stream and data:
+                event = "image_edit.completed" if isinstance(payload, ImageEditRequest) else "image_generation.completed"
+                return completed_image_response(data[:payload.n], event, payload.output_format)
         except NoAccountsConfigured:
             raise failure(503, "upstream_not_configured", "Import a ChatGPT account first.") from None
         except CapacityError as exc:

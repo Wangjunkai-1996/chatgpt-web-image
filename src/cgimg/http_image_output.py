@@ -69,8 +69,8 @@ def _fit_static_image(image: Image.Image, target_size: tuple[int, int] | None,
 def checked_image(encoded: str, output_format: str, *, convert_static: bool = False, upscale: bool = False,
                   target_size: tuple[int, int] | None = None,
                   frame_count: int | None = None, frame_duration_ms: int | None = None,
-                  trace=None, on_validated=None) -> str:
-    """Validate images and optionally convert or resize static output."""
+                  trace=None, on_validated=None, output_metadata: dict[str, str] | None = None) -> str:
+    """Validate the result and optionally report its delivered format and canvas."""
     started = time.monotonic()
     if output_format not in _FORMATS:
         raise ValueError("unsupported output format")
@@ -89,6 +89,7 @@ def checked_image(encoded: str, output_format: str, *, convert_static: bool = Fa
         image.verify()
 
     with Image.open(io.BytesIO(raw)) as image:
+        width, height = image.size
         frames = total_pixels = 0
         for index in range(MAX_GIF_FRAMES + 1):
             try:
@@ -114,15 +115,18 @@ def checked_image(encoded: str, output_format: str, *, convert_static: bool = Fa
         diag.timing(trace, "validate", time.monotonic() - started)
         if on_validated is not None:
             on_validated()
-        if not convert_static or output_format == "gif":
-            return encoded
-        image.seek(0)
-        converted = io.BytesIO()
-        image = _fit_static_image(image, target_size, expected, upscale, trace)
-        if image.mode == "CMYK" or (expected == "JPEG" and image.mode != "RGB"):
-            image = image.convert("RGB")
-        with diag.measure(trace, "encode"):
-            image.save(converted, format=expected)
-            if converted.tell() > MAX_IMAGE_BYTES:
-                raise ValueError("image exceeds adapter encoded size limit")
-            return base64.b64encode(converted.getvalue()).decode("ascii")
+        if convert_static and output_format != "gif":
+            image.seek(0)
+            image = _fit_static_image(image, target_size, expected, upscale, trace)
+            if image.mode == "CMYK" or (expected == "JPEG" and image.mode != "RGB"):
+                image = image.convert("RGB")
+            width, height = image.size
+            with diag.measure(trace, "encode"):
+                converted = io.BytesIO()
+                image.save(converted, format=expected)
+                if converted.tell() > MAX_IMAGE_BYTES:
+                    raise ValueError("image exceeds adapter encoded size limit")
+                encoded = base64.b64encode(converted.getvalue()).decode("ascii")
+        if output_metadata is not None:
+            output_metadata.update(size=f"{width}x{height}", output_format=output_format)
+        return encoded

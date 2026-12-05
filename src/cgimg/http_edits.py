@@ -15,7 +15,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException
 
 from cgimg.http_edit_multipart import _EditMultipartParser, _TooLarge
-from cgimg.http_image_validation import invalid_image_fields, invalid_image_request, safe_field_name
+from cgimg.http_image_validation import BASE64_IMAGE_DATA, invalid_image_fields, invalid_image_request, safe_field_name
 
 MAX_REFERENCE_IMAGES = 8
 MAX_REFERENCE_BYTES = 32 * 1024 * 1024
@@ -28,7 +28,6 @@ _DIAGNOSTIC_MIME_TYPES = {**_MIME_TYPES, "GIF": "image/gif", "BMP": "image/bmp",
                           "AVIF": "image/avif", "HEIF": "image/heif", "ICO": "image/x-icon"}
 _INTEGER_FIELDS = {"n", "frame_count", "frame_duration_ms"}
 _NOOP_FIELDS = {"background": "auto", "moderation": "auto"}
-_BASE64 = re.compile(r"[A-Za-z0-9+/]+={0,2}")
 
 
 def validate_reference_sources(images: tuple[str, ...]) -> tuple[str, ...]:
@@ -42,7 +41,7 @@ def validate_reference_sources(images: tuple[str, ...]) -> tuple[str, ...]:
         length = len(image) - offset
         if not length or length % 4 or length > ((MAX_REFERENCE_BYTES + 2) // 3) * 4:
             raise ValueError("reference exceeds byte limit")
-        if _BASE64.fullmatch(image, offset) is None:
+        if BASE64_IMAGE_DATA.fullmatch(image, offset) is None:
             raise ValueError("invalid reference encoding")
         size = length // 4 * 3 - (2 if image.endswith("==") else int(image.endswith("=")))
         total += size
@@ -114,10 +113,10 @@ def _validated_request(form, request_type):
                     value = int(value)
                 except ValueError:
                     raise invalid_image_request(f"Field '{name}' exceeds the integer size limit.", name) from None
-            elif name == "stream" and value == "false":
-                value = False
-            elif name == "upscale" and value in ("true", "false"):
+            elif name in ("stream", "upscale") and value in ("true", "false"):
                 value = value == "true"
+            elif name == "partial_images" and value == "0":
+                value = 0
             fields[name] = value
     if not references:
         raise invalid_image_request("At least one reference image is required. Upload a file as image or image[].", "image")
