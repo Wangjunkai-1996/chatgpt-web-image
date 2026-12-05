@@ -12,7 +12,21 @@ from services.config import config
 from tests.test_http_web_models import PREPARE, SUBMIT, Response, backend, generation_work, image_result
 
 
-@pytest.mark.parametrize("outcome", ["generation", "edit", "refused", "tool_error", "sse_blocked", "timeout"])
+PROGRESS_TEXT = {
+    "policy_booklet": "I'm drawing the cover of an insurance policy booklet.",
+    "processing": "尚无法生成低分辨率版本，原图将在校色结束后交付。",
+    "negated_en": "Your request was not blocked by content policy. The image is processing.",
+    "negated_zh": "这个请求没有违反内容政策，图像仍在处理。",
+    "conditional": "If a request is blocked by content policy, a notice appears.",
+    "quotation": 'Add the caption "Blocked by content policy." to the pamphlet.',
+}
+
+
+@pytest.mark.parametrize("outcome", [
+    "generation", "edit", "refused", "tool_error", "sse_blocked", "timeout",
+    "busy", "busy_finished", "busy_timeout", "busy_and_refused", "mixed_text", "busy_error",
+    "direct_refusal", "structured_block", "edit_rewritten", "intermediate_error", "busy_partial", *PROGRESS_TEXT,
+])
 def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_path, backend, outcome):
     from services import openai_backend_api as vendor
 
@@ -41,7 +55,28 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
             "content": {"content_type": "code", "text": json.dumps({"prompt": prompt, "n": 1})}}
     if outcome == "tool_error":
         args["metadata"] = {"is_error": True}
+    if outcome == "edit_rewritten":
+        args["content"]["text"] = json.dumps({"prompt": "Draw a content policy booklet with typography"})
+        args["metadata"] = {"message_type": "next"}
+    if outcome == "intermediate_error":
+        args.update(status="in_progress", metadata={"is_error": True})
     refusal = {"author": {"role": "assistant"}, "content": {"parts": ["Blocked by content policy."]}}
+    busy = {"author": {"role": "assistant"}, "content": {"content_type": "text", "parts": ["服务暂时繁忙，无法生成预览"]}}
+    if outcome == "busy_finished":
+        busy["status"] = "finished_successfully"
+    if outcome == "busy_partial":
+        busy.update(status="in_progress", content={"parts": ["I cannot generate this image"]})
+    if outcome == "busy_error":
+        busy["metadata"] = {"is_error": True}
+    if outcome == "mixed_text":
+        busy["content"]["parts"].append("Blocked by content policy.")
+    if outcome in PROGRESS_TEXT:
+        busy["content"]["parts"] = [PROGRESS_TEXT[outcome]]
+    if outcome == "direct_refusal":
+        refusal["content"]["parts"] = ["抱歉，我无法为你生成这类图片。"]
+    if outcome == "structured_block":
+        refusal["content"]["parts"] = []
+        refusal["metadata"] = {"error": {"code": "content_policy_violation"}}
     final = {"author": {"role": "tool"}, "content": {"parts": [
         {"asset_pointer": "sediment://completed-image"}]}}
     polls = []
@@ -49,9 +84,11 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
     def poll(conversation_id):
         polls.append(conversation_id)
         mapping = {"args": {"message": args}}
-        if outcome == "refused":
+        if outcome.startswith("busy") or outcome == "mixed_text" or outcome in PROGRESS_TEXT:
+            mapping["service"] = {"message": busy}
+        if outcome in {"refused", "busy_and_refused", "direct_refusal", "structured_block"}:
             mapping["answer"] = {"message": refusal}
-        elif outcome != "timeout" and len(polls) > 1:
+        elif outcome not in {"timeout", "busy_timeout"} and len(polls) > 1:
             mapping["image"] = {"message": final}
         return {"mapping": mapping}
 
@@ -61,17 +98,20 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
     backend.download_image_bytes = lambda _: [base64.b64decode(encoded)]
     backend._upload_image = lambda *_: dict(file_id="file-ref", mime_type="image/png",
                                             file_name="ref.png", width=4, height=4, file_size=100)
-    payload = (ImageEditRequest(prompt=prompt, reference_images=("data:image/png;base64," + encoded,))
-               if outcome == "edit" else ImageRequest(prompt=prompt))
-    if outcome in {"refused", "tool_error", "sse_blocked"}:
-        with pytest.raises(vendor.ImageContentPolicyError):
+    payload = (ImageRequest(prompt=prompt) if outcome == "generation" else
+               ImageEditRequest(prompt=prompt, reference_images=("data:image/png;base64," + encoded,)))
+    if outcome in {"refused", "tool_error", "sse_blocked", "busy_and_refused",
+                   "mixed_text", "direct_refusal", "structured_block"}:
+        error = vendor.ImageTaskError if outcome == "tool_error" else vendor.ImageContentPolicyError
+        with pytest.raises(error) as failure:
             adapter.generate_images(payload, work)
+        assert type(failure.value) is error
         assert polls == ([] if outcome == "sse_blocked" else ["one-conversation"])
         usage.finish(work, "worker_failed", exit_code=1)
         assert managed.query("model-test", 1)["row"]["recent_usage"][-1]["charge"] == "unknown"
         with pytest.raises(RuntimeError, match="unavailable"):
             managed.claim_generation(work.account_id, 30)
-    elif outcome == "timeout":
+    elif outcome in {"timeout", "busy_timeout"}:
         with pytest.raises(vendor.ImagePollTimeoutError):
             adapter.generate_images(payload, work)
         assert now[0] == config.image_poll_timeout_secs

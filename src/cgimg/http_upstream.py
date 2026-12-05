@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from functools import partial
 import logging
 import re
 import time
@@ -105,7 +104,7 @@ def perform_maintenance(work):
 def outputs(work, request):
     from services.protocol import conversation
     from services.config import config
-    from services.openai_backend_api import ImagePollTimeoutError, ImageStreamHardTimeoutError, OpenAIBackendAPI
+    from services.openai_backend_api import ImagePollTimeoutError, ImageStreamHardTimeoutError
     token = refresh_if_due(work)
     diag.enter(work, "prepare")
     backend = _new_backend(token, work)
@@ -125,8 +124,7 @@ def outputs(work, request):
                 work.result_poll = None
 
         backend._poll_image_results = poll_result
-    backend._find_content_policy_error_in_conversation = partial(
-        poll_policy_error, prompt=request.prompt, check=OpenAIBackendAPI._find_content_policy_error_in_conversation)
+    backend._find_content_policy_error_in_conversation = poll_policy_error
     stages = {"uploading": "upload", "bootstrapping": "prepare", "getting_token": "prepare",
               "preparing_conversation": "prepare", "starting_generation": "generate",
               "generating": "stream", "receiving_image": "download"}
