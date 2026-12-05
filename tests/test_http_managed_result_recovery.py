@@ -1,0 +1,184 @@
+"""Replay a completed image-tool stream through the managed submission and result path."""
+import base64
+from http.client import IncompleteRead
+import json
+import time
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+
+import pytest
+
+from cgimg import http_diagnostics as diag, http_generate as adapter, http_image_recovery
+from cgimg import http_managed as managed, http_managed_usage as usage, http_upstream as upstream
+from cgimg.http_api import ImageRequest
+from services import openai_backend_api as vendor
+from services.config import config
+from tests.test_http_web_models import PREPARE, SUBMIT, Response, backend, generation_work, image_result
+
+
+RESULT_PATH = "/backend-api/conversation/this-submission"
+
+
+@pytest.mark.parametrize("case", [
+    "late_image", "late_download", "never_ready", "already_polled", "no_id", "nested_untrusted_id", "conflicting_ids",
+    "plain_chat", "missing_done", "reset", "stream_block", "poll_block", "revoked", "expired",
+    "explicit_refusal", "error_envelope", "wrapped_error",
+])
+def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, monkeypatch, caplog, backend, case):
+    succeeds = case in {"late_image", "late_download"}
+    work = generation_work(tmp_path, monkeypatch)
+    now = [time.monotonic()]
+    work.deadline = now[0] + (10 if case == "already_polled" else 3)
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    clock = SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0], sleep=sleep)
+    monkeypatch.setattr(vendor, "time", clock)
+    monkeypatch.setattr(upstream, "time", clock)
+    monkeypatch.setattr(http_image_recovery, "time", clock)
+    monkeypatch.setattr(diag, "time", clock)
+    monkeypatch.setitem(config.data, "image_poll_initial_wait_secs", 0)
+    monkeypatch.setitem(config.data, "image_poll_interval_secs", 1)
+    monkeypatch.setitem(config.data, "image_poll_timeout_secs", 4)
+    monkeypatch.setitem(config.data, "image_check_before_hit_enabled", False)
+    monkeypatch.setitem(config.data, "image_settle_enabled", False)
+    monkeypatch.setitem(config.data, "image_remove_conversation_after_result", False)
+    del backend._report_progress
+    monkeypatch.setattr(upstream, "_new_backend", lambda _, lease: upstream.install_hooks(backend, lease))
+    monkeypatch.setattr(adapter.conversation, "_get_detailed_error_from_tasks", lambda *a, **kw: "")
+    def tasks(**kwargs):
+        assert case == "already_polled", "Recovery must read only the submitted conversation"
+        return []
+
+    backend._query_backend_tasks = tasks
+    backend.find_conversation_by_prompt = lambda *a, **kw: pytest.fail("searched conversation history")
+    calls = []
+    reads = []
+    submitted_user = None
+    encoded = image_result().data[0]["b64_json"]
+
+    def stream():
+        metadata = {"tool_invoked": case != "plain_chat"}
+        if case == "already_polled":
+            metadata["turn_use_case"] = "image gen"
+        event = {"type": "server_ste_metadata", "metadata": metadata}
+        if case == "nested_untrusted_id":
+            event["metadata"]["conversation_id"] = "this-submission"
+        elif case != "no_id":
+            event["v"] = {"conversation_id": "this-submission"}
+        yield b"data: " + json.dumps(event).encode()
+        if case == "conflicting_ids":
+            yield b'data: {"conversation_id":"different-submission"}'
+        if case == "stream_block":
+            yield b'data: {"type":"moderation","moderation_response":{"blocked":true}}'
+        if case == "revoked":
+            yield b'data: {"type":"error","error":{"code":"token_revoked"}}'
+        if case == "error_envelope":
+            yield b'data: {"type":"error","error":{"code":"image_tool_failed"}}'
+        if case == "wrapped_error":
+            yield b'data: {"v":{"type":"error","error":{"code":"image_tool_failed"}}}'
+        reply = "Blocked by content policy." if case == "explicit_refusal" else "Working on it."
+        message = {"author": {"role": "assistant"}, "content": {"content_type": "text", "parts": [reply]}}
+        yield b"data: " + json.dumps({"message": message}).encode()
+        if case == "reset":
+            raise IncompleteRead(b"fixture")
+        if case == "expired":
+            now[0] = work.deadline
+        if case != "missing_done":
+            yield b"data: [DONE]"
+
+    def request(method, url, **options):
+        nonlocal submitted_user
+        path = urlsplit(url).path
+        calls.append((method, path))
+        response = Response()
+        if path == PREPARE:
+            return response
+        if path == SUBMIT:
+            submitted_user, = options["json"]["messages"]
+            response.iter_lines = stream
+            return response
+        assert method == "GET" and path == RESULT_PATH
+        reads.append(now[0])
+        assert options["headers"]["Authorization"] == "Bearer synthetic-access"
+        user_id = submitted_user["id"]
+        mapping = {user_id: {"id": user_id, "parent": None, "message": submitted_user}}
+        document = {"conversation_id": "this-submission", "current_node": user_id, "mapping": mapping}
+        if case == "poll_block":
+            document["current_node"] = "reply"
+            mapping["reply"] = {"id": "reply", "parent": user_id, "message": {
+                "id": "reply", "author": {"role": "assistant"}, "metadata": {"moderation_response": {"blocked": True}},
+            }}
+        if case == "late_download" or (case == "late_image" and len(reads) == 2):
+            document["current_node"] = "output"
+            mapping["output"] = {"id": "output", "parent": user_id, "message": {
+                "id": "output", "author": {"role": "tool", "name": "image_gen.text2im"},
+                "status": "finished_successfully", "metadata": {"async_task_type": "image_gen"},
+                "content": {"content_type": "multimodal_text", "parts": [
+                    {"content_type": "image_asset_pointer", "asset_pointer": "sediment://result-only"}]},
+            }}
+        response.json = lambda: document
+        return response
+
+    backend.session.request = request
+    backend.session.get = lambda url, **kw: backend.session.request("GET", url, **kw)
+    def attachment_url(conversation, attachment):
+        if case == "late_download" and len(reads) == 1:
+            return ""
+        return f"https://example.test/{conversation}/{attachment}"
+
+    backend._get_attachment_download_url = attachment_url
+
+    def download(urls):
+        assert urls == ["https://example.test/this-submission/result-only"] and succeeds
+        return [base64.b64decode(encoded)]
+
+    backend.download_image_bytes = download
+    errors = {"stream_block": vendor.ImageContentPolicyError, "poll_block": vendor.ImageContentPolicyError,
+              "revoked": managed.UpstreamIssue, "reset": IncompleteRead, "already_polled": vendor.ImagePollTimeoutError}
+    payload = ImageRequest(prompt="Draw a red square")
+    parent = SimpleNamespace(purpose="generate", image_route="generation", image_format="png",
+                             image_upscale="auto", image_outcome="success" if succeeds else "failure")
+    with caplog.at_level("INFO", logger="uvicorn.error"), diag.channel(parent) as channel:
+        monkeypatch.setenv(diag._FD_ENV, channel["env"][diag._FD_ENV])
+        diag.attach(work)
+        if case in errors:
+            with pytest.raises(errors[case]):
+                adapter.generate_images(payload, work)
+        elif case == "never_ready":
+            try:
+                result = adapter.generate_images(payload, work)
+            except vendor.ImagePollTimeoutError:
+                pass
+            else:
+                assert result == []
+            assert reads and now[0] <= work.deadline
+        else:
+            result = adapter.generate_images(payload, work)
+            assert result == ([{"b64_json": encoded}] if succeeds else [])
+    assert [call for call in calls if call[0] == "POST"] == [("POST", PREPARE), ("POST", SUBMIT)]
+    if succeeds or case == "poll_block":
+        assert len(reads) == (2 if succeeds else 1)
+    elif case == "already_polled":
+        assert len(reads) == 4  # Only the original four-second vendor poll.
+    elif case != "never_ready":
+        assert not reads
+    timing, = [json.loads(r.getMessage()) for r in caplog.records
+               if r.name == "uvicorn.error" and '"event":"image_worker_timing"' in r.getMessage()]
+    timings = timing["timing_ms"]
+    if succeeds:
+        assert timings["result_recovery"] == 1000
+    elif case == "never_ready":
+        assert 0 < timings["result_recovery"] <= 3000
+    elif case != "poll_block":
+        assert "result_recovery" not in timings
+    if succeeds:
+        usage.finish(work)
+    else:
+        usage.finish(work, "worker_failed", exit_code=1)
+    row = managed.query("model-test", 1)["row"]
+    event, = row["recent_usage"]
+    assert event["charge"] == ("used" if succeeds else "unknown")
+    if succeeds:
+        assert row["quota_remaining"] == 1

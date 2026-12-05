@@ -10,6 +10,7 @@ from cgimg import http_diagnostics as diag, http_managed as managed
 from cgimg.auth import tokens
 from cgimg.http_account_proof import Proof, parse_proof, validate_account, validate_identity
 from cgimg.http_image_poll import poll_policy_error
+from cgimg.http_image_recovery import recover_image_result
 from cgimg.http_upstream_transport import _safe_json, classify, install_hooks
 from cgimg.http_upstream_errors import UpstreamHTTPError, transport_code
 
@@ -108,10 +109,13 @@ def outputs(work, request):
     token = refresh_if_due(work)
     diag.enter(work, "prepare")
     backend = _new_backend(token, work)
+    polled = False
     if (deadline := getattr(work, "deadline", None)) is not None:
         poll = backend._poll_image_results
 
         def poll_result(conversation_id, timeout_secs=120.0, *args, **kwargs):
+            nonlocal polled
+            polled = True
             if not isinstance(conversation_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", conversation_id):
                 return poll(conversation_id, timeout_secs, *args, **kwargs)
             work.result_poll = (
@@ -140,11 +144,18 @@ def outputs(work, request):
     request = replace(request, progress_callback=progress)
     last_id = ""
     success = False
+    last_output = None
     try:
         for output in conversation.stream_image_outputs(backend, request):
+            last_output = output
             last_id = output.conversation_id or last_id
             success |= output.kind == "result"
             yield output
+        if not success and not polled and deadline is not None:
+            recovered = recover_image_result(work, backend, last_output)
+            if recovered is not None:
+                success = True
+                yield recovered
     except Exception as exc:
         last_id = last_id or str(getattr(exc, "conversation_id", "") or "")
         status = exc.status_code if isinstance(exc, UpstreamHTTPError) else None

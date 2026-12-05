@@ -8,6 +8,7 @@ import pytest
 
 from cgimg import http_generate as adapter, http_managed as managed, http_managed_usage as usage, http_upstream as upstream
 from cgimg.http_api import ImageEditRequest, ImageRequest
+from cgimg.http_image_poll import recovery_image_ids
 from services.config import config
 from tests.test_http_web_models import PREPARE, SUBMIT, Response, backend, generation_work, image_result
 
@@ -120,3 +121,77 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
         assert len(polls) == 2
     assert all(value == "one-conversation" for value in polls)
     assert [urlsplit(url).path for _, url, _ in backend.session.calls] == [PREPARE, SUBMIT]
+
+
+def _result_node(role, parent, *pointers, **fields):
+    parts = [{"content_type": "image_asset_pointer", "asset_pointer": ptr} for ptr in pointers]
+    return {"parent": parent, "message": {"author": {"role": role},
+            "content": {"content_type": "multimodal_text", "parts": parts}, **fields}}
+
+
+def test_recovery_selects_only_current_turn_original_image():
+    nodes = {
+        "old": _result_node("tool", None, "file-service://history"),
+        "user": _result_node("user", "old", "sediment://input"),
+        "sibling": _result_node("tool", "user", "sediment://sibling"),
+        "call": _result_node("assistant", "user", "file-service://drawing-instruction",
+                             recipient="image_gen.text2im"),
+        "working": _result_node("tool", "call", "file-service://in-progress", status="in_progress"),
+        "result": _result_node("tool", "working", "sediment://input", "file-service://uploaded",
+                               "file-service://history", "sediment://sibling", "file-service://file_upload",
+                               "file-service://output", "file-service://output",
+                               "sediment://original", metadata={"asset_pointer": "sediment://preview"}),
+        "more": _result_node("assistant", "result", "file-service://quoted"),
+    }
+    nodes["result"]["message"]["content"]["parts"].append("file-service://text")
+    doc = {"id": "conversation", "current_node": "more", "mapping": nodes}
+    ids = recovery_image_ids(SimpleNamespace(_cgimg_reference_ids={"uploaded"}), doc, "conversation", "user")
+    assert ids == (["output"], ["original"])
+
+
+@pytest.mark.parametrize("case", ["missing_id", "wrong_id", "wrong_document_id", "wrong_conversation_id",
+                                  "no_current", "sibling_user", "bad_node_id", "bad_author", "cycle"])
+def test_recovery_requires_chain_to_original_user(case):
+    nodes = {"user": _result_node("user", None), "result": _result_node("tool", "user", "sediment://output")}
+    doc = {"id": "conversation", "mapping": nodes, "current_node": "result"}
+    if case == "wrong_document_id":
+        doc["id"] = "elsewhere"
+    elif case == "wrong_conversation_id":
+        doc["conversation_id"] = "elsewhere"
+    elif case == "no_current":
+        del doc["current_node"]
+    elif case == "sibling_user":
+        nodes["other-user"] = _result_node("user", "user")
+        nodes["result"]["parent"] = "other-user"
+    elif case == "bad_node_id":
+        nodes["result"]["message"]["id"] = "elsewhere"
+    elif case == "bad_author":
+        nodes["result"]["message"]["author"] = ""
+    elif case == "cycle":
+        nodes["result"]["parent"] = "result"
+    message_id = {"wrong_id": "unrelated", "missing_id": None}.get(case, "user")
+    assert recovery_image_ids(SimpleNamespace(), doc, "conversation", message_id) == ([], [])
+
+
+@pytest.mark.parametrize("block", ["policy", "failure", "failed_tool", "mixed_policy", "unused_branch"])
+def test_recovery_checks_terminal_evidence_before_picture(block):
+    from services.openai_backend_api import ImageContentPolicyError, ImageTaskError
+
+    refusal = {"metadata": {"moderation_response": {"blocked": True}}}
+    if block == "failure":
+        refusal = {"status": "failed"}
+    elif block == "failed_tool":
+        refusal = {"metadata": {"is_error": True}}
+    nodes = {"user": _result_node("user", None), "refusal": _result_node("tool", "user", **refusal),
+             "image": _result_node("tool", "user" if block == "unused_branch" else "refusal", "sediment://out")}
+    if block == "mixed_policy":
+        nodes["refusal"]["message"].pop("metadata")
+        nodes["image"]["message"]["content"]["parts"].append("Blocked by content policy.")
+    doc = {"mapping": nodes, "current_node": "image"}
+    if block == "unused_branch":
+        assert recovery_image_ids(SimpleNamespace(), doc, "one", "user") == ([], ["out"])
+    else:
+        expected = ImageContentPolicyError if block in ("policy", "mixed_policy") else ImageTaskError
+        with pytest.raises(expected) as info:
+            recovery_image_ids(SimpleNamespace(), doc, "one", "user")
+        assert type(info.value) == expected

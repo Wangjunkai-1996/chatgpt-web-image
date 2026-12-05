@@ -30,7 +30,7 @@ _MAX_FAULT = 4096
 _RETRY_OFFSET = _STAGE_BYTES + 2 * _MAX_FAULT
 _TIMING_OFFSET = _RETRY_OFFSET + 512
 _TIMING_BYTES = 2048
-_TIMING_PHASES = {"formatter", "validate", "upscale_wait", "upscale", "encode", "worker_io"}
+_TIMING_PHASES = {"formatter", "validate", "upscale_wait", "upscale", "encode", "worker_io", "result_recovery"}
 _log = logging.getLogger(__name__)
 _timing_log = logging.getLogger("uvicorn.error")
 

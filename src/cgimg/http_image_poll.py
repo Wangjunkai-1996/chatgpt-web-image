@@ -23,13 +23,20 @@ _DIRECT_REFUSAL = re.compile(
 )
 
 
-def _reply_parts(message):
+def is_policy_refusal(text):
+    if not isinstance(text, str):
+        return False
+    reply = text.strip().rstrip(".!。！").strip()
+    return bool(_POLICY_REFUSAL.fullmatch(reply) or _DIRECT_REFUSAL.fullmatch(reply))
+
+
+def _reply_parts(message, types):
     if message.get("recipient") not in (None, "all", "assistant"):
         return ()
     content = message.get("content")
     if isinstance(content, str):
         return (content,)
-    if not isinstance(content, dict) or content.get("content_type") not in (None, "text"):
+    if not isinstance(content, dict) or content.get("content_type") not in types:
         return ()
     parts = content.get("parts", [])
     if not isinstance(parts, list):
@@ -37,10 +44,11 @@ def _reply_parts(message):
     return [part for part in [*parts, content.get("text")] if isinstance(part, str)]
 
 
-def poll_policy_error(document):
+def poll_policy_error(document, *, include_multimodal=False):
     from services.openai_backend_api import ImageTaskError
 
     failed = False
+    types = (None, "text", "multimodal_text") if include_multimodal else (None, "text")
     for node in (document.get("mapping") or {}).values():
         message = (node or {}).get("message") or {}
         author = message.get("author") or {}
@@ -65,12 +73,98 @@ def poll_policy_error(document):
             failed = True
         if status == "in_progress":
             continue
-        for part in _reply_parts(message):
-            reply = part.strip().rstrip(".!。！").strip()
-            if _POLICY_REFUSAL.fullmatch(reply) or _DIRECT_REFUSAL.fullmatch(reply):
+        for part in _reply_parts(message, types):
+            if is_policy_refusal(part):
                 return part.strip()[:500]
     # Check every message for authoritative moderation before reporting a tool
     # failure. Do not copy prompts or raw tool errors into the exception.
     if failed:
         raise ImageTaskError("Image tool reported a failure.", document.get("conversation_id") or "")
     return ""
+
+
+def _active_turn(document, message_id):
+    """Walk back from the active leaf to the exact user message submitted over HTTP."""
+    mapping = document.get("mapping")
+    current = document.get("current_node")
+    nodes = {}
+    if not isinstance(mapping, dict) or not isinstance(message_id, str) or not message_id:
+        return {}
+    while isinstance(current, str) and current and current not in nodes:
+        node = mapping.get(current)
+        if not isinstance(node, dict) or node.get("id", current) != current:
+            break
+        message = node.get("message")
+        if (not isinstance(message, dict) or message.get("id", current) != current
+                or not isinstance(message.get("author"), dict)):
+            break
+        nodes[current] = node
+        if message["author"].get("role") == "user":
+            return nodes if current == message_id else {}
+        if current == message_id:
+            break
+        current = node.get("parent")
+    return {}
+
+
+def _asset_pointers(message):
+    content = message.get("content")
+    if not isinstance(content, dict) or content.get("content_type") != "multimodal_text":
+        return
+    parts = content.get("parts")
+    if not isinstance(parts, list):
+        return
+    for part in parts:
+        if not isinstance(part, dict) or part.get("content_type") != "image_asset_pointer":
+            continue
+        pointer = part.get("asset_pointer")
+        if isinstance(pointer, str):
+            match = re.fullmatch(r"(file-service|sediment)://([A-Za-z0-9_-]+)", pointer)
+            if match:
+                yield match.groups()
+
+
+def recovery_image_ids(backend, document, conversation_id, message_id):
+    """Find a final output on this submission's active turn during bounded recovery."""
+    from services.openai_backend_api import ImageContentPolicyError, ImageTaskError
+
+    if not isinstance(document, dict) or not isinstance(conversation_id, str) or not conversation_id:
+        return [], []
+    if any(document[key] != conversation_id for key in ("id", "conversation_id") if key in document):
+        return [], []
+    nodes = _active_turn(document, message_id)
+    if not nodes:
+        return [], []
+    refusal = poll_policy_error({"mapping": nodes, "conversation_id": conversation_id}, include_multimodal=True)
+    if refusal:
+        raise ImageContentPolicyError(refusal, conversation_id)
+
+    excluded = {"file_upload", *getattr(backend, "_cgimg_reference_ids", ())}
+    # A pointer already displayed on another turn/branch can be echoed back by a tool.
+    for key, node in document["mapping"].items():
+        if key == message_id or key not in nodes:
+            message = node.get("message") if isinstance(node, dict) else None
+            if isinstance(message, dict):
+                excluded.update(identifier for _, identifier in _asset_pointers(message))
+    files, sediments = [], []
+    for node in nodes.values():
+        message = node["message"]
+        role = message["author"].get("role")
+        if role not in ("tool", "assistant"):
+            continue
+        status = message.get("status")
+        metadata = message.get("metadata")
+        if (status in ("failed", "error", "cancelled")
+                or (status != "in_progress" and any(isinstance(item, dict)
+                    and (item.get("error") or item.get("is_error") is True) for item in (message, metadata)))):
+            raise ImageTaskError("Upstream turn reported a failure.", conversation_id)
+        if status not in (None, "finished_successfully") or message.get("recipient") not in (None, "all", "assistant"):
+            continue
+        # An assistant describing a reference or invoking a tool is not an output.
+        if role == "assistant" and not (isinstance(metadata, dict) and metadata.get("async_task_type") == "image_gen"):
+            continue
+        for scheme, identifier in _asset_pointers(message):
+            target = files if scheme == "file-service" else sediments
+            if identifier not in excluded and identifier not in target:
+                target.append(identifier)
+    return files, sediments

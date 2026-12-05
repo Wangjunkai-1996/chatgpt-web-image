@@ -8,8 +8,11 @@ from queue import Empty
 import time
 from urllib.parse import urlsplit
 
+from curl_cffi import CurlOpt
+
 from cgimg import http_diagnostics as diag, http_managed as managed
 from cgimg.http_accounts import _unique_object
+from cgimg.http_managed_schema import _uuid
 from cgimg.http_upstream_errors import transport_code
 
 Issue = managed.UpstreamIssue
@@ -168,13 +171,16 @@ def install_hooks(backend, work):
                 or type(timeout) not in (int, float) or timeout < 0.001
                 or (_retry_after_seconds(retry_after) or 0) > 0):
             return False
-        if poll[1] - time.monotonic() <= 1 or not managed.may_have_submitted(work):
+        deadline = poll[1]
+        if (recovery_deadline := getattr(work, "image_recovery_deadline", None)) is not None:
+            deadline = min(deadline, recovery_deadline)
+        if deadline - time.monotonic() <= 1 or not managed.may_have_submitted(work):
             return False
         poll_retry_used = True
         diag.poll_retry(work, issue.code, issue.status)
         time.sleep(1)
         managed.snapshot(work)
-        remaining = poll[1] - time.monotonic()
+        remaining = deadline - time.monotonic()
         # The transport converts seconds to an integer millisecond timeout.
         if remaining < 0.001:
             return False
@@ -201,6 +207,9 @@ def install_hooks(backend, work):
         if halted:
             raise RuntimeError("Managed upstream request stopped")
         managed.snapshot(work)
+        recovery_deadline = getattr(work, "image_recovery_deadline", None)
+        if recovery_deadline is not None and method.upper() != "GET":
+            raise RuntimeError("Image result recovery only permits GET")
         endpoint = _endpoint(url)
         parsed = urlsplit(url)
         # Never forward the default bearer token to signed download origins.
@@ -227,7 +236,26 @@ def install_hooks(backend, work):
             if str(method).upper() != "POST" or not trusted:
                 raise RuntimeError("Untrusted image submission")
             managed.mark_submit(work)
+            match kwargs.get("json"):
+                case {"messages": [{"id": message_id, "author": {"role": "user"}}]} if _uuid(message_id):
+                    work.submitted_message_id = message_id
         while True:
+            original_options = None
+            if recovery_deadline is not None:
+                remaining = recovery_deadline - time.monotonic()
+                timeout = min(kwargs.get("timeout") or remaining, remaining)
+                if timeout < 0.001:
+                    raise TimeoutError("Image result recovery deadline expired")
+                kwargs["timeout"] = timeout
+                if kwargs.get("stream"):
+                    # curl_cffi's stream timeout only bounds connection and low speed.
+                    # The per-work session copies curl_options to the transfer at start.
+                    original_options = backend.session.curl_options
+                    timeout_ms = int(timeout * 1000)
+                    backend.session.curl_options = {
+                        **original_options,
+                        CurlOpt.TIMEOUT_MS: min(original_options.get(CurlOpt.TIMEOUT_MS) or timeout_ms, timeout_ms),
+                    }
             try:
                 response = request(method, url, **kwargs)
             except Exception as exc:
@@ -239,6 +267,9 @@ def install_hooks(backend, work):
                         continue
                     report(issue, exc, cleanup=cleanup)
                 raise
+            finally:
+                if original_options is not None:
+                    backend.session.curl_options = original_options
             if not trusted:
                 return response
             status = response.status_code

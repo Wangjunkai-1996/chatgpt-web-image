@@ -40,6 +40,9 @@ def observe_conversation(conversation, work):
             raw = event.get("raw")
             if isinstance(raw, dict):
                 value = raw.get("v")
+                if any(isinstance(frame, dict) and (frame.get("type") == "error" or frame.get("error"))
+                       for frame in (raw, value)):
+                    evidence["stream_error"] = True
                 nested_id = value.get("conversation_id") if isinstance(value, dict) else None
                 for identifier in (raw.get("conversation_id"), nested_id):
                     if isinstance(identifier, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", identifier):
