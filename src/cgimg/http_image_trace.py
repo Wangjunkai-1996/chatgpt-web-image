@@ -6,6 +6,26 @@ REQUEST_ID_HEADER = "X-KKai-Image-Request-Id"
 REQUEST_ID_ENV = "CGIMG_SUB2API_REQUEST_ID"
 WORKER_DEADLINE_ENV = "CGIMG_WORKER_DEADLINE"
 _UUID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}", re.I | re.ASCII)
+RESULT_ERROR_CODES = {
+    "local_file_required": "image_local_file_required",
+    "text_only_response": "image_text_only",
+    "image_result_missing": "image_result_missing",
+}
+_LOCAL_FILE_REPLY = re.compile(
+    r"(?:当前|目前|我).{0,8}(?:无法|不能).{0,12}(?:访问|读取|操作|写入).{0,20}(?:桌面|本机|本地|电脑)"
+    r"|请(?:把|将).{0,72}(?:脚本|项目文件).{0,38}(?:上传|发到|发给|提供)"
+    r"|请(?:上传|提供|发给我).{0,48}(?:脚本|项目文件)"
+    r"|\b(?:I|we) (?:can['’]t|cannot|don['’]t have access to) (?:directly )?"
+    r"(?:(?:access|read|write to) )?(?:your |the )?(?:computer|desktop|local files?)\b"
+    r"|\bplease (?:upload|provide|attach|share) (?:the |your )?(?:project files?|script)\b",
+    re.I,
+)
+
+
+class ImageResultError(RuntimeError):
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__("Image worker returned no image")
 
 
 def request_id(value):
@@ -50,6 +70,8 @@ def observe_conversation(conversation, work):
                         work.stream_conversation_id = identifier if previous in (None, identifier) else ""
             if type(event.get("tool_invoked")) is bool:
                 evidence["tool_invoked"] = evidence.get("tool_invoked", False) or event["tool_invoked"]
+            if event.get("turn_use_case") == "image gen":
+                evidence["image_turn"] = True
             if not evidence["saw_image_ref"]:
                 excluded = getattr(backend, "_cgimg_reference_ids", ())
                 evidence["saw_image_ref"] = any(item != "file_upload" and item not in excluded
@@ -64,7 +86,15 @@ def observe_conversation(conversation, work):
         conversation.conversation_events = original
 
 
-def no_image_reason(work, *, saw_message, saw_result):
+def needs_local_file(evidence, reply):
+    # ponytail: match explicit final replies in Chinese and English. Keep
+    # polling ambiguous replies until upstream supplies a typed terminal state.
+    return (isinstance(reply, str) and evidence.get("saw_done")
+            and not any(evidence.get(key) for key in ("saw_image_ref", "image_turn", "moderation_blocked", "stream_error"))
+            and bool(_LOCAL_FILE_REPLY.search(reply[:8000])))
+
+
+def no_image_reason(work, *, saw_message, saw_result, reply=None):
     evidence = getattr(work, "upstream_evidence", {})
     if evidence.get("moderation_blocked"):
         return "moderation_blocked"
@@ -72,7 +102,9 @@ def no_image_reason(work, *, saw_message, saw_result):
         return "missing_image_data"
     if evidence and not evidence["saw_done"]:
         return "incomplete_stream" if evidence["saw_event"] else "empty_stream"
-    if evidence.get("tool_invoked") or evidence.get("saw_image_ref"):
+    if needs_local_file(evidence, reply):
+        return "local_file_required"
+    if any(evidence.get(key) for key in ("tool_invoked", "image_turn", "saw_image_ref")):
         return "image_result_missing"
     if saw_message and evidence.get("saw_done"):
         return "text_only_response"

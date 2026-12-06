@@ -16,7 +16,7 @@ from cgimg.http_accounts import account_aliases, cooldown_account, load_dispatch
 from cgimg.http_capacity import (AuthenticationUnavailable, CapacityError, NoAccountsConfigured,
                                  PreSubmissionRejection, RequestDeadlineExceeded,
                                  candidate_exclusion, log_admission, positive_quota_hint)
-from cgimg.http_image_trace import WORKER_DEADLINE_ENV
+from cgimg.http_image_trace import ImageResultError, WORKER_DEADLINE_ENV
 from cgimg.http_leases import LeaseBusy, busy_aliases, claim_account, release_account
 from cgimg import http_diagnostics as diag, http_managed, http_managed_usage, http_upscale_slots
 from cgimg.super_resolution import SuperResolutionError, inference_threads
@@ -111,7 +111,7 @@ def _run_managed(work, payload, timeout, channel_args):
             raise ValueError("Invalid managed worker result")
         failure = "no_image"
         if not result or not isinstance(result[0].get("b64_json"), str) or not result[0]["b64_json"].strip():
-            raise RuntimeError("Managed worker returned no image")
+            raise diag.result_error(work)
         failure = None
         return result[:1]
     except Exception as exc:
@@ -206,7 +206,7 @@ def _run_legacy(account_id, payload, timeout, trace, channel_args):
     if not data or not isinstance(data[0].get("b64_json"), str):
         trace.image_outcome = "no_image"
         diag.failure({}, "no_image", trace, result.returncode)
-        raise RuntimeError("image worker returned no image")
+        raise diag.result_error(trace)
     return data[:1]
 
 
@@ -342,6 +342,7 @@ class Dispatcher:
                     raise
                 futures, submit_error = self._submit_batch(reservations, payload)
                 other_failure = submit_error is not None
+                result_errors = set()
                 upscale_error = None
                 deadline_error = None
                 rejected = 0
@@ -368,9 +369,11 @@ class Dispatcher:
                         upscale_error = exc
                     except RequestDeadlineExceeded as exc:
                         deadline_error = exc
+                    except ImageResultError as exc:
+                        result_errors.add(exc.reason)
                     except Exception:
                         other_failure = True
-                if other_failure or upscale_error is not None or deadline_error is not None:
+                if other_failure or upscale_error is not None or deadline_error is not None or result_errors:
                     if data:
                         return data
                     if not other_failure:
@@ -378,7 +381,10 @@ class Dispatcher:
                             raise upscale_error
                         if rejection_counts["auth_invalid"]:
                             raise AuthenticationUnavailable("No time remains for account reselection")
-                        raise deadline_error
+                        if deadline_error is not None:
+                            raise deadline_error
+                        if len(result_errors) == 1:
+                            raise ImageResultError(result_errors.pop())
                     raise RuntimeError("No image worker succeeded") from submit_error
                 if rejected:
                     if retry_rounds >= _MAX_RESELECTION_ROUNDS:

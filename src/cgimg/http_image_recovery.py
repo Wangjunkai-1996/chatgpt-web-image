@@ -4,6 +4,7 @@ import time
 
 from cgimg import http_diagnostics as diag
 from cgimg.http_image_poll import is_policy_refusal, recovery_image_ids
+from cgimg.http_image_trace import needs_local_file
 from cgimg.http_managed import may_have_submitted
 
 
@@ -18,7 +19,7 @@ def recover_image_result(work, backend, last_output):
             or conversation_id != last_output.conversation_id or not evidence.get("saw_done")
             or not evidence.get("tool_invoked") or evidence.get("saw_image_ref")
             or evidence.get("moderation_blocked") or evidence.get("stream_error")
-            or is_policy_refusal(last_output.text)):
+            or is_policy_refusal(last_output.text) or needs_local_file(evidence, last_output.text)):
         return None
 
     now = time.monotonic()

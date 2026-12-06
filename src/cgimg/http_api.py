@@ -23,12 +23,21 @@ from cgimg import http_diagnostics as diag, http_dispatch, http_management_api
 from cgimg.http_maintenance import Maintenance
 from cgimg.http_image_models import ImageModel, IMPLEMENTED_WEB_MODELS, MAX_GIF_FRAMES, MAX_GIF_PIXELS
 from cgimg.http_image_stream import completed_image_response
-from cgimg.http_image_trace import REQUEST_ID_HEADER, request_id
+from cgimg.http_image_trace import ImageResultError, REQUEST_ID_HEADER, RESULT_ERROR_CODES, request_id
 from cgimg.http_image_validation import ImageOptionError, ImageQuality, ImageStream, invalid_image_fields
 from cgimg.sizes import resolve_size
 from cgimg.super_resolution import SuperResolutionError
 
 _IMAGE_FAILURE = "Image generation failed before an image was returned. The upstream result is unknown."
+_IMAGE_RESULT_MESSAGES = {
+    "local_file_required": "The upstream needs a local file or project to fulfill the prompt. "
+    "Describe the image directly, upload a reference image through /v1/images/edits, "
+    "or run the local project and save its output on your device.",
+    "text_only_response": "The upstream replied with text and returned no image. "
+    "Describe the desired image directly and include any required visual references.",
+    "image_result_missing": "The upstream signaled an image result or tool activity, "
+    "but no image was available to return.",
+}
 
 class ImageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -209,6 +218,11 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
             raise failure(504, "image_request_timeout", "The image request deadline was exceeded.") from None
         except SuperResolutionError:
             raise failure(503, "upscale_failed", "Local AI upscaling failed. Check the gateway model and runtime.") from None
+        except ImageResultError as exc:
+            detail = {"code": RESULT_ERROR_CODES[exc.reason], "message": _IMAGE_RESULT_MESSAGES[exc.reason]}
+            if exc.reason == "local_file_required":
+                raise HTTPException(422, {**detail, "param": "prompt"}) from None
+            raise HTTPException(502, detail) from None
         except Exception:
             # Upstream exceptions can contain tokens, account names or prompts.
             raise failure(502, "image_generation_failed", _IMAGE_FAILURE) from None

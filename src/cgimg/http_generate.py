@@ -96,6 +96,7 @@ def _generate_images(payload, work, trace):
     conversation.format_image_result = format_http_result
     stream = None
     saw_message = saw_result = False
+    reply = None
     try:
         if work is not None:
             from cgimg import http_managed
@@ -104,7 +105,9 @@ def _generate_images(payload, work, trace):
         else:
             stream = stream_image_outputs_with_pool(request)
         for output in stream:
-            saw_message |= output.kind == "message"
+            if output.kind == "message":
+                saw_message = True
+                reply = output.text
             if output.kind != "result":
                 continue
             saw_result = True
@@ -172,6 +175,7 @@ def _generate_images(payload, work, trace):
                 # Cleanup must preserve validated output and the original failure.
                 logging.getLogger(__name__).warning("image_stream_cleanup_failed")
     if not data:
-        reason = no_image_reason(trace, saw_message=saw_message, saw_result=saw_result)
-        diag.capture(trace, None, code="no_image", terminal_reason=reason)
+        reason = no_image_reason(trace, saw_message=saw_message, saw_result=saw_result, reply=reply)
+        stage = "stream" if reason in {"local_file_required", "text_only_response"} else None
+        diag.capture(trace, None, stage=stage, code="no_image", terminal_reason=reason)
     return data

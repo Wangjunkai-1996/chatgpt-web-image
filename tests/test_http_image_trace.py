@@ -4,37 +4,31 @@ import base64
 import io
 import json
 
-from fastapi.testclient import TestClient
 from PIL import Image
 import pytest
 
 from cgimg import http_diagnostics as diag, http_dispatch, http_generate, http_managed_usage as usage
-from cgimg.http_api import ImageRequest, create_app
+from cgimg.http_api import ImageRequest
 from cgimg.http_image_trace import REQUEST_ID_HEADER, observe_conversation
 from cgimg.http_leases import LeaseBusy
+from tests.test_http_api import HEADERS, api
+from tests.test_http_dispatch import accounts
+from tests.test_http_edits import post as edit
 
-KEY = "diagnostic-fixture-key-long-enough"
 REQUEST_ID = "01234567-89ab-4cde-8f01-23456789abcd"
 
 
 @pytest.mark.parametrize("editing", [False, True])
 @pytest.mark.parametrize("header", [REQUEST_ID.upper(), "invalid-private-id", None])
-def test_request_id_does_not_enter_worker_body_or_http_response(editing, header):
+def test_request_id_does_not_enter_worker_body_or_http_response(api, editing, header):
+    app, client = api
     seen = []
-    app = create_app(KEY)
-    app.state.accounts = lambda: [object()]
     app.state.generate = lambda payload: seen.append(payload) or []
-    headers = {"Authorization": f"Bearer {KEY}"}
-    if header is not None:
-        headers[REQUEST_ID_HEADER] = header
-    with TestClient(app) as client:
-        if editing:
-            image = io.BytesIO()
-            Image.new("RGB", (4, 4)).save(image, format="PNG")
-            response = client.post("/v1/images/edits", headers=headers, data={"prompt": "edit"},
-                                   files={"image": ("ref.png", image.getvalue(), "image/png")})
-        else:
-            response = client.post("/v1/images/generations", headers=headers, json={"prompt": "generate"})
+    headers = HEADERS if header is None else {**HEADERS, REQUEST_ID_HEADER: header}
+    if editing:
+        response = edit(client, headers=headers)
+    else:
+        response = client.post("/v1/images/generations", headers=headers, json={"prompt": "generate"})
     payload, = seen
     assert payload._sub2api_request_id == (REQUEST_ID if header == REQUEST_ID.upper() else None)
     assert response.status_code == 502
@@ -48,6 +42,7 @@ def test_request_id_does_not_enter_worker_body_or_http_response(editing, header)
     ([{"type": "conversation.event", "tool_invoked": True}], "message", "incomplete_stream", False),
     ([], "message", "empty_stream", False),
     ([{"done": True, "tool_invoked": True}], "message", "image_result_missing", False),
+    ([{"done": True, "turn_use_case": "image gen"}], "message", "image_result_missing", False),
     ([{"done": True, "file_ids": ["private-output-id"]}], "message", "image_result_missing", True),
     ([{"done": True, "file_ids": ["private-input-id"], "tool_invoked": False}], "message", "text_only_response", False),
     ([{"done": True}], "result", "missing_image_data", False),
@@ -76,6 +71,7 @@ def test_terminal_evidence_is_safe_and_does_not_change_usage(monkeypatch, caplog
     event, = usage.receipt(account)["recent_usage"]
     record = json.loads(caplog.records[-1].getMessage())
     assert event["charge"] == "unknown" and account["quota_remaining"] == 5
+    assert event["code"] == "no_image"
     assert event["diagnostic"] == {k: record[k] for k in ("id", "stage", "code")}
     assert record["terminal_reason"] == expected
     assert record["upstream"]["saw_image_ref"] is seen_ref
@@ -84,7 +80,7 @@ def test_terminal_evidence_is_safe_and_does_not_change_usage(monkeypatch, caplog
     assert "private" not in caplog.text and "private" not in json.dumps(event)
 
 
-def test_legacy_and_managed_workers_copy_correlation_without_serializing_it(monkeypatch, caplog):
+def test_managed_worker_copies_correlation(monkeypatch):
     payload = ImageRequest(prompt="private prompt")
     payload._sub2api_request_id = REQUEST_ID
     managed = SimpleNamespace(purpose="generate")
@@ -92,6 +88,14 @@ def test_legacy_and_managed_workers_copy_correlation_without_serializing_it(monk
     monkeypatch.setattr(http_dispatch, "run_managed", lambda work, *_: work.sub2api_request_id)
     assert http_dispatch.run_image("legacy", payload) == REQUEST_ID
 
+
+@pytest.mark.parametrize("route,reason,status,code,param", [
+    ("generate", None, 502, "image_generation_failed", None),
+    ("generate", "local_file_required", 422, "image_local_file_required", "prompt"),
+    ("stream", "text_only_response", 502, "image_text_only", None),
+    ("edit", "image_result_missing", 502, "image_result_missing", None),
+])
+def test_empty_worker_result_returns_safe_http_error(api, monkeypatch, caplog, request, route, reason, status, code, param):
     monkeypatch.setattr(http_dispatch.http_managed, "claim_generation", lambda *_: None)
     monkeypatch.setattr(http_dispatch, "claim_account", lambda *_, **_kw: "lease")
     monkeypatch.setattr(http_dispatch, "release_account", lambda *_: None)
@@ -99,12 +103,28 @@ def test_legacy_and_managed_workers_copy_correlation_without_serializing_it(monk
     def run(_command, **options):
         assert options["env"]["CGIMG_SUB2API_REQUEST_ID"] == REQUEST_ID
         assert REQUEST_ID not in options["input"]
+        worker = SimpleNamespace(purpose="generate", diagnostic_fd=options["pass_fds"][0])
+        diag.capture(worker, None, stage="poll", code="no_image", terminal_reason=reason)
         return SimpleNamespace(returncode=0, stdout='{"data":[]}')
 
     monkeypatch.setattr(http_dispatch.subprocess, "run", run)
-    with pytest.raises(RuntimeError, match="no image"):
-        http_dispatch.run_image("legacy", payload)
-    assert json.loads(caplog.records[-1].getMessage())["sub2api_request_id"] == REQUEST_ID
+    dispatcher = http_dispatch.Dispatcher(load_accounts=lambda: accounts(1))
+    request.addfinalizer(dispatcher.close)
+    app, client = api
+    app.state.generate = dispatcher.generate
+    headers = {**HEADERS, REQUEST_ID_HEADER: REQUEST_ID}
+    if route == "edit":
+        response = edit(client, headers=headers, fields={"stream": "true"})
+    else:
+        response = client.post("/v1/images/generations", headers=headers,
+                               json={"prompt": "private prompt", "stream": route == "stream"})
+    assert response.status_code == status
+    assert response.headers["content-type"] == "application/json"
+    assert (response.json()["error"]["code"], response.json()["error"]["param"]) == (code, param)
+    assert REQUEST_ID not in response.text and "private prompt" not in response.text
+    record = json.loads(caplog.records[-1].getMessage())
+    assert record["code"] == (code if reason else "no_image")
+    assert record["sub2api_request_id"] == REQUEST_ID and record.get("terminal_reason") == reason
 
 
 def test_observations_reset_between_legacy_conversations():

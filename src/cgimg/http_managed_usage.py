@@ -102,7 +102,8 @@ def settle(m, lease, code=None, *, ended_at=None, work=None, exit_code=None):
         # Older readers validate the legacy enums and ignore the optional detail.
         event.update(lease.get("usage_error") or {
             "stage": diagnostic["stage"] if diagnostic["stage"] in OBSERVATION_STAGES else "generate",
-            "code": diagnostic["code"] if diagnostic["code"] in LOCAL_CODES | OBSERVATION_CODES else "worker_failed"})
+            "code": diagnostic["code"] if diagnostic["code"] in LOCAL_CODES | OBSERVATION_CODES
+            else "no_image" if code == "no_image" else "worker_failed"})
         event["diagnostic"] = diagnostic
         if status is not None:
             event["http_status"] = status

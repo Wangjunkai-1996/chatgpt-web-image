@@ -23,6 +23,7 @@ RESULT_PATH = "/backend-api/conversation/this-submission"
     "late_image", "late_download", "never_ready", "already_polled", "no_id", "nested_untrusted_id", "conflicting_ids",
     "plain_chat", "missing_done", "reset", "stream_block", "poll_block", "revoked", "expired",
     "explicit_refusal", "error_envelope", "wrapped_error",
+    "local_desktop", "local_project", "local_script",
 ])
 def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, monkeypatch, caplog, backend, case):
     succeeds = case in {"late_image", "late_download"}
@@ -78,7 +79,14 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
             yield b'data: {"type":"error","error":{"code":"image_tool_failed"}}'
         if case == "wrapped_error":
             yield b'data: {"v":{"type":"error","error":{"code":"image_tool_failed"}}}'
-        reply = "Blocked by content policy." if case == "explicit_refusal" else "Working on it."
+        reply = {
+            "explicit_refusal": "Blocked by content policy.",
+            "late_image": "I'll generate the image so you can save it to your desktop.",
+            "already_polled": "Please upload the project files.",
+            "local_desktop": "另外，当前无法直接操作你电脑的桌面文件夹；我可以生成成品图片并提供文件。",
+            "local_project": "请把项目文件发到这里，最好连同前几版的参数记录一起上传。",
+            "local_script": "Please upload your script before I can render the changes.",
+        }.get(case, "Working on it.")
         message = {"author": {"role": "assistant"}, "content": {"content_type": "text", "parts": [reply]}}
         yield b"data: " + json.dumps({"message": message}).encode()
         if case == "reset":
@@ -157,6 +165,10 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
         else:
             result = adapter.generate_images(payload, work)
             assert result == ([{"b64_json": encoded}] if succeeds else [])
+        if case.startswith("local_"):
+            assert diag.result_error(parent).reason == "local_file_required"
+            work.diagnostic_child = False
+            usage.finish(work, "no_image", exit_code=0)
     assert [call for call in calls if call[0] == "POST"] == [("POST", PREPARE), ("POST", SUBMIT)]
     if succeeds or case == "poll_block":
         assert len(reads) == (2 if succeeds else 1)
@@ -175,10 +187,14 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
         assert "result_recovery" not in timings
     if succeeds:
         usage.finish(work)
-    else:
+    elif not case.startswith("local_"):
         usage.finish(work, "worker_failed", exit_code=1)
     row = managed.query("model-test", 1)["row"]
     event, = row["recent_usage"]
     assert event["charge"] == ("used" if succeeds else "unknown")
+    if case.startswith("local_"):
+        assert event["code"] == "no_image"
+        assert event["diagnostic"]["code"] == "image_local_file_required"
+        assert event["diagnostic"]["stage"] == "stream"
     if succeeds:
         assert row["quota_remaining"] == 1

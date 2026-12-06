@@ -13,7 +13,7 @@ from itertools import islice
 from uuid import uuid4
 
 from cgimg import __version__
-from cgimg.http_image_trace import REQUEST_ID_ENV, request_id
+from cgimg.http_image_trace import ImageResultError, REQUEST_ID_ENV, RESULT_ERROR_CODES, request_id
 from cgimg.http_managed_schema import OBSERVATION_CODES, OBSERVATION_STAGES
 
 LOCAL_CODES = {"worker_timeout", "worker_failed", "lease_revoked", "invalid_image",
@@ -21,7 +21,7 @@ LOCAL_CODES = {"worker_timeout", "worker_failed", "lease_revoked", "invalid_imag
 CODES = LOCAL_CODES | OBSERVATION_CODES | {
     "upstream_connection_error", "upstream_stream_error", "upstream_response_invalid",
     "upstream_transport_error", "upstream_http_error", "local_processing_error",
-    "worker_start_failed", "worker_protocol_error",
+    "worker_start_failed", "worker_protocol_error", *RESULT_ERROR_CODES.values(),
 }
 STAGES = OBSERVATION_STAGES | {"unknown", "prepare", "upload", "stream", "process"}
 _FD_ENV = "CGIMG_DIAGNOSTIC_FD"
@@ -197,6 +197,11 @@ def _fault(work):
         return {}
 
 
+def result_error(work):
+    reason = _fault(work).get("terminal_reason")
+    return ImageResultError(reason) if reason in RESULT_ERROR_CODES else RuntimeError("Image worker returned no image")
+
+
 def _name(value):
     return value if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,95}", value) else "unknown"
 
@@ -256,6 +261,8 @@ def failure(lease, code, work=None, exit_code=None):
     reason = issue.get("code") or fault.get("code")
     if reason not in CODES or reason == "worker_failed":
         reason = code if code in CODES else "worker_failed"
+    if reason == "no_image":
+        reason = RESULT_ERROR_CODES.get(fault.get("terminal_reason"), reason)
     stage = issue.get("stage") or fault.get("stage") or current_stage(work)
     if issue and issue["code"] == fault.get("code"):
         stage = fault.get("stage") or stage
