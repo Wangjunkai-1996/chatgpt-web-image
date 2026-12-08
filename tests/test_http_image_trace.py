@@ -94,6 +94,7 @@ def test_managed_worker_copies_correlation(monkeypatch):
     ("generate", "local_file_required", 422, "image_local_file_required", "prompt"),
     ("stream", "text_only_response", 502, "image_text_only", None),
     ("edit", "image_result_missing", 502, "image_result_missing", None),
+    ("edit", "upstream_quota_exhausted", 502, "image_upstream_quota_exhausted", None),
 ])
 def test_empty_worker_result_returns_safe_http_error(api, monkeypatch, caplog, request, route, reason, status, code, param):
     monkeypatch.setattr(http_dispatch.http_managed, "claim_generation", lambda *_: None)
@@ -121,6 +122,7 @@ def test_empty_worker_result_returns_safe_http_error(api, monkeypatch, caplog, r
     assert response.status_code == status
     assert response.headers["content-type"] == "application/json"
     assert (response.json()["error"]["code"], response.json()["error"]["param"]) == (code, param)
+    assert response.json()["error"]["type"] == ("server_error" if status >= 500 else "invalid_request_error")
     assert REQUEST_ID not in response.text and "private prompt" not in response.text
     record = json.loads(caplog.records[-1].getMessage())
     assert record["code"] == (code if reason else "no_image")

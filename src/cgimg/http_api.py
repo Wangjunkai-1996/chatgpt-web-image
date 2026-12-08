@@ -37,6 +37,8 @@ _IMAGE_RESULT_MESSAGES = {
     "Describe the desired image directly and include any required visual references.",
     "image_result_missing": "The upstream signaled an image result or tool activity, "
     "but no image was available to return.",
+    "upstream_quota_exhausted": "The upstream account reported insufficient image generation quota. "
+    "No image was returned.",
 }
 
 class ImageRequest(BaseModel):

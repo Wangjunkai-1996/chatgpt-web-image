@@ -138,6 +138,22 @@ def snapshot(work):
         return row, m
 
 
+def _require_quota_preflight(work, m, lease):
+    if (work.purpose != "generate" or lease["possibly_submitted"] or m["state"] != "ready"
+            or m["desired_state"] != "active" or m["quota_remaining"] != 1
+            or m["accepted_revision"] != work.accepted_revision or m["operation_id"] != work.operation_id):
+        raise leases.LeaseBusy("Last-image quota check is no longer current")
+
+
+def last_image_identity(work):
+    with store._locked():
+        _, _, m, lease = _locked_work(work)
+        if m["quota_remaining"] != 1:
+            return None
+        _require_quota_preflight(work, m, lease)
+        return {"user_id": m["web_user_id"], "workspace_id": m["workspace_id"], "email": m["email"]}
+
+
 def can_finish(work):
     with store._locked():
         try:

@@ -7,7 +7,7 @@ import time
 import uuid
 
 from cgimg import http_accounts as store, http_managed_usage as usage
-from cgimg.http_managed_lease import _locked_work
+from cgimg.http_managed_lease import _locked_work, _require_quota_preflight
 from cgimg.http_managed_schema import (L, OBSERVATION_CODES, TERMINAL_ENDPOINTS, _clear_quota, _duplicates, _epoch,
                                      _wipe, safe_int, timestamp)
 from cgimg.http_quota_freshness import expired_cycle_at, quota_checked_at
@@ -85,13 +85,17 @@ def complete_validation(work, proof):
         store._save_all(rows)
 
 
+def _same_binding(m, proof):
+    return (m["web_user_id"], m["workspace_id"], m["email"].casefold()) == (
+        proof.user_id, proof.workspace_id, proof.email.casefold())
+
+
 def complete_maintenance(work, proof):
     with store._locked():
         rows, _, m, _ = _locked_work(work)
         if m["state"] == "draining":
             return
-        if (m["web_user_id"], m["workspace_id"], m["email"].casefold()) != (
-                proof.user_id, proof.workspace_id, proof.email.casefold()):
+        if not _same_binding(m, proof):
             issue = UpstreamIssue("identity_conflict", "identity", "local_validation", "identity_mismatch")
             _observe(m, work, issue, proof.user_id)
             m["state"] = "review_required"
@@ -99,6 +103,19 @@ def complete_maintenance(work, proof):
             if m["observation"] and m["observation"]["kind"] in {"rate_limit", "transient", "integration_error"}:
                 m["observation"] = None
             _quota(m, proof.remaining, proof.reset, proof.total)
+        store._save_all(rows)
+
+
+def complete_generation_preflight(work, proof):
+    with store._locked():
+        rows, _, m, lease = _locked_work(work)
+        _require_quota_preflight(work, m, lease)
+        if not _same_binding(m, proof):
+            raise UpstreamIssue("identity_conflict", "identity", "local_validation", "identity_mismatch",
+                                observed_user=proof.user_id)
+        m["observation"] = None
+        _quota(m, proof.remaining, proof.reset, proof.total)
+        usage.set_quota_slot(m, lease, time.time())
         store._save_all(rows)
 
 
@@ -138,9 +155,14 @@ def record_issue(work, issue, *, generation_evidence=True, rejected_submit=False
     if issue.recorded:
         return
     with store._locked():
-        rows, row, m, _ = _locked_work(work)
+        rows, row, m, lease = _locked_work(work)
+        quota_preflight = hasattr(work, "quota_preflight_issue")
+        if quota_preflight:
+            _require_quota_preflight(work, m, lease)
+            if issue.kind in {"rate_limit", "transient", "integration_error"}:
+                m["usage_balance_uncertain"] = True
+                usage.advance(m)
         if rejected_submit:
-            lease = row[L]
             if (work.purpose == "generate" and lease["possibly_submitted"] and not lease.get("usage_debited")
                     and (issue.endpoint, issue.status, issue.code) == ("web_generation", 429, "quota_exhausted")):
                 lease["submit_rejected"] = True
@@ -202,3 +224,5 @@ def record_issue(work, issue, *, generation_evidence=True, rejected_submit=False
                 m.update(state="review_required", next_check_at=None)
         store._save_all(rows)
         issue.recorded = True
+        if quota_preflight:
+            work.quota_preflight_issue = issue

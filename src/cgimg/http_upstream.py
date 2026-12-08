@@ -8,9 +8,11 @@ import time
 
 from cgimg import http_diagnostics as diag, http_managed as managed
 from cgimg.auth import tokens
-from cgimg.http_account_proof import Proof, parse_proof, validate_account, validate_identity
-from cgimg.http_image_poll import poll_policy_error
+from cgimg.http_account_proof import Proof, parse_proof
+from cgimg.http_image_poll import image_quota_denied, poll_policy_error
 from cgimg.http_image_recovery import recover_image_result
+from cgimg.http_image_trace import ImageResultError
+from cgimg.http_quota_preflight import preflight_last_image, read_binding_proof
 from cgimg.http_upstream_transport import _safe_json, classify, install_hooks
 from cgimg.http_upstream_errors import UpstreamHTTPError, transport_code
 
@@ -72,11 +74,7 @@ def inspect(work):
                          "user_id": m["web_user_id"], "workspace_id": m["workspace_id"]}
     backend = _new_backend(token, work)
     try:
-        me = backend._get_me()
-        user_id, _ = validate_identity(me, expected_identity)
-        account = backend._get_default_account()
-        validate_account(account, expected_identity, observed_user=user_id)
-        return parse_proof(me, account, backend._get_conversation_init(), expected_identity=expected_identity)
+        return read_binding_proof(backend, expected_identity)
     finally:
         backend.close()
 
@@ -110,25 +108,43 @@ def outputs(work, request):
     diag.enter(work, "prepare")
     backend = _new_backend(token, work)
     polled = False
-    if (deadline := getattr(work, "deadline", None)) is not None:
-        poll = backend._poll_image_results
+    quota_denied = False
+    deadline = getattr(work, "deadline", None)
+    poll = backend._poll_image_results
 
-        def poll_result(conversation_id, timeout_secs=120.0, *args, **kwargs):
-            nonlocal polled
-            polled = True
-            if not isinstance(conversation_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", conversation_id):
-                return poll(conversation_id, timeout_secs, *args, **kwargs)
+    def poll_result(conversation_id, timeout_secs=120.0, *args, **kwargs):
+        nonlocal polled, quota_denied
+        polled = True
+        if quota_denied:
+            return [], []
+        if deadline is not None and isinstance(conversation_id, str) and re.fullmatch(r"[A-Za-z0-9_-]+", conversation_id):
             work.result_poll = (
                 f"https://chatgpt.com/backend-api/conversation/{conversation_id}",
                 min(deadline, time.monotonic() + timeout_secs),
             )
-            try:
-                return poll(conversation_id, timeout_secs, *args, **kwargs)
-            finally:
-                work.result_poll = None
+        try:
+            return poll(conversation_id, timeout_secs, *args, **kwargs)
+        except ImageResultError as exc:
+            if exc.reason != "upstream_quota_exhausted":
+                raise
+            # A terminal denial leaves no IDs to resolve. Suppress further vendor
+            # polls and emit the typed failure once the vendor iterator returns.
+            quota_denied = True
+            return [], []
+        finally:
+            work.result_poll = None
 
-        backend._poll_image_results = poll_result
-    backend._find_content_policy_error_in_conversation = poll_policy_error
+    def check_poll_policy(document):
+        refusal = poll_policy_error(document)
+        evidence = getattr(work, "upstream_evidence", {})
+        if (not refusal and evidence.get("saw_done") and not evidence.get("saw_image_ref")
+                and image_quota_denied(document, getattr(work, "stream_conversation_id", None),
+                                       getattr(work, "submitted_message_id", None))):
+            raise ImageResultError("upstream_quota_exhausted")
+        return refusal
+
+    backend._poll_image_results = poll_result
+    backend._find_content_policy_error_in_conversation = check_poll_policy
     stages = {"uploading": "upload", "bootstrapping": "prepare", "getting_token": "prepare",
               "preparing_conversation": "prepare", "starting_generation": "generate",
               "generating": "stream", "receiving_image": "download"}
@@ -146,16 +162,22 @@ def outputs(work, request):
     success = False
     last_output = None
     try:
+        preflight_last_image(work, backend)
         for output in conversation.stream_image_outputs(backend, request):
             last_output = output
             last_id = output.conversation_id or last_id
             success |= output.kind == "result"
             yield output
+        if not success and quota_denied:
+            raise ImageResultError("upstream_quota_exhausted")
         if not success and not polled and deadline is not None:
             recovered = recover_image_result(work, backend, last_output)
             if recovered is not None:
                 success = True
                 yield recovered
+    except ImageResultError as exc:
+        diag.capture(work, exc, stage="poll" if polled else "stream", code="no_image", terminal_reason=exc.reason)
+        raise
     except Exception as exc:
         last_id = last_id or str(getattr(exc, "conversation_id", "") or "")
         status = exc.status_code if isinstance(exc, UpstreamHTTPError) else None

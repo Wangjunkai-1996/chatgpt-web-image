@@ -10,7 +10,12 @@ RESULT_ERROR_CODES = {
     "local_file_required": "image_local_file_required",
     "text_only_response": "image_text_only",
     "image_result_missing": "image_result_missing",
+    "upstream_quota_exhausted": "image_upstream_quota_exhausted",
 }
+_IMAGE_QUOTA_REPLY = re.compile(
+    r"你的套餐目前额度不足，暂时无法创建图像，不过\s*"
+    r"(?:今天|明天|后天)?\s*[0-9]{1,2}:[0-9]{2}\s*后\s*会有更多额度可用。"
+)
 _LOCAL_FILE_REPLY = re.compile(
     r"(?:当前|目前|我).{0,8}(?:无法|不能).{0,12}(?:访问|读取|操作|写入).{0,20}(?:桌面|本机|本地|电脑)"
     r"|请(?:把|将).{0,72}(?:脚本|项目文件).{0,38}(?:上传|发到|发给|提供)"
@@ -92,6 +97,10 @@ def needs_local_file(evidence, reply):
     return (isinstance(reply, str) and evidence.get("saw_done")
             and not any(evidence.get(key) for key in ("saw_image_ref", "image_turn", "moderation_blocked", "stream_error"))
             and bool(_LOCAL_FILE_REPLY.search(reply[:8000])))
+
+
+def is_image_quota_reply(reply):
+    return isinstance(reply, str) and len(reply) <= 200 and bool(_IMAGE_QUOTA_REPLY.fullmatch(reply.strip()))
 
 
 def no_image_reason(work, *, saw_message, saw_result, reply=None):

@@ -1,6 +1,8 @@
 """Recognize image task failures in managed conversation polls."""
 import re
 
+from cgimg.http_image_trace import is_image_quota_reply
+
 
 # Match a complete affirmative reply. The same words can otherwise occur inside
 # a drawing instruction, a quotation, a conditional, or a progress update.
@@ -44,6 +46,13 @@ def _reply_parts(message, types):
     return [part for part in [*parts, content.get("text")] if isinstance(part, str)]
 
 
+def _image_tool(message):
+    metadata = message.get("metadata")
+    return (message.get("recipient") in ("image_gen", "image_gen.text2im")
+            or message["author"].get("name") in ("image_gen", "image_gen.text2im")
+            or (isinstance(metadata, dict) and metadata.get("async_task_type") == "image_gen"))
+
+
 def poll_policy_error(document, *, include_multimodal=False):
     from services.openai_backend_api import ImageTaskError
 
@@ -56,9 +65,7 @@ def poll_policy_error(document, *, include_multimodal=False):
             continue
         metadata = message.get("metadata")
         status = message.get("status")
-        image_tool = (message.get("recipient") in ("image_gen", "image_gen.text2im")
-                      or author.get("name") in ("image_gen", "image_gen.text2im")
-                      or (isinstance(metadata, dict) and metadata.get("async_task_type") == "image_gen"))
+        image_tool = _image_tool(message)
         for envelope in (message, metadata):
             if not isinstance(envelope, dict):
                 continue
@@ -83,8 +90,11 @@ def poll_policy_error(document, *, include_multimodal=False):
     return ""
 
 
-def _active_turn(document, message_id):
+def _active_turn(document, conversation_id, message_id):
     """Walk back from the active leaf to the exact user message submitted over HTTP."""
+    if (not isinstance(document, dict) or not isinstance(conversation_id, str) or not conversation_id
+            or any(document[key] != conversation_id for key in ("id", "conversation_id") if key in document)):
+        return {}
     mapping = document.get("mapping")
     current = document.get("current_node")
     nodes = {}
@@ -124,15 +134,33 @@ def _asset_pointers(message):
                 yield match.groups()
 
 
+def image_quota_denied(document, conversation_id, message_id):
+    from services.protocol.conversation import is_visible_assistant_message
+
+    nodes = _active_turn(document, conversation_id, message_id)
+    if not nodes:
+        return False
+    reply = nodes[document["current_node"]]["message"]
+    if (reply.get("status") != "finished_successfully" or reply.get("end_turn") is False
+            or not is_visible_assistant_message(reply)):
+        return False
+    notice = "".join(_reply_parts(reply, ("text",))).strip()
+    if not is_image_quota_reply(notice):
+        return False
+    user = nodes[message_id]["message"]
+    prompt = "".join(_reply_parts(user, (None, "text", "multimodal_text")))
+    if "".join(notice.split()) in "".join(prompt.split()):
+        return False
+    # A same-turn tool or image reference can still produce a result.
+    replies = (node["message"] for key, node in nodes.items() if key != message_id)
+    return not any(_image_tool(message) or any(_asset_pointers(message)) for message in replies)
+
+
 def recovery_image_ids(backend, document, conversation_id, message_id):
     """Find a final output on this submission's active turn during bounded recovery."""
     from services.openai_backend_api import ImageContentPolicyError, ImageTaskError
 
-    if not isinstance(document, dict) or not isinstance(conversation_id, str) or not conversation_id:
-        return [], []
-    if any(document[key] != conversation_id for key in ("id", "conversation_id") if key in document):
-        return [], []
-    nodes = _active_turn(document, message_id)
+    nodes = _active_turn(document, conversation_id, message_id)
     if not nodes:
         return [], []
     refusal = poll_policy_error({"mapping": nodes, "conversation_id": conversation_id}, include_multimodal=True)

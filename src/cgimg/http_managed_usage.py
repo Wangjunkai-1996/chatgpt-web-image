@@ -43,9 +43,15 @@ def observe_quota(m, remaining, reset, total):
 
 
 def begin(m, lease, now):
-    reset = m.get("quota_reset_at")
     lease["usage_pending"] = True
     lease["diagnostic_id"] = uuid4().hex
+    set_quota_slot(m, lease, now)
+
+
+def set_quota_slot(m, lease, now):
+    lease.pop("usage_cycle", None)
+    lease.pop("usage_slot", None)
+    reset = m.get("quota_reset_at")
     if reset and _epoch(reset) > now:
         lease["usage_cycle"] = reset
         total, remaining = m.get("quota_total"), m["quota_remaining"]

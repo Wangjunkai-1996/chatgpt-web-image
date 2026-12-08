@@ -3,8 +3,8 @@ import base64
 import time
 
 from cgimg import http_diagnostics as diag
-from cgimg.http_image_poll import is_policy_refusal, recovery_image_ids
-from cgimg.http_image_trace import needs_local_file
+from cgimg.http_image_poll import image_quota_denied, is_policy_refusal, recovery_image_ids
+from cgimg.http_image_trace import ImageResultError, is_image_quota_reply, needs_local_file
 from cgimg.http_managed import may_have_submitted
 
 
@@ -17,9 +17,12 @@ def recover_image_result(work, backend, last_output):
     message_id = getattr(work, "submitted_message_id", None)
     if (last_output is None or last_output.kind != "message" or not conversation_id or not message_id
             or conversation_id != last_output.conversation_id or not evidence.get("saw_done")
-            or not evidence.get("tool_invoked") or evidence.get("saw_image_ref")
+            or evidence.get("saw_image_ref")
             or evidence.get("moderation_blocked") or evidence.get("stream_error")
             or is_policy_refusal(last_output.text) or needs_local_file(evidence, last_output.text)):
+        return None
+    quota_notice = is_image_quota_reply(last_output.text)
+    if not quota_notice and not evidence.get("tool_invoked"):
         return None
 
     now = time.monotonic()
@@ -31,7 +34,7 @@ def recover_image_result(work, backend, last_output):
     work.image_recovery_deadline = deadline
     try:
         with diag.measure(work, "result_recovery"):
-            delay = config.image_poll_initial_wait_secs
+            delay = 0 if quota_notice else config.image_poll_initial_wait_secs
             # Leave the worker time to settle when another poll can no longer start.
             while time.monotonic() + delay < deadline:
                 time.sleep(delay)
@@ -50,6 +53,10 @@ def recover_image_result(work, backend, last_output):
                         return ImageOutput(kind="result", model=last_output.model, index=last_output.index,
                                            total=last_output.total, conversation_id=conversation_id,
                                            data=[{"b64_json": base64.b64encode(images[0]).decode("ascii")}])
+                elif image_quota_denied(document, conversation_id, message_id):
+                    raise ImageResultError("upstream_quota_exhausted")
+                if not evidence.get("tool_invoked"):
+                    break
                 delay = config.image_poll_interval_secs
     finally:
         work.image_recovery_deadline = None

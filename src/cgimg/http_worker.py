@@ -5,7 +5,7 @@ import sys
 from types import SimpleNamespace
 
 from cgimg.http_accounts import bind_account, seed_pool_hint
-from cgimg.http_image_trace import WORKER_DEADLINE_ENV
+from cgimg.http_image_trace import ImageResultError, WORKER_DEADLINE_ENV
 
 
 def main():
@@ -56,7 +56,11 @@ def _generate(work, *, trace=None):
             diag.capture(work, exc, code="worker_protocol_error")
         raise
     options = {"trace": trace} if trace is not None else {}
-    data = generate_images(payload, work=work, **options)
+    try:
+        data = generate_images(payload, work=work, **options)
+    except ImageResultError as exc:
+        diag.capture(work or trace, exc, code="no_image", terminal_reason=exc.reason)
+        data = []
     with diag.measure(work if work is not None else trace, "worker_io"):
         print(json.dumps({"data": data}))
 
