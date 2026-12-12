@@ -166,7 +166,7 @@ def _endpoint(url):
     return None
 
 
-def install_hooks(backend, work, *, read_only=False):
+def install_hooks(backend, work):
     request = backend.session.request
     stream = backend._stream_picture_conversation
     halted = False
@@ -189,13 +189,7 @@ def install_hooks(backend, work, *, read_only=False):
         poll_retry_used = True
         diag.poll_retry(work, issue.code, issue.status)
         time.sleep(1)
-        if read_only:
-            from cgimg.http_managed_lease import recovery_access_token
-            if (method.upper() != "GET" or not getattr(work, "image_recovery_deadline", None)
-                    or recovery_access_token(work) != backend.access_token):
-                raise RuntimeError("Managed read-only result access stopped")
-        else:
-            managed.snapshot(work)
+        managed.snapshot(work)
         remaining = deadline - time.monotonic()
         # The transport converts seconds to an integer millisecond timeout.
         if remaining < 0.001:
@@ -275,7 +269,7 @@ def install_hooks(backend, work, *, read_only=False):
             try:
                 response = request(method, url, **kwargs)
             except Exception as exc:
-                if trusted and not read_only:
+                if trusted:
                     code = transport_code(exc, "upstream_transport_error")
                     issue = Issue("transient", *endpoint, code)
                     if (code in {"upstream_connection_error", "upstream_timeout"}
@@ -286,8 +280,6 @@ def install_hooks(backend, work, *, read_only=False):
             finally:
                 if original_options is not None:
                     backend.session.curl_options = original_options
-            if read_only:
-                return response
             if not trusted:
                 return response
             status = response.status_code

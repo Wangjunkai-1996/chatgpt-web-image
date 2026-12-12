@@ -91,7 +91,7 @@ def _gif_records(_backend, data):
     return records
 
 
-def download_bounded_images(backend, urls):
+def _download_gifs(backend, urls):
     images = []
     for url in urls:
         # Reuse the existing session so managed auth, redirects and guards apply.
@@ -139,7 +139,7 @@ def use_gif_results():
 
     conversation.update_conversation_state = update
     OpenAIBackendAPI._extract_image_tool_records = _gif_records
-    OpenAIBackendAPI.download_image_bytes = download_bounded_images
+    OpenAIBackendAPI.download_image_bytes = _download_gifs
     try:
         yield
     finally:

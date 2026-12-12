@@ -1,7 +1,6 @@
 """Versioned reservations and worker writes for managed accounts."""
 from __future__ import annotations
 
-from contextlib import contextmanager
 from dataclasses import dataclass
 import time
 import uuid
@@ -171,28 +170,6 @@ def may_have_submitted(work):
             return lease["possibly_submitted"]
         except leases.LeaseBusy:
             return False
-
-
-@contextmanager
-def recovery_binding(work):
-    with store._locked():
-        try:
-            _, row, m, lease = _locked_work(work)
-        except RuntimeError:
-            yield None
-            return
-        if (work.purpose == "generate" and lease.get("possibly_submitted") is True
-                and not lease.get("submit_rejected") and m["desired_state"] == "active"
-                and m["state"] in {"ready", "quota_wait"} and m["active_revision"] == m["accepted_revision"]
-                and m["accepted_revision"] == work.accepted_revision and m["operation_id"] == work.operation_id):
-            yield row.get("access_token")
-        else:
-            yield None
-
-
-def recovery_access_token(work):
-    with recovery_binding(work) as token:
-        return token
 
 
 def release(work):

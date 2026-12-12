@@ -1,7 +1,6 @@
 """Private OpenAI Images gateway with isolated concurrent image workers."""
 from __future__ import annotations
 
-import hmac
 import os
 import secrets
 import time
@@ -20,7 +19,7 @@ from cgimg.http_capacity import (AuthenticationUnavailable, NoAccountsConfigured
                                  RequestDeadlineExceeded, eligible_account_count)
 from cgimg.http_dispatch import CapacityError, Dispatcher
 from cgimg.http_edits import MAX_REFERENCE_IMAGES, read_edit_request, validate_reference_sources
-from cgimg import http_diagnostics as diag, http_dispatch, http_image_attempts as attempts, http_management_api
+from cgimg import http_diagnostics as diag, http_dispatch, http_management_api
 from cgimg.http_maintenance import Maintenance
 from cgimg.http_image_models import ImageModel, IMPLEMENTED_WEB_MODELS, MAX_GIF_FRAMES, MAX_GIF_PIXELS
 from cgimg.http_image_stream import completed_image_response
@@ -31,7 +30,6 @@ from cgimg.super_resolution import SuperResolutionError
 
 _IMAGE_FAILURE = "Image generation failed before an image was returned. The upstream result is unknown."
 _IMAGE_ROUTES = {"/v1/images/generations": "generate", "/v1/images/edits": "edit"}
-_ATTEMPT_HEADERS = {"Cache-Control": "no-store", attempts.PROTOCOL: "1"}
 _IMAGE_RESULT_MESSAGES = {
     "local_file_required": "The upstream needs a local file or project to fulfill the prompt. "
     "Describe the image directly, upload a reference image through /v1/images/edits, "
@@ -50,7 +48,6 @@ class ImageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     _sub2api_request_id: str | None = PrivateAttr(default=None)
     _deadline: float | None = PrivateAttr(default=None)
-    _attempt_recovery: tuple[str, str, bool, tuple[int, int] | None] | None = PrivateAttr(default=None)
     model: ImageModel = "gpt-image-2"
     prompt: str = Field(min_length=1, max_length=32000)
     n: int = Field(default=1, ge=1, le=4, strict=True)
@@ -135,28 +132,6 @@ def _request_timeout() -> HTTPException:
     return failure(504, "image_request_timeout", "The image request deadline was exceeded.")
 
 
-def _attempt_unavailable():
-    return failure(503, "image_attempt_unavailable", "The image attempt store is unavailable.", **_ATTEMPT_HEADERS)
-
-
-def _attempt_fingerprint(api_key, route, payload):
-    digest = hmac.new(api_key.encode(), route.encode(), "sha256")
-    digest.update(payload.model_dump_json(exclude={"reference_images"}).encode())
-    for reference in getattr(payload, "reference_images", ()):
-        digest.update(b"\0")
-        digest.update(reference.encode())
-    return digest.hexdigest()
-
-
-async def _prune_attempts():
-    while True:
-        try:
-            await anyio.to_thread.run_sync(attempts.prune)
-        except attempts.Unavailable:
-            pass
-        await anyio.sleep(60)
-
-
 def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch_concurrency: int = 4,
                admission_wait_secs: int = 0) -> FastAPI:
     if len(api_key) < 24:
@@ -174,12 +149,7 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         if maintenance:
             maintenance.start()
         try:
-            async with anyio.create_task_group() as background:
-                background.start_soon(_prune_attempts)
-                try:
-                    yield
-                finally:
-                    background.cancel_scope.cancel()
+            yield
         finally:
             if maintenance:
                 maintenance.close()
@@ -198,20 +168,14 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
             raise failure(401, "invalid_api_key", "Invalid API key.",
                           **{"WWW-Authenticate": "Bearer"})
         if route := _IMAGE_ROUTES.get(request.url.path):
-            identifiers = request.headers.getlist(attempts.HEADER)
-            if identifiers and (len(identifiers) != 1 or not attempts.valid_id(identifiers[0])):
-                raise failure(400, "invalid_image_attempt", "Expected a canonical version 4 image attempt ID.")
             started = request.state.image_started_at = time.monotonic()
             request.state.image_deadline = started + int(os.environ.get("CGIMG_TASK_TIMEOUT", "900"))
             request.state.image_route = route
             request.state.image_request_id = request_id(request.headers.get(REQUEST_ID_HEADER))
-            request.state.image_attempt_id = identifiers[0] if identifiers else None
 
     def image_response(request: Request, response: Response, *, images: int = 0,
                        error_code: str | None = None) -> Response:
         state = request.state
-        if getattr(state, "image_attempt_id", None):
-            response.headers.update(_ATTEMPT_HEADERS)
         if hasattr(state, "image_started_at"):
             transport = "sse" if response.media_type == "text/event-stream" else "json"
             diag.image_request_result(state.image_route, getattr(state, "image_requested", None),
@@ -256,71 +220,22 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         return {"object": "list", "data": [{"id": model, "object": "model",
                 "created": 0, "owned_by": "chatgpt-web-image"} for model in IMPLEMENTED_WEB_MODELS]}
 
-    @app.get("/v1/images/attempts/{identifier}", dependencies=[Depends(authenticate)])
-    def image_attempt(identifier: str):
-        if not attempts.valid_id(identifier):
-            raise failure(400, "invalid_image_attempt", "Expected a canonical version 4 image attempt ID.", **_ATTEMPT_HEADERS)
-        try:
-            receipt = attempts.lookup(identifier)
-            if receipt and receipt["state"] == "pending":
-                from cgimg.http_attempt_recovery import recover
-                recover(identifier)
-                receipt = attempts.lookup(identifier)
-        except attempts.Unavailable:
-            raise _attempt_unavailable() from None
-        if receipt is None:
-            raise failure(404, "image_attempt_not_found", "Image attempt not found.", **_ATTEMPT_HEADERS)
-        return JSONResponse(receipt, headers=_ATTEMPT_HEADERS)
-
     @app.post("/v1/images/generations", dependencies=[Depends(authenticate)])
     def generate(payload: ImageRequest, request: Request):
         payload._sub2api_request_id = request.state.image_request_id
         payload._deadline = request.state.image_deadline
         request.state.image_requested = payload.n
-        identifier = request.state.image_attempt_id
-        token = receipt = None
-        if identifier:
-            if payload.n != 1:
-                raise failure(400, "invalid_image_attempt", "Image attempt IDs require n=1.")
-            budget = payload._deadline - time.monotonic()
-            if budget <= 0:
-                raise _request_timeout()
-            fingerprint = _attempt_fingerprint(api_key, request.state.image_route, payload)
-            try:
-                token, receipt = attempts.claim(identifier, fingerprint, budget)
-            except attempts.Conflict:
-                raise failure(409, "image_attempt_conflict", "Image attempt ID is already in use.") from None
-            except attempts.Unavailable:
-                raise _attempt_unavailable() from None
-            if receipt and receipt["state"] != "ready":
-                raise failure(409, "image_attempt_exists", "Image attempt already recorded. Query its status.")
-            if (token and not isinstance(payload, ImageEditRequest) and payload.output_format == "png"
-                    and not payload.allow_ai_upscale):
-                payload._attempt_recovery = (identifier, token, payload.stream, payload.target_size)
-
-        def finish_attempt(state, data=None):
-            if token:
-                try:
-                    attempts.finish(identifier, token, state, data)
-                except attempts.Unavailable:
-                    raise _attempt_unavailable() from None
-
         response = None
         try:
-            if receipt:
-                data = receipt["data"]
-            else:
-                if app.state.accounts is not read_dispatch_pool and not app.state.accounts():
-                    raise NoAccountsConfigured()
-                data = app.state.generate(payload)[:payload.n]
+            if app.state.accounts is not read_dispatch_pool and not app.state.accounts():
+                raise NoAccountsConfigured()
+            data = app.state.generate(payload)[:payload.n]
             if payload.stream and data:
                 event = "image_edit.completed" if isinstance(payload, ImageEditRequest) else "image_generation.completed"
                 response = completed_image_response(data, event, payload.output_format)
         except NoAccountsConfigured:
-            finish_attempt("unsubmitted")
             raise failure(503, "upstream_not_configured", "Import a ChatGPT account first.") from None
         except CapacityError as exc:
-            finish_attempt("unsubmitted")
             exc.log_rejection(payload._sub2api_request_id)
             raise failure(429, "server_busy", "Image workers or eligible accounts are busy.",
                           **{"Retry-After": "10"}) from None
@@ -329,28 +244,19 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
                           "Upstream account authentication failed before image generation was submitted. "
                           "No usable replacement account completed the request.") from None
         except RequestDeadlineExceeded:
-            finish_attempt("unsubmitted")
             raise _request_timeout() from None
         except SuperResolutionError:
-            finish_attempt("failed")
             raise failure(503, "upscale_failed", "Local AI upscaling failed. Check the gateway model and runtime.") from None
         except ImageResultError as exc:
-            if exc.reason in ("local_file_required", "text_only_response"):
-                finish_attempt("failed")
-            else:
-                finish_attempt("pending")
             detail = {"code": RESULT_ERROR_CODES[exc.reason], "message": _IMAGE_RESULT_MESSAGES[exc.reason]}
             if exc.reason == "local_file_required":
                 raise HTTPException(422, {**detail, "param": "prompt"}) from None
             raise HTTPException(502, detail) from None
         except Exception:
             # Upstream exceptions can contain tokens, account names or prompts.
-            finish_attempt("pending")
             raise failure(502, "image_generation_failed", _IMAGE_FAILURE) from None
         if not data:
-            finish_attempt("pending")
             raise failure(502, "image_generation_failed", _IMAGE_FAILURE)
-        finish_attempt("ready", data)
         if response is None:
             # Encode image base64 in this worker thread, keeping the event loop free.
             response = JSONResponse({"created": int(time.time()), "data": data})
