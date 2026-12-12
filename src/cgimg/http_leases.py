@@ -39,6 +39,8 @@ def busy_aliases(accounts: list[dict], now: float | None = None) -> set[str]:
 
 def claim_account(account_id: str, seconds: float) -> str:
     """Atomically reserve one account, excluding every known duplicate identity."""
+    from cgimg.http_image_cooldown import managed_trial_aliases
+
     if isinstance(seconds, bool) or not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("Account lease duration must be positive and finite")
     with http_accounts._locked():
@@ -50,7 +52,10 @@ def claim_account(account_id: str, seconds: float) -> str:
         now = time.time()
         if http_accounts.MANAGED_FIELD in target:
             raise LeaseBusy("Managed accounts require a versioned reservation")
-        if http_accounts.account_aliases(target) & busy_aliases(accounts, now):
+        aliases = http_accounts.account_aliases(target)
+        if aliases & managed_trial_aliases(accounts):
+            raise LeaseBusy("Account is reserved for managed cooldown recovery")
+        if aliases & busy_aliases(accounts, now):
             raise LeaseBusy("Account already has an active reservation")
         lease_id = uuid.uuid4().hex
         target[LEASE_FIELD] = {"id": lease_id, "expires": now + seconds}

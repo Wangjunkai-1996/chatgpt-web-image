@@ -8,7 +8,7 @@ import pytest
 from cgimg import http_accounts as store, http_generate as adapter, http_managed as managed
 from cgimg import http_managed_usage as usage, http_upstream as upstream
 from cgimg.http_api import ImageEditRequest
-from cgimg.http_image_trace import ImageResultError
+from cgimg.http_capacity import PreSubmissionRejection
 from cgimg.http_leases import LeaseBusy
 from cgimg.http_quota_preflight import preflight_last_image
 from tests.test_http_managed import command, receipt, receive
@@ -30,12 +30,12 @@ def claim(last_remaining, reset):
 
 @pytest.mark.parametrize("cached,fresh,rejection,diagnostic", [
     (2, None, None, None),
-    (1, 0, "known_zero", "image_upstream_quota_exhausted"),
+    (1, 0, "quota_zero", "quota_exhausted"),
     (1, 1, None, None),
     (1, 3, None, None),
-    (1, None, "unknown", "quota_unknown"),
-    (1, 429, "unknown", "upstream_429"),
-    (1, "timeout", "unknown", "upstream_timeout"),
+    (1, None, "quota_stale", "quota_unknown"),
+    (1, 429, "quota_stale", "upstream_429"),
+    (1, "timeout", "quota_stale", "upstream_timeout"),
 ])
 def test_last_image_preflight_precedes_upload_and_submit(clock, monkeypatch, backend, cached, fresh, rejection, diagnostic):
     old_reset = managed.timestamp(clock[0] + 600)
@@ -82,11 +82,11 @@ def test_last_image_preflight_precedes_upload_and_submit(clock, monkeypatch, bac
     probe_calls = [IDENTITY, ACCOUNT, QUOTA] if cached == 1 else []
 
     if rejection:
-        with pytest.raises(ImageResultError if fresh == 0 else managed.UpstreamIssue):
+        with pytest.raises(PreSubmissionRejection, match=rejection):
             adapter.generate_images(payload, work)
         assert calls == probe_calls
         assert not managed.may_have_submitted(work)
-        assert usage.finish(work, "no_image" if fresh == 0 else "worker_failed", require_unsubmitted=True) == "released"
+        assert usage.finish(work, rejection, require_unsubmitted=True) == "released"
         row = receipt()
         event, = row["recent_usage"]
         assert event["charge"] == "unused" and event["diagnostic"]["code"] == diagnostic
@@ -177,7 +177,7 @@ def test_last_image_preflight_respects_the_request_deadline(clock, monkeypatch, 
 
     backend.session.request = request
     backend.session.get = lambda url, **kwargs: backend.session.request("GET", url, **kwargs)
-    with pytest.raises(managed.UpstreamIssue):
+    with pytest.raises(PreSubmissionRejection, match="quota_stale"):
         preflight_last_image(work, backend)
     assert calls == [(IDENTITY, 2.0)]
     assert backend.session.request is request

@@ -9,6 +9,7 @@ import time
 import uuid
 
 from cgimg import http_accounts as store, http_leases as leases, http_managed_usage as usage
+from cgimg.http_image_cooldown import active_until
 from cgimg.http_managed_lease import (can_finish, claim_generation, claim_maintenance, mark_submit,
                                     may_have_submitted, open_work, release, rotate, snapshot)
 from cgimg.http_managed_outcome import (UpstreamIssue, complete_maintenance, complete_validation,
@@ -29,6 +30,8 @@ def _current_receipt(row, rows, now, aliases_to_reasons):
     result = receipt(m)
     if not active_binding(m):
         return result
+    if until := active_until(m, now):
+        result["cooldown_until"] = until
     checked = quota_checked_at(m)
     if checked:
         result["quota_checked_at"] = checked

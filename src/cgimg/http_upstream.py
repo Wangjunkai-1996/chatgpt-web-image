@@ -178,13 +178,22 @@ def outputs(work, request):
     except ImageResultError as exc:
         diag.capture(work, exc, stage="poll" if polled else "stream", code="no_image", terminal_reason=exc.reason)
         raise
+    except ImagePollTimeoutError as exc:
+        last_id = last_id or exc.conversation_id
+        if not success and deadline is not None and not getattr(exc, "task_error", None) and exc.conversation_id:
+            recovered = recover_image_result(work, backend, last_output,
+                                             timed_out_conversation=exc.conversation_id, model=request.model)
+            if recovered is not None:
+                success = True
+                yield recovered
+                return
+        diag.capture(work, exc, stage="poll", code="upstream_timeout", terminal_reason="result_poll_timeout")
+        raise
     except Exception as exc:
         last_id = last_id or str(getattr(exc, "conversation_id", "") or "")
         status = exc.status_code if isinstance(exc, UpstreamHTTPError) else None
         stage = None
-        if isinstance(exc, ImagePollTimeoutError):
-            stage = "poll"
-        elif isinstance(exc, ImageStreamHardTimeoutError):
+        if isinstance(exc, ImageStreamHardTimeoutError):
             stage = "stream"
         diag.capture(work, exc, stage=stage, code=transport_code(exc), status=status)
         raise

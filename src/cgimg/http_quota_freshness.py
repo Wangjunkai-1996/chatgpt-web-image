@@ -1,5 +1,6 @@
 """Quota evidence and maintenance deadlines shared by dispatch and receipts."""
 from cgimg import http_leases as leases
+from cgimg.http_image_cooldown import BLOCK_REASON, active_until
 from cgimg.http_managed_schema import L, M, _epoch, timestamp
 
 LAST_IMAGE_MAX_AGE = 3600
@@ -91,6 +92,8 @@ def quota_block_reason(row, now):
         return "quota_zero"
     if m["state"] == "quota_wait" and not quota_checked_at(m):
         return "quota_unknown"
+    if active_until(m, now):
+        return BLOCK_REASON
     return None
 
 

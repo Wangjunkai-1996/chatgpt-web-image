@@ -202,6 +202,14 @@ def result_error(work):
     return ImageResultError(reason) if reason in RESULT_ERROR_CODES else RuntimeError("Image worker returned no image")
 
 
+def poll_timeout_after_tool(work, diagnostic):
+    fault = _fault(work)
+    evidence = fault.get("upstream")
+    return (diagnostic["stage"] == fault.get("stage") == "poll"
+            and diagnostic["code"] == fault.get("code") == "upstream_timeout"
+            and isinstance(evidence, dict) and evidence.get("tool_invoked") is True)
+
+
 def _name(value):
     return value if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,95}", value) else "unknown"
 

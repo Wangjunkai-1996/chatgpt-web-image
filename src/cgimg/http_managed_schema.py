@@ -121,10 +121,11 @@ def validate_records(accounts):
         if (m["terminal_blocked"] or m["state"] == "removed") and (
                 m["state"] != "removed" or any(field in row for field in CREDENTIAL_FIELDS)):
             raise ValueError
-        for field in ("quota_reset_at", "checked_at", "next_check_at"):
-            if m[field] is not None and not isinstance(m[field], str):
+        for field in ("quota_reset_at", "checked_at", "next_check_at", "image_poll_cooldown_until"):
+            value = m.get(field)
+            if value is not None and not isinstance(value, str):
                 raise ValueError
-            _epoch(m[field])
+            _epoch(value)
         for field in ("web_user_id", "workspace_id", "plan_type"):
             if m[field] is not None and not nonblank(m[field]):
                 raise ValueError

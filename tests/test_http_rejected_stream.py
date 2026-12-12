@@ -8,7 +8,19 @@ from curl_cffi import requests
 import pytest
 
 from cgimg import http_managed as managed
-from cgimg.http_upstream_transport import _error_code, _rejected_submit_json, install_hooks
+from cgimg.http_upstream_transport import _error_code, _explicit_quota_rejection, _rejected_submit_json, install_hooks
+
+
+@pytest.mark.parametrize("payload", [
+    {"error": "quota_exhausted"},
+    {"type": "error", "code": "quota_exhausted"},
+    {"error": {"code": "quota_exhausted"}, "task_id": "synthetic"},
+    {"error": {"code": "quota_exhausted", "accepted": True}},
+    {"error": {"code": "quota_exhausted", "type": "content_policy_error"}},
+    {"error": {"code": "quota_exhausted", "param": "prompt"}},
+])
+def test_ambiguous_envelopes_do_not_prove_quota_rejection(payload):
+    assert not _explicit_quota_rejection(payload)
 
 
 @pytest.mark.parametrize("method,path,status,code,kind,endpoint", [

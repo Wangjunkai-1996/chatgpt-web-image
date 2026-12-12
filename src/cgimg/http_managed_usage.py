@@ -4,6 +4,7 @@ import time
 from uuid import uuid4
 
 from cgimg import http_accounts as store, http_diagnostics as diag, http_leases as leases
+from cgimg import http_image_cooldown as cooldown
 from cgimg.http_image_trace import request_id
 from cgimg.http_managed_schema import L, M, OBSERVATION_CODES, OBSERVATION_STAGES, _epoch, safe_int
 from cgimg.http_quota_freshness import needs_quota_recheck, quota_block_reason, require_quota_recheck
@@ -103,6 +104,7 @@ def settle(m, lease, code=None, *, ended_at=None, work=None, exit_code=None):
         event["cycle_reset_at"] = cycle
         if "usage_slot" in lease:
             event["slot"] = lease["usage_slot"]
+    qualifying_timeout = False
     if code:
         diagnostic, status = diag.failure(lease, code, work, exit_code)
         # Older readers validate the legacy enums and ignore the optional detail.
@@ -123,10 +125,12 @@ def settle(m, lease, code=None, *, ended_at=None, work=None, exit_code=None):
         if event["charge"] == "unknown":
             event.pop("slot", None)
             require_quota_recheck(m, now)
+            qualifying_timeout = diag.poll_timeout_after_tool(work, diagnostic)
     else:
         event["charge"] = "used"
         if "slot" in event:
             _add_success(m, event["slot"])
+    cooldown.record(m, event, now, qualifying_timeout=qualifying_timeout)
     events = m.setdefault("recent_usage", [])
     events.append(event)
     del events[:-HISTORY_LIMIT]
@@ -136,22 +140,24 @@ def settle(m, lease, code=None, *, ended_at=None, work=None, exit_code=None):
     return True
 
 
+def _current_generation(m, lease, work, now):
+    expires = lease.get("expires")
+    # _active treats malformed deadlines as busy; that is not proof of a live attempt.
+    return (type(expires) in (int, float) and now < expires < float("inf")
+            and lease.get("purpose") == "generate" and lease.get("usage_pending") is True
+            and not lease.get("usage_debited") and m["desired_state"] == "active"
+            and not m["terminal_blocked"] and m["accepted_revision"] == work.accepted_revision
+            and m["operation_id"] == work.operation_id)
+
+
 def _auth_rejected_before_submit(m, lease, work):
     issue, observation = lease.get("usage_error"), m.get("observation")
     if not isinstance(issue, dict) or not isinstance(observation, dict):
         return False
-    expires = lease.get("expires")
-    # _active treats malformed deadlines as busy; that is not proof of a live attempt.
-    if type(expires) not in (int, float) or not time.time() < expires < float("inf"):
-        return False
     # The child may have refreshed credentials; its durable observation, rather
     # than the parent's older credential revision, identifies the rejected token.
-    return (lease.get("purpose") == "generate" and lease.get("usage_pending") is True
-            and lease.get("possibly_submitted") is False
-            and not lease.get("usage_debited") and not lease.get("submit_rejected")
-            and m["state"] == "reauth_required" and m["desired_state"] == "active"
-            and not m["terminal_blocked"] and m["accepted_revision"] == work.accepted_revision
-            and m["operation_id"] == work.operation_id
+    return (lease.get("possibly_submitted") is False and not lease.get("submit_rejected")
+            and m["state"] == "reauth_required"
             and issue.get("http_status") == 401 and issue.get("stage") == "generate"
             and issue.get("code") in {"upstream_401", "token_revoked"}
             and observation.get("kind") == "auth_invalid"
@@ -160,6 +166,19 @@ def _auth_rejected_before_submit(m, lease, work):
             and observation.get("credential_revision") == m["credential_revision"]
             and observation.get("checked_at") == m["checked_at"]
             and all(observation.get(key) == issue.get(key) for key in ("http_status", "stage", "code")))
+
+
+def _quota_rejected_after_submit(m, lease, work):
+    issue, observation = lease.get("usage_error"), m.get("observation")
+    return (lease.get("possibly_submitted") is True and lease.get("submit_rejected") is True
+            and m["state"] == "quota_wait"
+            and issue == {"stage": "generate", "http_status": 429, "code": "quota_exhausted"}
+            and isinstance(observation, dict) and observation["kind"] == "rate_limit"
+            and observation["source_endpoint"] == "web_generation"
+            and observation["managed_revision"] == work.active_revision
+            and observation["credential_revision"] == m["credential_revision"]
+            and observation["checked_at"] == m["checked_at"]
+            and all(observation.get(key) == value for key, value in issue.items()))
 
 
 def finish(work, code=None, *, exit_code=None, require_unsubmitted=False):
@@ -175,13 +194,17 @@ def finish(work, code=None, *, exit_code=None, require_unsubmitted=False):
                 # A stop raced with stdout validation. Its revocation already finalized this attempt.
                 raise RuntimeError("Managed worker lease was revoked")
             return "revoked"
-        live = leases._active(row, time.time())
+        now = time.time()
+        live = leases._active(row, now)
         if code is None and not live:
             raise RuntimeError("Managed worker lease expired")
-        unsubmitted = live and not lease["possibly_submitted"]
-        auth_rejected = (code == "worker_failed" and type(exit_code) is int and exit_code == 1
-                         and live and _auth_rejected_before_submit(row[M], lease, work))
-        settle(row[M], lease, code, work=work, exit_code=exit_code)
+        m = row[M]
+        current = _current_generation(m, lease, work, now)
+        unsubmitted = current and lease.get("possibly_submitted") is False and not lease.get("submit_rejected")
+        failed_worker = current and code == "worker_failed" and type(exit_code) is int and exit_code == 1
+        auth_rejected = failed_worker and _auth_rejected_before_submit(m, lease, work)
+        quota_rejected = failed_worker and _quota_rejected_after_submit(m, lease, work)
+        settle(m, lease, code, ended_at=now, work=work, exit_code=exit_code)
         # A failed child can exit normally with an empty or malformed response
         # after submission. Only the durable submission flag survives restart.
         if (code is None or lease.get("submit_rejected") or lease.get("usage_debited")
@@ -192,6 +215,8 @@ def finish(work, code=None, *, exit_code=None, require_unsubmitted=False):
         store._save_all(rows)
         if auth_rejected:
             return "auth_rejected"
+        if quota_rejected:
+            return "quota_rejected"
         if require_unsubmitted and not unsubmitted:
             return "unconfirmed"
         return "retained" if L in row else "released"

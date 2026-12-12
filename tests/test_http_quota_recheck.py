@@ -250,7 +250,7 @@ def test_explicit_submit_rejection_keeps_retry_time_without_retaining_lease(cloc
     managed.mark_submit(work)
     issue = upstream.classify(429, {"error": {"code": "quota_exhausted"}}, "generate", "web_generation", "120")
     managed.record_issue(work, issue, rejected_submit=True)
-    assert usage.finish(work, "worker_failed", exit_code=1) == "released"
+    assert usage.finish(work, "worker_failed", exit_code=1) == "quota_rejected"
     row = receipt()
     event, = row["recent_usage"]
     assert (event["charge"], event["code"], row["dispatch_block_reason"]) == (
@@ -260,6 +260,48 @@ def test_explicit_submit_rejection_keeps_retry_time_without_retaining_lease(cloc
     assert managed.claim_maintenance() is None
     clock[0] += 120
     assert managed.claim_maintenance() is not None
+
+
+@pytest.mark.parametrize("structured", [False, True])
+def test_dispatch_reselects_only_after_confirmed_quota_rejection(clock, monkeypatch, structured):
+    from cgimg import http_dispatch
+    from cgimg.http_api import ImageRequest
+    from tests.test_http_dispatch import accounts
+
+    _, account_id = ready()
+    work = managed.claim_generation(account_id, 1800)
+    calls = []
+
+    def communicate(*_args, **_kwargs):
+        managed.mark_submit(work)
+        body = {"error": {"code": "quota_exhausted"}} if structured else {}
+        issue = upstream.classify(429, body, "generate", "web_generation")
+        managed.record_issue(work, issue, rejected_submit=structured)
+        return "", ""
+
+    worker = SimpleNamespace(returncode=1, communicate=communicate)
+    monkeypatch.setattr(http_dispatch.subprocess, "Popen", lambda *_a, **_kw: worker)
+
+    def run(identifier, payload):
+        calls.append(identifier)
+        if identifier == "0":
+            return http_dispatch.run_managed(work, payload)
+        return [{"b64_json": "replacement"}]
+
+    dispatcher = http_dispatch.Dispatcher(1, run, lambda: accounts(2))
+    payload = ImageRequest(prompt="Draw a tree")
+    try:
+        if structured:
+            assert dispatcher.generate(payload) == [{"b64_json": "replacement"}]
+            assert calls == ["0", "1"]
+        else:
+            with pytest.raises(RuntimeError, match="No image worker succeeded"):
+                dispatcher.generate(payload)
+            assert calls == ["0"]
+    finally:
+        dispatcher.close()
+    event, = receipt()["recent_usage"]
+    assert event["charge"] == ("unused" if structured else "unknown")
 
 
 @pytest.mark.parametrize("retry_after", [60, 180])
@@ -397,7 +439,8 @@ def test_generation_retry_after_survives_management_replacement(clock, replace_b
         assert receive(replacement)[1]["state"] == "draining"
     issue = upstream.classify(429, {"error": {"code": "quota_exhausted"}}, "generate", "web_generation", "120")
     managed.record_issue(work, issue, rejected_submit=True)
-    assert usage.finish(work, "worker_failed", exit_code=1) == "released"
+    assert usage.finish(work, "worker_failed", exit_code=1) == (
+        "released" if replace_before_rejection else "quota_rejected")
     if not replace_before_rejection:
         receive(replacement)
     row = receipt()
@@ -407,6 +450,70 @@ def test_generation_retry_after_survives_management_replacement(clock, replace_b
     clock[0] += 120
     validation = managed.claim_maintenance()
     assert validation.purpose == "validate" and validation.operation_id == replacement["operation_id"]
+
+
+def test_poll_cooldown_survives_recheck_and_only_a_delivered_trial_clears_it(clock):
+    from cgimg import http_diagnostics as diag
+    from cgimg.http_leases import claim_account, release_account
+
+    _, account_id = ready()
+
+    def fail(stage, tool_invoked, *, expect_cooldown=False):
+        work = managed.claim_generation(account_id, 30)
+        managed.mark_submit(work)
+        work.upstream_evidence = {"tool_invoked": tool_invoked}
+        diag.capture(work, None, stage=stage, code="upstream_timeout")
+        assert usage.finish(work, "worker_failed", exit_code=1) == "retained"
+        row = receipt()
+        assert row["recent_usage"][-1]["charge"] == "unknown"
+        if expect_cooldown:
+            assert row["state"] == "quota_wait" and row["quota_remaining"] is None
+            assert row["dispatch_block_reason"] == "quota_unknown"
+            assert usage._epoch(row["cooldown_until"]) > clock[0]
+        clock[0] += 31
+        check = managed.claim_maintenance()
+        managed.complete_maintenance(check, PROOF)
+        managed.release(check)
+
+    fail("download", True)
+    fail("poll", False)
+    fail("poll", True)
+    assert "cooldown_until" not in receipt()
+    fail("poll", True, expect_cooldown=True)
+    row = receipt()
+    assert row["dispatch_block_reason"] == "image_poll_cooldown"
+    assert row["state"] == "ready" and row["quota_remaining"] == 3
+    with store._locked():
+        rows = store._read_all()
+        rows.append({store.ID_FIELD: "old-alias", "user_id": "web-user", "access_token": "old-access"})
+        store._save_all(rows)
+    assert store.load_dispatch_accounts() == []
+    with pytest.raises(LeaseBusy):
+        managed.claim_generation(account_id, 30)
+    with pytest.raises(LeaseBusy):
+        claim_account("old-alias", 30)
+
+    clock[0] = usage._epoch(row["cooldown_until"])
+    assert [a[store.ID_FIELD] for a in store.load_dispatch_accounts()] == [account_id]
+    with pytest.raises(LeaseBusy):
+        claim_account("old-alias", 30)
+    fail("poll", True, expect_cooldown=True)
+    retrial = receipt()
+    assert retrial["dispatch_block_reason"] == "image_poll_cooldown"
+    assert usage._epoch(retrial["cooldown_until"]) > clock[0]
+    clock[0] = usage._epoch(retrial["cooldown_until"])
+    trial = managed.claim_generation(account_id, 30)
+    assert receipt()["dispatch_block_reason"] == "generation_lease"
+    with pytest.raises(LeaseBusy):
+        managed.claim_generation(account_id, 30)
+    managed.mark_submit(trial)
+    managed.generated(trial)
+    assert usage.finish(trial) == "released"
+    assert "cooldown_until" not in receipt()
+    assert receipt()["recent_usage"][-1]["outcome"] == "success"
+    release_account("old-alias", claim_account("old-alias", 30))
+    fail("poll", True)
+    assert "cooldown_until" not in receipt()
 
 
 def test_receipt_and_claim_share_an_active_legacy_alias(clock):

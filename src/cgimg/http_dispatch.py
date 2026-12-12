@@ -24,7 +24,20 @@ from cgimg.super_resolution import SuperResolutionError, inference_threads
 _processes = {}
 _process_lock = threading.Lock()
 _QUOTA_REJECTIONS = {"quota_zero", "quota_stale"}
+_CONFIRMED_QUOTA_REJECTIONS = {"quota_zero", "quota_exhausted"}
 _MAX_RESELECTION_ROUNDS = 3
+_BUSY_ALTERNATIVES = {"active_worker", "alias_conflict", "generation_lease", "other_lease",
+                      "maintenance_lease", "pending_generation_lease", "retained_generation_lease"}
+
+
+def _quota_reselection_exhausted(rejections, capacity_error=None):
+    if not rejections or rejections.keys() - _CONFIRMED_QUOTA_REJECTIONS:
+        return False
+    if capacity_error is None or isinstance(capacity_error, NoAccountsConfigured):
+        return True
+    return (isinstance(capacity_error, CapacityError)
+            and capacity_error.snapshot["reason"] == "no_eligible_accounts"
+            and not (_BUSY_ALTERNATIVES & capacity_error.snapshot.get("excluded_rows", {}).keys()))
 
 
 def remaining_time(payload):
@@ -99,6 +112,10 @@ def _run_managed(work, payload, timeout, channel_args):
                 raise SuperResolutionError("Local AI upscaling failed")
             elif exit_code == 1 and stdout.strip() in _QUOTA_REJECTIONS:
                 failure = stdout.strip()
+            elif exit_code == 1:
+                result_error = diag.result_error(work)
+                if isinstance(result_error, ImageResultError) and result_error.reason == "result_poll_timeout":
+                    raise result_error
             raise RuntimeError("Managed worker failed")
         if work.purpose != "generate":
             return None
@@ -135,6 +152,8 @@ def _run_managed(work, payload, timeout, channel_args):
                 raise PreSubmissionRejection(failure) from None
             if work.image_lease == "auth_rejected":
                 raise PreSubmissionRejection("auth_invalid") from None
+            if work.image_lease == "quota_rejected":
+                raise PreSubmissionRejection("quota_exhausted") from None
         elif failure not in {"worker_timeout", "worker_interrupted"}:
             http_managed.release(work)
 
@@ -339,6 +358,8 @@ class Dispatcher:
                     if rejection_counts["auth_invalid"] and isinstance(
                             exc, (CapacityError, NoAccountsConfigured, RequestDeadlineExceeded)):
                         raise AuthenticationUnavailable("No replacement for an unauthenticated account") from None
+                    if _quota_reselection_exhausted(rejection_counts, exc):
+                        raise ImageResultError("upstream_quota_exhausted") from None
                     raise
                 futures, submit_error = self._submit_batch(reservations, payload)
                 other_failure = submit_error is not None
@@ -392,6 +413,8 @@ class Dispatcher:
                             return data
                         if rejection_counts["auth_invalid"]:
                             raise AuthenticationUnavailable("Account authentication reselection exhausted")
+                        if _quota_reselection_exhausted(rejection_counts):
+                            raise ImageResultError("upstream_quota_exhausted")
                         raise CapacityError("Account eligibility changed.", reason="eligibility_changed")
                     retry_rounds += 1
                     retry_limit = rejected

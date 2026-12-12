@@ -110,12 +110,14 @@ class DispatchPool:
 
 def load_dispatch_pool(*, assign_ids=True):
     """Read configured and eligible accounts from the same local snapshot."""
+    from cgimg.http_image_cooldown import BLOCK_REASON, managed_trial_aliases
     from cgimg.http_managed_usage import quota_block_reason
 
     # The read-only probe can use the atomic file snapshot without touching the lock file.
     with (_locked() if assign_ids else nullcontext(0.0)) as lock_wait_ms:
         accounts = _read_all(migrate=False)
         now = time.time()
+        trial_aliases = managed_trial_aliases(accounts)
         ready, seen, excluded = [], set(), Counter()
         configured, changed = 0, False
         for account in accounts:
@@ -131,6 +133,9 @@ def load_dispatch_pool(*, assign_ids=True):
                     continue
             elif token:
                 configured += 1
+                if trial_aliases and account_aliases(account) & trial_aliases:
+                    excluded[BLOCK_REASON] += 1
+                    continue
             if not token:
                 excluded["missing_token"] += 1
                 continue

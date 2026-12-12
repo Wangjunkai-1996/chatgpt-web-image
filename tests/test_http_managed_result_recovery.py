@@ -11,6 +11,7 @@ import pytest
 from cgimg import http_diagnostics as diag, http_generate as adapter, http_image_recovery
 from cgimg import http_managed as managed, http_managed_usage as usage, http_upstream as upstream
 from cgimg.http_api import ImageRequest
+from cgimg.http_image_trace import ImageResultError
 from services import openai_backend_api as vendor
 from services.config import config
 from tests.test_http_web_models import PREPARE, SUBMIT, Response, backend, generation_work, image_result
@@ -20,16 +21,18 @@ RESULT_PATH = "/backend-api/conversation/this-submission"
 
 
 @pytest.mark.parametrize("case", [
-    "late_image", "late_download", "never_ready", "already_polled", "no_id", "nested_untrusted_id", "conflicting_ids",
+    "late_image", "late_download", "never_ready", "already_polled", "polled_late_image", "polled_missing_file",
+    "no_id", "nested_untrusted_id", "conflicting_ids",
     "plain_chat", "missing_done", "reset", "stream_block", "poll_block", "revoked", "expired",
     "explicit_refusal", "error_envelope", "wrapped_error",
     "local_desktop", "local_project", "local_script",
 ])
 def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, monkeypatch, caplog, backend, case):
-    succeeds = case in {"late_image", "late_download"}
+    after_poll = case in {"already_polled", "polled_late_image", "polled_missing_file"}
+    succeeds = case in {"late_image", "late_download", "polled_late_image"}
     work = generation_work(tmp_path, monkeypatch)
     now = [time.monotonic()]
-    work.deadline = now[0] + (10 if case == "already_polled" else 3)
+    work.deadline = now[0] + (10 if after_poll else 3)
 
     def sleep(seconds):
         now[0] += seconds
@@ -49,7 +52,7 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
     monkeypatch.setattr(upstream, "_new_backend", lambda _, lease: upstream.install_hooks(backend, lease))
     monkeypatch.setattr(adapter.conversation, "_get_detailed_error_from_tasks", lambda *a, **kw: "")
     def tasks(**kwargs):
-        assert case == "already_polled", "Recovery must read only the submitted conversation"
+        assert after_poll, "Recovery must read only the submitted conversation"
         return []
 
     backend._query_backend_tasks = tasks
@@ -61,7 +64,7 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
 
     def stream():
         metadata = {"tool_invoked": case != "plain_chat"}
-        if case == "already_polled":
+        if after_poll:
             metadata["turn_use_case"] = "image gen"
         event = {"type": "server_ste_metadata", "metadata": metadata}
         if case == "nested_untrusted_id":
@@ -83,6 +86,7 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
             "explicit_refusal": "Blocked by content policy.",
             "late_image": "I'll generate the image so you can save it to your desktop.",
             "already_polled": "Please upload the project files.",
+            "polled_late_image": "Please upload the project files.",
             "local_desktop": "另外，当前无法直接操作你电脑的桌面文件夹；我可以生成成品图片并提供文件。",
             "local_project": "请把项目文件发到这里，最好连同前几版的参数记录一起上传。",
             "local_script": "Please upload your script before I can render the changes.",
@@ -118,7 +122,8 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
             mapping["reply"] = {"id": "reply", "parent": user_id, "message": {
                 "id": "reply", "author": {"role": "assistant"}, "metadata": {"moderation_response": {"blocked": True}},
             }}
-        if case == "late_download" or (case == "late_image" and len(reads) == 2):
+        if (case == "late_download" or (case == "late_image" and len(reads) == 2)
+                or (case in {"polled_late_image", "polled_missing_file"} and len(reads) == 5)):
             document["current_node"] = "output"
             mapping["output"] = {"id": "output", "parent": user_id, "message": {
                 "id": "output", "author": {"role": "tool", "name": "image_gen.text2im"},
@@ -132,7 +137,7 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
     backend.session.request = request
     backend.session.get = lambda url, **kw: backend.session.request("GET", url, **kw)
     def attachment_url(conversation, attachment):
-        if case == "late_download" and len(reads) == 1:
+        if case == "polled_missing_file" or (case == "late_download" and len(reads) == 1):
             return ""
         return f"https://example.test/{conversation}/{attachment}"
 
@@ -144,7 +149,8 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
 
     backend.download_image_bytes = download
     errors = {"stream_block": vendor.ImageContentPolicyError, "poll_block": vendor.ImageContentPolicyError,
-              "revoked": managed.UpstreamIssue, "reset": IncompleteRead, "already_polled": vendor.ImagePollTimeoutError}
+              "revoked": managed.UpstreamIssue, "reset": IncompleteRead, "already_polled": vendor.ImagePollTimeoutError,
+              "polled_missing_file": ImageResultError}
     payload = ImageRequest(prompt="Draw a red square")
     parent = SimpleNamespace(purpose="generate", image_route="generation", image_format="png",
                              image_upscale="auto", image_outcome="success" if succeeds else "failure")
@@ -169,17 +175,23 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
             assert diag.result_error(parent).reason == "local_file_required"
             work.diagnostic_child = False
             usage.finish(work, "no_image", exit_code=0)
+        if case == "already_polled":
+            assert diag.result_error(parent).reason == "result_poll_timeout"
+        if case == "polled_missing_file":
+            assert diag.result_error(parent).reason == "image_result_missing"
     assert [call for call in calls if call[0] == "POST"] == [("POST", PREPARE), ("POST", SUBMIT)]
-    if succeeds or case == "poll_block":
+    if after_poll:
+        assert len(reads) == 5  # The vendor window and one final GET of the same submission.
+    elif succeeds or case == "poll_block":
         assert len(reads) == (2 if succeeds else 1)
-    elif case == "already_polled":
-        assert len(reads) == 4  # Only the original four-second vendor poll.
     elif case != "never_ready":
         assert not reads
     timing, = [json.loads(r.getMessage()) for r in caplog.records
                if r.name == "uvicorn.error" and '"event":"image_worker_timing"' in r.getMessage()]
     timings = timing["timing_ms"]
-    if succeeds:
+    if after_poll:
+        assert 0 <= timings["result_recovery"] <= 3000
+    elif succeeds:
         assert timings["result_recovery"] == 1000
     elif case == "never_ready":
         assert 0 < timings["result_recovery"] <= 3000
@@ -192,6 +204,9 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
     row = managed.query("model-test", 1)["row"]
     event, = row["recent_usage"]
     assert event["charge"] == ("used" if succeeds else "unknown")
+    if case == "polled_missing_file":
+        assert event["diagnostic"]["stage"] == "download"
+        assert "image_poll_timeout" not in event
     if case.startswith("local_"):
         assert event["code"] == "no_image"
         assert event["diagnostic"]["code"] == "image_local_file_required"

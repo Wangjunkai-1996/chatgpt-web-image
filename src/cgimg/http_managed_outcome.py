@@ -163,8 +163,12 @@ def record_issue(work, issue, *, generation_evidence=True, rejected_submit=False
                 m["usage_balance_uncertain"] = True
                 usage.advance(m)
         if rejected_submit:
-            if (work.purpose == "generate" and lease["possibly_submitted"] and not lease.get("usage_debited")
-                    and (issue.endpoint, issue.status, issue.code) == ("web_generation", 429, "quota_exhausted")):
+            expires = lease.get("expires")
+            if (work.purpose == "generate" and lease["possibly_submitted"] is True
+                    and lease.get("usage_pending") is True and not lease.get("usage_debited")
+                    and type(expires) in (int, float) and time.time() < expires < float("inf")
+                    and (issue.stage, issue.endpoint, issue.status, issue.code)
+                    == ("generate", "web_generation", 429, "quota_exhausted")):
                 lease["submit_rejected"] = True
                 # Let the rate-limit branch below keep the actual backoff.
                 m["usage_balance_uncertain"] = True

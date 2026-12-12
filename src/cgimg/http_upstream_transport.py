@@ -77,6 +77,16 @@ def _error_code(payload):
     return None
 
 
+def _explicit_quota_rejection(payload):
+    if payload.keys() != {"error"} or not isinstance(error := payload["error"], dict):
+        return False
+    return (error.keys() <= {"code", "type", "message", "param"}
+            and error.get("code") == "quota_exhausted"
+            and ("type" not in error or error["type"] in ("quota_exhausted", "rate_limit_error"))
+            and ("message" not in error or isinstance(error["message"], str))
+            and error.get("param") is None)
+
+
 def _retry_after_seconds(value):
     try:
         result = int(value)
@@ -282,7 +292,7 @@ def install_hooks(backend, work):
             if issue:
                 if submit and status == 429:
                     try:
-                        report(issue, rejected_submit=issue.code == "quota_exhausted")
+                        report(issue, rejected_submit=_explicit_quota_rejection(payload))
                     finally:
                         if kwargs.get("stream"):
                             _close_rejected_stream(response)

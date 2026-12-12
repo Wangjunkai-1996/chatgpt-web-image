@@ -1,4 +1,5 @@
-"""One preflight denial completes one client request even when two accounts are available."""
+"""One client request can replace an account rejected during its last-image check."""
+import base64
 from contextlib import redirect_stdout
 from io import StringIO
 import sys
@@ -9,15 +10,17 @@ from fastapi.testclient import TestClient
 
 from cgimg import http_accounts as store, http_dispatch, http_managed as managed, http_upstream as upstream, http_worker
 from cgimg.http_api import create_app
+from cgimg.http_capacity import PreSubmissionRejection
 from tests.test_http_managed import command
-from tests.test_http_web_models import backend
+from tests.test_http_web_models import Response, SUBMIT, backend, image_result
 
 
-@pytest.mark.parametrize("balance,public_code", [
-    (0, "image_upstream_quota_exhausted"),
-    (None, "image_generation_failed"),
+@pytest.mark.parametrize("balance,fallback,status,public_code", [
+    (0, False, 502, "image_upstream_quota_exhausted"),
+    (None, False, 429, "server_busy"),
+    (0, True, 200, None),
 ])
-def test_preflight_stops_one_request_before_submission(tmp_path, monkeypatch, backend, balance, public_code):
+def test_preflight_reselection(tmp_path, monkeypatch, backend, balance, fallback, status, public_code):
     monkeypatch.setenv("CGIMG_HTTP_ACCOUNT_DIR", str(tmp_path))
     for number in (1, 2):
         payload = command()
@@ -29,6 +32,9 @@ def test_preflight_stops_one_request_before_submission(tmp_path, monkeypatch, ba
         managed.complete_validation(work, upstream.Proof(f"user-{number}", email, f"workspace-{number}", 1, None))
     attempts = []
     quota_checks = []
+    submissions = []
+    encoded = image_result().data[0]["b64_json"]
+    original_stream = backend._stream_picture_conversation
 
     def fixture_backend(_, work):
         _, row = managed.snapshot(work)
@@ -36,10 +42,22 @@ def test_preflight_stops_one_request_before_submission(tmp_path, monkeypatch, ba
         backend._get_default_account = lambda: {"account_id": row["workspace_id"], "plan_type": "free"}
         def quota():
             quota_checks.append(work.account_id)
-            return {"limits_progress": [{"feature_name": "image_gen", "remaining": balance}]}
+            remaining = 2 if fallback and row["web_user_id"] == "user-2" else balance
+            return {"limits_progress": [{"feature_name": "image_gen", "remaining": remaining}]}
         backend._get_conversation_init = quota
-        backend.session.request = lambda *a, **k: pytest.fail("unexpected generation or upload")
-        return backend
+        backend._stream_picture_conversation = original_stream
+        def request(method, url, **kwargs):
+            assert row["web_user_id"] == "user-2" and fallback
+            response = Response()
+            if url.endswith(SUBMIT):
+                assert method == "POST"
+                submissions.append(work.account_id)
+                response.iter_lines = lambda: iter([b'data: {"conversation_id":"synthetic"}', b"data: [DONE]"])
+            return response
+        backend.session.request = request
+        backend.resolve_conversation_image_urls = lambda *a, **kw: ["https://example.test/fixture.png"]
+        backend.download_image_bytes = lambda *_: [base64.b64decode(encoded)]
+        return upstream.install_hooks(backend, work)
 
     monkeypatch.setattr(upstream, "_new_backend", fixture_backend)
 
@@ -56,7 +74,8 @@ def test_preflight_stops_one_request_before_submission(tmp_path, monkeypatch, ba
             try:
                 with patch.object(sys, "stdin", StringIO(encoded)), redirect_stdout(out):
                     http_worker._generate(self.work)
-            except managed.UpstreamIssue:
+            except PreSubmissionRejection as exc:
+                print(exc.reason, file=out)
                 self.returncode = 1
             else:
                 self.returncode = 0
@@ -74,9 +93,15 @@ def test_preflight_stops_one_request_before_submission(tmp_path, monkeypatch, ba
                                    json={"prompt": "Synthetic test", "n": 1})
     finally:
         dispatcher.close()
-    assert response.status_code == 502 and response.json()["error"]["code"] == public_code
-    assert len(attempts) == 1 and attempts == quota_checks
+    assert response.status_code == status
+    if fallback:
+        assert response.json()["data"][0]["b64_json"] == encoded
+    else:
+        assert response.json()["error"]["code"] == public_code
+    assert len(attempts) == 2 and attempts == quota_checks
+    assert submissions == (attempts[1:] if fallback else [])
     histories = [managed.query("quota-test", number)["row"]["recent_usage"] for number in (1, 2)]
-    event, = [event for history in histories for event in history]
-    assert event["charge"] == "unused" and event["stage"] == "quota"
-    assert event["diagnostic"]["code"] == (public_code if balance == 0 else "quota_unknown")
+    assert [history[0]["charge"] for history in histories] == ["unused", "used" if fallback else "unused"]
+    event, = histories[0]
+    assert event["stage"] == "quota"
+    assert event["diagnostic"]["code"] == ("quota_exhausted" if balance == 0 else "quota_unknown")

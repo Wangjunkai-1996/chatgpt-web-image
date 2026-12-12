@@ -4,7 +4,7 @@ import time
 from cgimg import http_diagnostics as diag
 from cgimg.http_account_proof import parse_proof, validate_account, validate_identity
 from cgimg.http_accounts import StoreUnavailable
-from cgimg.http_image_trace import ImageResultError
+from cgimg.http_capacity import PreSubmissionRejection
 from cgimg.http_leases import LeaseBusy
 from cgimg.http_managed_lease import last_image_identity
 from cgimg.http_managed_outcome import UpstreamIssue, complete_generation_preflight, record_issue
@@ -54,11 +54,12 @@ def preflight_last_image(work, backend):
                 "upstream_timeout" if isinstance(exc, TimeoutError) else "quota_unknown")
             diag.capture(work, exc, stage=issue.stage, code=issue.code, status=issue.status)
             record_issue(work, issue)
-        raise issue from None
+        if issue.kind in {"rate_limit", "transient", "integration_error"}:
+            raise PreSubmissionRejection("quota_stale") from None
+        raise
     finally:
         del work.quota_preflight_issue
         backend.session.request = request
     if proof.remaining == 0:
-        error = ImageResultError("upstream_quota_exhausted")
-        diag.capture(work, error, stage="quota", code="no_image", terminal_reason=error.reason)
-        raise error
+        diag.capture(work, None, stage="quota", code="quota_exhausted")
+        raise PreSubmissionRejection("quota_zero")
