@@ -103,7 +103,7 @@ def perform_maintenance(work):
 def outputs(work, request):
     from services.protocol import conversation
     from services.config import config
-    from services.openai_backend_api import ImagePollTimeoutError, ImageStreamHardTimeoutError
+    from services.openai_backend_api import ImageContentPolicyError, ImagePollTimeoutError, ImageStreamHardTimeoutError
     token = refresh_if_due(work)
     diag.enter(work, "prepare")
     backend = _new_backend(token, work)
@@ -127,9 +127,11 @@ def outputs(work, request):
         try:
             return poll(conversation_id, timeout_secs, *args, **kwargs)
         except ImageResultError as exc:
-            # The vendor may catch failures in its text fallback. Suppress its
-            # remaining polls and report the original typed result after it returns.
+            # Preserve the terminal result even if the text fallback catches it.
             terminal_result = exc
+            if exc.reason == "content_policy_violation":
+                # The vendor only stops retrying for its own terminal types.
+                raise ImageContentPolicyError("Image request blocked by upstream moderation.", conversation_id) from exc
             return [], []
         finally:
             polled_conversation = None
@@ -182,6 +184,11 @@ def outputs(work, request):
                 if recovered is not None:
                     success = True
                     yield recovered
+        except ImageContentPolicyError as exc:
+            if terminal_result is None or terminal_result.reason != "content_policy_violation":
+                raise
+            last_id = last_id or exc.conversation_id
+            raise terminal_result from None
         except ImagePollTimeoutError as exc:
             last_id = last_id or exc.conversation_id
             if not success and deadline is not None and not getattr(exc, "task_error", None) and exc.conversation_id:

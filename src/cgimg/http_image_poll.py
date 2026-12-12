@@ -23,6 +23,9 @@ _DIRECT_REFUSAL = re.compile(
     r"(?:帮助(?:你)?(?:生成|创建|制作)?|为你(?:生成|创建|制作)|生成|创建|满足|协助)"
     r"(?:这|那|该|此)(?:个|项|张|种|类|样的)?(?:请求|内容|图像|图片)", re.IGNORECASE,
 )
+_IMAGE_POLICY_NOTICE_ZH = (
+    "非常抱歉，生成的图片可能违反了我们的内容政策。如果你认为此判断有误，请重试或修改提示语。"
+)
 
 
 def is_policy_refusal(text):
@@ -159,6 +162,20 @@ def poll_turn_error(document, conversation_id, message_id, *, check_quota=True):
 
 
 def _turn_error(document, nodes, message_id, *, check_quota=True):
+    from services.protocol.conversation import is_visible_assistant_message
+
+    # This upstream notice has no moderation code. Require the final visible
+    # error on the submitted turn and rule out echoing the user's own text.
+    reply = nodes[document["current_node"]]["message"]
+    metadata = reply.get("metadata")
+    if (reply.get("status") == "finished_successfully" and reply.get("end_turn") is not False
+            and isinstance(metadata, dict) and metadata.get("is_error") is True
+            and is_visible_assistant_message(reply)):
+        notice = "".join(_reply_parts(reply, (None, "text", "multimodal_text"))).strip()
+        prompt = "".join(_reply_parts(nodes[message_id]["message"], (None, "text", "multimodal_text")))
+        if notice == _IMAGE_POLICY_NOTICE_ZH and notice not in prompt:
+            raise ImageResultError("content_policy_violation")
+
     refusal = poll_policy_error({"mapping": nodes}, exact_turn=True)
     if not refusal and check_quota and _image_quota_denied(document, nodes, message_id):
         raise ImageResultError("upstream_quota_exhausted")

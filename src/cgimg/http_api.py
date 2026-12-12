@@ -31,6 +31,7 @@ from cgimg.super_resolution import SuperResolutionError
 _IMAGE_FAILURE = "Image generation failed before an image was returned. The upstream result is unknown."
 _IMAGE_ROUTES = {"/v1/images/generations": "generate", "/v1/images/edits": "edit"}
 _IMAGE_RESULT_MESSAGES = {
+    "content_policy_violation": "The image request was blocked by upstream content policy.",
     "local_file_required": "The upstream needs a local file or project to fulfill the prompt. "
     "Describe the image directly, upload a reference image through /v1/images/edits, "
     "or run the local project and save its output on your device.",
@@ -249,6 +250,8 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
             raise failure(503, "upscale_failed", "Local AI upscaling failed. Check the gateway model and runtime.") from None
         except ImageResultError as exc:
             detail = {"code": RESULT_ERROR_CODES[exc.reason], "message": _IMAGE_RESULT_MESSAGES[exc.reason]}
+            if exc.reason == "content_policy_violation":
+                raise HTTPException(400, detail) from None
             if exc.reason == "local_file_required":
                 raise HTTPException(422, {**detail, "param": "prompt"}) from None
             raise HTTPException(502, detail) from None

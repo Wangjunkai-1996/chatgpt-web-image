@@ -7,6 +7,7 @@ REQUEST_ID_ENV = "CGIMG_SUB2API_REQUEST_ID"
 WORKER_DEADLINE_ENV = "CGIMG_WORKER_DEADLINE"
 _UUID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}", re.I | re.ASCII)
 RESULT_ERROR_CODES = {
+    "content_policy_violation": "content_policy_violation",
     "local_file_required": "image_local_file_required",
     "text_only_response": "image_text_only",
     "image_result_missing": "image_result_missing",

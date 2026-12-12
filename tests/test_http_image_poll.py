@@ -23,6 +23,7 @@ PROGRESS_TEXT = {
     "conditional": "If a request is blocked by content policy, a notice appears.",
     "quotation": 'Add the caption "Blocked by content policy." to the pamphlet.',
 }
+POLICY_NOTICE_ZH = "非常抱歉，生成的图片可能违反了我们的内容政策。如果你认为此判断有误，请重试或修改提示语。"
 
 
 @pytest.mark.parametrize("outcome", [
@@ -31,11 +32,16 @@ PROGRESS_TEXT = {
     "sse_blocked", "timeout",
     "busy", "busy_finished", "busy_timeout", "busy_and_refused", "mixed_text", "busy_error",
     "direct_refusal", "structured_block", "edit_rewritten", "intermediate_error", "busy_partial", *PROGRESS_TEXT,
+    "policy_zh", "policy_zh_fallback", "policy_zh_unmarked", "policy_zh_in_progress",
+    "policy_zh_quoted", "policy_zh_other_branch",
 ])
 def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_path, backend, outcome):
     from services import openai_backend_api as vendor
 
+    confirmed_policy = outcome in {"policy_zh", "policy_zh_fallback"}
     prompt = "Draw an insurance policy booklet"
+    if outcome == "policy_zh_quoted":
+        prompt += f' with the text "{POLICY_NOTICE_ZH}"'
     work = generation_work(tmp_path, monkeypatch)
     encoded = image_result().data[0]["b64_json"]
     monkeypatch.setattr(upstream, "_new_backend", lambda _, lease: upstream.install_hooks(backend, lease))
@@ -56,6 +62,11 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
 
     clock = SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[0], sleep=advance)
     monkeypatch.setattr(vendor, "time", clock)
+    if confirmed_policy:
+        monkeypatch.setattr(adapter.conversation, "time", clock)
+        monkeypatch.setitem(config.data, "image_poll_initial_wait_secs", 10)
+    if outcome == "policy_zh_fallback":
+        backend.resolve_conversation_image_urls = lambda *_a, **_kw: []
     if outcome == "late_tool_error":
         work.deadline = 10.0
         monkeypatch.setattr(upstream, "time", clock)
@@ -88,14 +99,24 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
     if outcome == "structured_block":
         refusal["content"]["parts"] = []
         refusal["metadata"] = {"error": {"code": "content_policy_violation"}}
+    if outcome.startswith("policy_zh"):
+        refusal.update(
+            recipient="all", channel="final", end_turn=True,
+            status="in_progress" if outcome == "policy_zh_in_progress" else "finished_successfully",
+            metadata={"is_error": outcome != "policy_zh_unmarked"},
+            content={"content_type": "text", "parts": [POLICY_NOTICE_ZH]},
+        )
     final = {"author": {"role": "tool"}, "content": {"parts": [
         {"asset_pointer": "sediment://completed-image"}]}}
     polls = []
+    poll_times = []
 
     def poll(conversation_id):
         polls.append(conversation_id)
+        poll_times.append(now[0])
         user_id = work.submitted_message_id
-        mapping = {user_id: {"message": {"author": {"role": "user"}}}}
+        mapping = {user_id: {"message": {"author": {"role": "user"},
+                                         "content": {"content_type": "text", "parts": [prompt]}}}}
         parent = user_id
 
         def append(node, message):
@@ -110,6 +131,11 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
             append("failed", {"author": {"role": "tool"}, "status": "failed"})
         if outcome in {"refused", "busy_and_refused", "direct_refusal", "structured_block"}:
             append("answer", refusal)
+        elif outcome.startswith("policy_zh") and len(polls) == 1:
+            if outcome == "policy_zh_other_branch":
+                mapping["answer"] = {"parent": user_id, "message": refusal}
+            else:
+                append("answer", refusal)
         elif outcome == "late_tool_error":
             if len(polls) > 2:
                 append("failed", {"author": {"role": "tool", "name": "image_gen"}, "status": "cancelled"})
@@ -126,11 +152,11 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
     backend.download_image_bytes = lambda _: [base64.b64decode(encoded)]
     backend._upload_image = lambda *_: dict(file_id="file-ref", mime_type="image/png",
                                             file_name="ref.png", width=4, height=4, file_size=100)
-    payload = (ImageRequest(prompt=prompt) if outcome == "generation" else
+    payload = (ImageRequest(prompt=prompt) if outcome == "generation" or confirmed_policy else
                ImageEditRequest(prompt=prompt, reference_images=("data:image/png;base64," + encoded,)))
-    if outcome in {"refused", "tool_error", "late_tool_error", "sse_blocked", "busy_and_refused",
-                   "mixed_text", "direct_refusal", "structured_block"}:
-        typed_result = outcome in {"tool_error", "late_tool_error"}
+    if confirmed_policy or outcome in {"refused", "tool_error", "late_tool_error", "sse_blocked",
+                                       "busy_and_refused", "mixed_text", "direct_refusal", "structured_block"}:
+        typed_result = confirmed_policy or outcome in {"tool_error", "late_tool_error"}
         error = ImageResultError if typed_result else vendor.ImageContentPolicyError
         with pytest.raises(error) as failure:
             adapter.generate_images(payload, work)
@@ -141,9 +167,13 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
         event = managed.query("model-test", 1)["row"]["recent_usage"][-1]
         assert event["charge"] == "unknown"
         if typed_result:
-            assert failure.value.reason == "image_result_missing"
+            reason = "content_policy_violation" if confirmed_policy else "image_result_missing"
+            assert failure.value.reason == reason
             assert event["diagnostic"]["stage"] == "poll"
-            assert event["diagnostic"]["code"] == "image_result_missing"
+            assert event["diagnostic"]["code"] == reason
+        if confirmed_policy:
+            assert now[0] == poll_times[0]
+            assert "image_poll_timeout" not in event
         with pytest.raises(RuntimeError, match="unavailable"):
             managed.claim_generation(work.account_id, 30)
     elif outcome in {"timeout", "busy_timeout"}:
