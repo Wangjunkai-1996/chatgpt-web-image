@@ -22,6 +22,10 @@ def main():
             deadline = os.environ.get(WORKER_DEADLINE_ENV)
             if deadline is not None:
                 work.deadline = float(deadline)
+            from cgimg.http_image_attempts import RECOVERY_ENV
+            if binding := os.environ.get(RECOVERY_ENV):
+                from cgimg.http_attempt_recovery import worker_binding
+                work.image_attempt_binding = worker_binding(binding)
             return _generate(work)
         except Exception as exc:
             if work is not None:

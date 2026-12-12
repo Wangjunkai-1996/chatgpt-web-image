@@ -17,6 +17,7 @@ from cgimg.http_capacity import (AuthenticationUnavailable, CapacityError, NoAcc
                                  PreSubmissionRejection, RequestDeadlineExceeded,
                                  candidate_exclusion, log_admission, positive_quota_hint)
 from cgimg.http_image_trace import ImageResultError, WORKER_DEADLINE_ENV
+from cgimg.http_image_attempts import RECOVERY_ENV
 from cgimg.http_leases import LeaseBusy, busy_aliases, claim_account, release_account
 from cgimg import http_diagnostics as diag, http_managed, http_managed_usage, http_upscale_slots
 from cgimg.super_resolution import SuperResolutionError, inference_threads
@@ -73,6 +74,8 @@ def _run_managed(work, payload, timeout, channel_args):
     else:
         deadline = getattr(payload, "_deadline", None) or time.monotonic() + timeout
         env = {**channel_args.get("env", os.environ), WORKER_DEADLINE_ENV: str(deadline)}
+        if binding := getattr(payload, "_attempt_recovery", None):
+            env[RECOVERY_ENV] = json.dumps(binding)
         channel_args = {**channel_args, "env": env}
     failure = "worker_start_failed"
     exit_code = None

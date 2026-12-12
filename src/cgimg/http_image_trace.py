@@ -83,6 +83,12 @@ def observe_conversation(conversation, work):
                 evidence["saw_image_ref"] = any(item != "file_upload" and item not in excluded
                                                 for field in ("file_ids", "sediment_ids")
                                                 for item in event.get(field, ()))
+            if (done and evidence.get("tool_invoked") and not evidence["saw_image_ref"]
+                    and not evidence["moderation_blocked"] and not evidence.get("stream_error")
+                    and work.stream_conversation_id and getattr(work, "submitted_message_id", None)
+                    and (binding := getattr(work, "image_attempt_binding", None))):
+                from cgimg.http_attempt_recovery import checkpoint
+                checkpoint(work, binding)
             yield event
 
     conversation.conversation_events = observed

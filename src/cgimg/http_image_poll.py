@@ -165,7 +165,7 @@ def _turn_error(document, nodes, message_id, *, check_quota=True):
     return refusal
 
 
-def recovery_image_ids(backend, document, conversation_id, message_id):
+def recovery_image_ids(backend, document, conversation_id, message_id, *, strict_tool=False):
     """Find a final output on this submission's active turn during bounded recovery."""
     from services.openai_backend_api import ImageContentPolicyError
 
@@ -195,6 +195,8 @@ def recovery_image_ids(backend, document, conversation_id, message_id):
             continue
         # An assistant describing a reference or invoking a tool is not an output.
         if role == "assistant" and not (isinstance(metadata, dict) and metadata.get("async_task_type") == "image_gen"):
+            continue
+        if strict_tool and role == "tool" and message["author"].get("name") not in ("image_gen", "image_gen.text2im"):
             continue
         for scheme, identifier in _asset_pointers(message):
             target = files if scheme == "file-service" else sediments
