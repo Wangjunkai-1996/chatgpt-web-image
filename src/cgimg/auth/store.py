@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import os
-import fcntl
 import tempfile
 import time
 from pathlib import Path
@@ -95,6 +94,19 @@ def load_accounts() -> list[dict[str, Any]]:
     return v2["accounts"]
 
 
+def _lock_writer(fd: int) -> None:
+    # Closing the descriptor releases the lock on both platforms.
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+
 def save_accounts(accounts: list[dict[str, Any]]) -> None:
     """Write the v2 file atomically (temp + os.replace), indent=2 utf-8, chmod 600.
 
@@ -107,8 +119,8 @@ def save_accounts(accounts: list[dict[str, Any]]) -> None:
     p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     payload = {"version": CURRENT_VERSION, "accounts": list(accounts)}
     lock_fd = os.open(p.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600)
-    with os.fdopen(lock_fd, "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with os.fdopen(lock_fd, "r+b") as lock:
+        _lock_writer(lock.fileno())
         fd, name = tempfile.mkstemp(prefix=".auth-", dir=p.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -117,14 +129,15 @@ def save_accounts(accounts: list[dict[str, Any]]) -> None:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(name, p)
-            try:
-                directory_fd = os.open(p.parent, os.O_RDONLY | os.O_DIRECTORY)
+            if hasattr(os, "O_DIRECTORY"):
                 try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
-            except OSError:
-                pass
+                    directory_fd = os.open(p.parent, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(directory_fd)
+                    finally:
+                        os.close(directory_fd)
+                except OSError:
+                    pass
         finally:
             try:
                 os.unlink(name)

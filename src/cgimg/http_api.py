@@ -11,7 +11,7 @@ from typing import Literal, Self
 import anyio.to_thread
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from cgimg.http_accounts import read_dispatch_pool
@@ -29,6 +29,7 @@ from cgimg.sizes import resolve_size
 from cgimg.super_resolution import SuperResolutionError
 
 _IMAGE_FAILURE = "Image generation failed before an image was returned. The upstream result is unknown."
+_IMAGE_ROUTES = {"/v1/images/generations": "generate", "/v1/images/edits": "edit"}
 _IMAGE_RESULT_MESSAGES = {
     "local_file_required": "The upstream needs a local file or project to fulfill the prompt. "
     "Describe the image directly, upload a reference image through /v1/images/edits, "
@@ -127,6 +128,10 @@ def failure(status: int, code: str, message: str, **headers: str) -> HTTPExcepti
     return HTTPException(status, {"code": code, "message": message}, headers)
 
 
+def _request_timeout() -> HTTPException:
+    return failure(504, "image_request_timeout", "The image request deadline was exceeded.")
+
+
 def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> FastAPI:
     if len(api_key) < 24:
         raise RuntimeError("CGIMG_API_KEY_FILE must contain a key of at least 24 characters")
@@ -160,16 +165,30 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
         if not secrets.compare_digest(actual, expected):
             raise failure(401, "invalid_api_key", "Invalid API key.",
                           **{"WWW-Authenticate": "Bearer"})
-        if request.url.path in {"/v1/images/generations", "/v1/images/edits"}:
-            request.state.image_deadline = time.monotonic() + int(os.environ.get("CGIMG_TASK_TIMEOUT", "900"))
+        if route := _IMAGE_ROUTES.get(request.url.path):
+            started = request.state.image_started_at = time.monotonic()
+            request.state.image_deadline = started + int(os.environ.get("CGIMG_TASK_TIMEOUT", "900"))
+            request.state.image_route = route
+            request.state.image_request_id = request_id(request.headers.get(REQUEST_ID_HEADER))
+
+    def image_response(request: Request, response: Response, *, images: int = 0,
+                       error_code: str | None = None) -> Response:
+        state = request.state
+        if hasattr(state, "image_started_at"):
+            transport = "sse" if response.media_type == "text/event-stream" else "json"
+            diag.image_request_result(state.image_route, getattr(state, "image_requested", None),
+                                      images, response.status_code, transport, error_code,
+                                      time.monotonic() - state.image_started_at, state.image_request_id)
+        return response
 
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exc: HTTPException):
         detail = exc.detail if isinstance(exc.detail, dict) else {
             "code": "http_error", "message": str(exc.detail)}
         kind = "server_error" if exc.status_code >= 500 else "invalid_request_error"
-        return JSONResponse({"error": {"param": None, **detail, "type": kind}},
-                            status_code=exc.status_code, headers=exc.headers)
+        response = JSONResponse({"error": {"param": None, **detail, "type": kind}},
+                                status_code=exc.status_code, headers=exc.headers)
+        return image_response(request, response, error_code=detail.get("code", "http_error"))
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, exc: RequestValidationError):
@@ -199,15 +218,17 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
 
     @app.post("/v1/images/generations", dependencies=[Depends(authenticate)])
     def generate(payload: ImageRequest, request: Request):
-        payload._sub2api_request_id = request_id(request.headers.get(REQUEST_ID_HEADER))
+        payload._sub2api_request_id = request.state.image_request_id
         payload._deadline = request.state.image_deadline
+        request.state.image_requested = payload.n
+        response = None
         try:
             if app.state.accounts is not read_dispatch_pool and not app.state.accounts():
                 raise NoAccountsConfigured()
-            data = app.state.generate(payload)
+            data = app.state.generate(payload)[:payload.n]
             if payload.stream and data:
                 event = "image_edit.completed" if isinstance(payload, ImageEditRequest) else "image_generation.completed"
-                return completed_image_response(data[:payload.n], event, payload.output_format)
+                response = completed_image_response(data, event, payload.output_format)
         except NoAccountsConfigured:
             raise failure(503, "upstream_not_configured", "Import a ChatGPT account first.") from None
         except CapacityError as exc:
@@ -219,7 +240,7 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
                           "Upstream account authentication failed before image generation was submitted. "
                           "No usable replacement account completed the request.") from None
         except RequestDeadlineExceeded:
-            raise failure(504, "image_request_timeout", "The image request deadline was exceeded.") from None
+            raise _request_timeout() from None
         except SuperResolutionError:
             raise failure(503, "upscale_failed", "Local AI upscaling failed. Check the gateway model and runtime.") from None
         except ImageResultError as exc:
@@ -232,8 +253,10 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
             raise failure(502, "image_generation_failed", _IMAGE_FAILURE) from None
         if not data:
             raise failure(502, "image_generation_failed", _IMAGE_FAILURE)
-        # Encode image base64 in this worker thread, keeping the event loop free.
-        return JSONResponse({"created": int(time.time()), "data": data[:payload.n]})
+        if response is None:
+            # Encode image base64 in this worker thread, keeping the event loop free.
+            response = JSONResponse({"created": int(time.time()), "data": data})
+        return image_response(request, response, images=len(data))
 
     @app.post("/v1/images/edits", dependencies=[Depends(authenticate)])
     async def edit(request: Request):
@@ -247,7 +270,14 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
         started = time.monotonic()
         reference_count = 0
         try:
-            payload = await read_edit_request(request, ImageEditRequest)
+            deadline = request.state.image_deadline
+            remaining = deadline - started
+            if remaining <= 0:
+                raise _request_timeout()
+            with anyio.move_on_after(remaining) as upload_scope:
+                payload = await read_edit_request(request, ImageEditRequest)
+            if upload_scope.cancel_called or time.monotonic() >= deadline:
+                raise _request_timeout()
             reference_count = len(payload.reference_images)
         finally:
             edit_uploads.release()

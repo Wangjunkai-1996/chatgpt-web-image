@@ -127,7 +127,11 @@ def refresh_for(account: dict[str, Any], force: bool = False) -> str:
 
 
 def login_status() -> dict[str, Any]:
-    tok = load()
+    from cgimg.auth import store
+
+    snapshot, _ = store._migrate_if_legacy(load())
+    tok = next((row for row in snapshot["accounts"]
+                if isinstance(row, dict) and row.get("access_token")), None)
     if tok is None:
         return {"authed": False}
     return {"authed": True,

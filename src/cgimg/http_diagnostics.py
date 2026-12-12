@@ -31,6 +31,10 @@ _RETRY_OFFSET = _STAGE_BYTES + 2 * _MAX_FAULT
 _TIMING_OFFSET = _RETRY_OFFSET + 512
 _TIMING_BYTES = 2048
 _TIMING_PHASES = {"formatter", "validate", "upscale_wait", "upscale", "encode", "worker_io", "result_recovery"}
+_PUBLIC_IMAGE_ERRORS = {"http_error", "invalid_request", "image_upload_too_large",
+                        "upload_storage_unavailable", "upstream_not_configured", "server_busy",
+                        "image_auth_unavailable", "image_generation_failed", "upscale_failed",
+                        *RESULT_ERROR_CODES.values()}
 _log = logging.getLogger(__name__)
 _timing_log = logging.getLogger("uvicorn.error")
 
@@ -157,6 +161,20 @@ def edit_upload_timing(correlation, started, reference_count, bytes_read):
              "reference_count": reference_count, "bytes_read": bytes_read,
              "duration_ms": round((time.monotonic() - started) * 1000, 2)}
     if correlation := request_id(correlation):
+        entry["sub2api_request_id"] = correlation
+    _timing_log.info("%s", json.dumps(entry, separators=(",", ":")))
+
+
+def image_request_result(route, requested, images, status, transport, code, elapsed, correlation):
+    if status >= 400:
+        outcome = "failed"
+        code = code if isinstance(code, str) and code in _PUBLIC_IMAGE_ERRORS else "http_error"
+    else:
+        outcome = "complete" if images == requested else "partial"
+    entry = {"event": "image_request_result", "route": route, "requested_images": requested,
+             "response_images": images, "outcome": outcome, "http_status": status,
+             "error_code": code, "transport": transport, "duration_ms": round(elapsed * 1000, 2)}
+    if correlation:
         entry["sub2api_request_id"] = correlation
     _timing_log.info("%s", json.dumps(entry, separators=(",", ":")))
 

@@ -1,5 +1,8 @@
 """Tests for the v2 multi-account store + legacy migration (phase 01)."""
 import json
+import subprocess
+import sys
+from time import monotonic, sleep
 
 import pytest
 
@@ -43,6 +46,56 @@ def test_v2_roundtrip(auth_file):
     loaded = store.load_accounts()
     assert loaded[0]["user_id"] == "u1"
     assert loaded[0]["email"] == "a@x.com"
+
+
+def test_failed_replace_keeps_previous_store(auth_file, monkeypatch):
+    original = [{"user_id": "u1", "access_token": "old"}]
+    store.save_accounts(original)
+
+    def fail(*_):
+        raise PermissionError("replace unavailable")
+
+    monkeypatch.setattr(store.os, "replace", fail)
+    with pytest.raises(PermissionError, match="replace unavailable"):
+        store.save_accounts([{"user_id": "u1", "access_token": "new"}])
+    assert store.load_accounts() == original
+    assert list(auth_file.parent.glob(".auth-*")) == []
+
+
+def test_writer_lock_serializes_cross_process_save(auth_file):
+    original = [{"user_id": "u1", "access_token": "old"}]
+    store.save_accounts(original)
+    child_code = """
+import sys
+from pathlib import Path
+from cgimg.auth import store
+
+store._auth_path = lambda: Path(sys.argv[1])
+lock_writer = store._lock_writer
+def entering_lock(fd):
+    Path(sys.argv[2]).touch()
+    lock_writer(fd)
+store._lock_writer = entering_lock
+store.save_accounts([{"user_id": "u1", "access_token": "new"}])
+"""
+    # The child reports that it reached the file lock before the parent lets go.
+    ready = auth_file.with_name("writer-started")
+    with subprocess.Popen([sys.executable, "-c", child_code, str(auth_file), str(ready)]) as writer:
+        try:
+            with auth_file.with_suffix(".lock").open("r+b") as lock:
+                store._lock_writer(lock.fileno())
+                deadline = monotonic() + 5
+                while not ready.exists() and writer.poll() is None and monotonic() < deadline:
+                    sleep(0.01)
+                assert ready.exists()
+                with pytest.raises(subprocess.TimeoutExpired):
+                    writer.wait(timeout=0.15)
+                assert store.load_accounts() == original
+            assert writer.wait(timeout=5) == 0
+        finally:
+            if writer.poll() is None:
+                writer.kill()
+    assert store.load_accounts() == [{"user_id": "u1", "access_token": "new"}]
 
 
 def test_upsert_replaces_by_user_id(auth_file):

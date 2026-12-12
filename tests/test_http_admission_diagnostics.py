@@ -63,6 +63,7 @@ def test_http_busy_snapshot_explains_filtered_rows_without_disclosing_accounts(c
 
 def test_busy_edit_validation_excludes_unread_accounts_and_untrusted_request_id(monkeypatch, caplog):
     entered, finish = threading.Event(), threading.Event()
+    caplog.set_level("INFO", logger="uvicorn.error")
 
     async def hold_validation(request, model):
         entered.set()
@@ -86,6 +87,13 @@ def test_busy_edit_validation_excludes_unread_accounts_and_untrusted_request_id(
     assert len(events) == 1
     assert events[0].pop("sampled_at") > 0
     assert events[0] == {"event": "image_admission_rejected", "reason": "edit_upload_busy", "max_workers": 4}
+    summaries = [json.loads(record.getMessage()) for record in caplog.records
+                 if record.getMessage().startswith('{"event":"image_request_result"')]
+    summary, = [event for event in summaries if event["http_status"] == 429]
+    assert summary.pop("duration_ms") >= 0
+    assert summary == {"event": "image_request_result", "route": "edit", "requested_images": None,
+                       "response_images": 0, "outcome": "failed", "http_status": 429,
+                       "error_code": "server_busy", "transport": "json"}
 
 
 def enroll(ident, remaining):

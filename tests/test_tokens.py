@@ -29,6 +29,22 @@ def test_login_status_not_authed(tmp_path, monkeypatch):
     assert tokens.login_status() == {"authed": False}
 
 
+def test_login_status_reads_accounts_without_rewriting_store(tmp_path, monkeypatch):
+    path = tmp_path / "auth.json"
+    monkeypatch.setattr(tokens, "_auth_path", lambda: path)
+    for data, expected in [
+        ({"version": 2, "accounts": []}, {"authed": False}),
+        ({"version": 2, "accounts": [{"access_token": "a", "saved_at": 2}]},
+         {"authed": True, "has_refresh": False, "saved_at": 2}),
+        ({"access_token": "a", "refresh_token": "r", "saved_at": 1},
+         {"authed": True, "has_refresh": True, "saved_at": 1}),
+    ]:
+        raw = json.dumps(data)
+        path.write_text(raw, encoding="utf-8")
+        assert tokens.login_status() == expected
+        assert path.read_text(encoding="utf-8") == raw
+
+
 def test_refresh_for_force_bypasses_freshness(tmp_path, monkeypatch):
     import time
 
