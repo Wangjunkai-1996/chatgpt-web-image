@@ -6,9 +6,11 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from cgimg import http_image_recovery as recovery
 from cgimg import http_generate as adapter, http_managed as managed, http_managed_usage as usage, http_upstream as upstream
 from cgimg.http_api import ImageEditRequest, ImageRequest
 from cgimg.http_image_poll import recovery_image_ids
+from cgimg.http_image_trace import ImageResultError
 from services.config import config
 from tests.test_http_web_models import PREPARE, SUBMIT, Response, backend, generation_work, image_result
 
@@ -24,7 +26,9 @@ PROGRESS_TEXT = {
 
 
 @pytest.mark.parametrize("outcome", [
-    "generation", "edit", "refused", "tool_error", "sse_blocked", "timeout",
+    "generation", "edit", "refused", "tool_error", "late_tool_error", "wrong_branch_tool",
+    "unnamed_tool_error",
+    "sse_blocked", "timeout",
     "busy", "busy_finished", "busy_timeout", "busy_and_refused", "mixed_text", "busy_error",
     "direct_refusal", "structured_block", "edit_rewritten", "intermediate_error", "busy_partial", *PROGRESS_TEXT,
 ])
@@ -36,7 +40,7 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
     encoded = image_result().data[0]["b64_json"]
     monkeypatch.setattr(upstream, "_new_backend", lambda _, lease: upstream.install_hooks(backend, lease))
     events = [
-        b'data: {"conversation_id":"one-conversation","type":"server_ste_metadata","metadata":{"turn_use_case":"image gen"}}',
+        b'data: {"conversation_id":"one-conversation","type":"server_ste_metadata","metadata":{"turn_use_case":"image gen","tool_invoked":true}}',
     ]
     if outcome == "sse_blocked":
         events.append(b'data: {"type":"moderation","moderation_response":{"blocked":true}}')
@@ -50,8 +54,14 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
     def advance(seconds):
         now[0] += seconds
 
-    monkeypatch.setattr(vendor, "time", SimpleNamespace(
-        time=lambda: now[0], monotonic=lambda: now[0], sleep=advance))
+    clock = SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[0], sleep=advance)
+    monkeypatch.setattr(vendor, "time", clock)
+    if outcome == "late_tool_error":
+        work.deadline = 10.0
+        monkeypatch.setattr(upstream, "time", clock)
+        monkeypatch.setattr(recovery, "time", clock)
+        monkeypatch.setitem(config.data, "image_poll_timeout_secs", 2)
+        monkeypatch.setitem(config.data, "image_poll_interval_secs", 1)
     args = {"author": {"role": "assistant"}, "recipient": "image_gen.text2im",
             "content": {"content_type": "code", "text": json.dumps({"prompt": prompt, "n": 1})}}
     if outcome == "tool_error":
@@ -84,14 +94,31 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
 
     def poll(conversation_id):
         polls.append(conversation_id)
-        mapping = {"args": {"message": args}}
+        user_id = work.submitted_message_id
+        mapping = {user_id: {"message": {"author": {"role": "user"}}}}
+        parent = user_id
+
+        def append(node, message):
+            nonlocal parent
+            mapping[node] = {"parent": parent, "message": message}
+            parent = node
+
+        append("args", args)
         if outcome.startswith("busy") or outcome == "mixed_text" or outcome in PROGRESS_TEXT:
-            mapping["service"] = {"message": busy}
+            append("service", busy)
+        if outcome == "unnamed_tool_error":
+            append("failed", {"author": {"role": "tool"}, "status": "failed"})
         if outcome in {"refused", "busy_and_refused", "direct_refusal", "structured_block"}:
-            mapping["answer"] = {"message": refusal}
+            append("answer", refusal)
+        elif outcome == "late_tool_error":
+            if len(polls) > 2:
+                append("failed", {"author": {"role": "tool", "name": "image_gen"}, "status": "cancelled"})
         elif outcome not in {"timeout", "busy_timeout"} and len(polls) > 1:
-            mapping["image"] = {"message": final}
-        return {"mapping": mapping}
+            append("image", final)
+        if outcome == "wrong_branch_tool":
+            mapping["sibling"] = {"parent": user_id, "message": {
+                "author": {"role": "tool", "name": "image_gen"}, "status": "failed"}}
+        return {"id": conversation_id, "mapping": mapping, "current_node": parent}
 
     backend._get_conversation = poll
     backend._query_backend_tasks = lambda **_: []
@@ -101,15 +128,22 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
                                             file_name="ref.png", width=4, height=4, file_size=100)
     payload = (ImageRequest(prompt=prompt) if outcome == "generation" else
                ImageEditRequest(prompt=prompt, reference_images=("data:image/png;base64," + encoded,)))
-    if outcome in {"refused", "tool_error", "sse_blocked", "busy_and_refused",
+    if outcome in {"refused", "tool_error", "late_tool_error", "sse_blocked", "busy_and_refused",
                    "mixed_text", "direct_refusal", "structured_block"}:
-        error = vendor.ImageTaskError if outcome == "tool_error" else vendor.ImageContentPolicyError
+        typed_result = outcome in {"tool_error", "late_tool_error"}
+        error = ImageResultError if typed_result else vendor.ImageContentPolicyError
         with pytest.raises(error) as failure:
             adapter.generate_images(payload, work)
         assert type(failure.value) is error
-        assert polls == ([] if outcome == "sse_blocked" else ["one-conversation"])
-        usage.finish(work, "worker_failed", exit_code=1)
-        assert managed.query("model-test", 1)["row"]["recent_usage"][-1]["charge"] == "unknown"
+        expected_polls = {"sse_blocked": 0, "late_tool_error": 3}.get(outcome, 1)
+        assert len(polls) == expected_polls
+        usage.finish(work, "no_image" if typed_result else "worker_failed", exit_code=0 if typed_result else 1)
+        event = managed.query("model-test", 1)["row"]["recent_usage"][-1]
+        assert event["charge"] == "unknown"
+        if typed_result:
+            assert failure.value.reason == "image_result_missing"
+            assert event["diagnostic"]["stage"] == "poll"
+            assert event["diagnostic"]["code"] == "image_result_missing"
         with pytest.raises(RuntimeError, match="unavailable"):
             managed.claim_generation(work.account_id, 30)
     elif outcome in {"timeout", "busy_timeout"}:
@@ -173,25 +207,29 @@ def test_recovery_requires_chain_to_original_user(case):
     assert recovery_image_ids(SimpleNamespace(), doc, "conversation", message_id) == ([], [])
 
 
-@pytest.mark.parametrize("block", ["policy", "failure", "failed_tool", "mixed_policy", "unused_branch"])
+@pytest.mark.parametrize("block", [
+    "policy", "failure", "failed_tool", "mixed_policy", "unused_branch", "unnamed_tool_error",
+])
 def test_recovery_checks_terminal_evidence_before_picture(block):
-    from services.openai_backend_api import ImageContentPolicyError, ImageTaskError
+    from services.openai_backend_api import ImageContentPolicyError
 
     refusal = {"metadata": {"moderation_response": {"blocked": True}}}
     if block == "failure":
-        refusal = {"status": "failed"}
+        refusal = {"status": "failed", "author": {"role": "tool", "name": "image_gen"}}
     elif block == "failed_tool":
-        refusal = {"metadata": {"is_error": True}}
+        refusal = {"metadata": {"is_error": True, "async_task_type": "image_gen"}}
+    elif block == "unnamed_tool_error":
+        refusal = {"status": "failed"}
     nodes = {"user": _result_node("user", None), "refusal": _result_node("tool", "user", **refusal),
              "image": _result_node("tool", "user" if block == "unused_branch" else "refusal", "sediment://out")}
     if block == "mixed_policy":
         nodes["refusal"]["message"].pop("metadata")
         nodes["image"]["message"]["content"]["parts"].append("Blocked by content policy.")
     doc = {"mapping": nodes, "current_node": "image"}
-    if block == "unused_branch":
+    if block in ("unused_branch", "unnamed_tool_error"):
         assert recovery_image_ids(SimpleNamespace(), doc, "one", "user") == ([], ["out"])
     else:
-        expected = ImageContentPolicyError if block in ("policy", "mixed_policy") else ImageTaskError
+        expected = ImageContentPolicyError if block in ("policy", "mixed_policy") else ImageResultError
         with pytest.raises(expected) as info:
             recovery_image_ids(SimpleNamespace(), doc, "one", "user")
         assert type(info.value) == expected

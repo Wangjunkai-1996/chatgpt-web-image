@@ -52,9 +52,9 @@ class BlockingRunner:
 def make_dispatcher():
     created = []
 
-    def make(rows, run, limit=4):
+    def make(rows, run, limit=4, batch_concurrency=4):
         dispatcher = Dispatcher(max_concurrency=limit, run_image=run,
-                                load_accounts=lambda: rows)
+                                load_accounts=lambda: rows, batch_concurrency=batch_concurrency)
         created.append(dispatcher)
         return dispatcher
 
@@ -75,6 +75,78 @@ def test_one_four_image_request_runs_four_accounts_simultaneously(make_dispatche
         finally:
             run.release.set()
         assert len(future.result(timeout=5)) == 4
+    assert dispatcher.active_count == 0
+
+
+def test_serial_batches_share_global_capacity(make_dispatcher):
+    run = BlockingRunner(2)
+    dispatcher = make_dispatcher(accounts(4), run, limit=2, batch_concurrency=1)
+    with ThreadPoolExecutor(max_workers=2) as callers:
+        tasks = [callers.submit(dispatcher.generate, payload(4)) for _ in range(2)]
+        try:
+            assert run.entered.wait(5)
+            assert dispatcher.active_count == 2
+            with pytest.raises(CapacityError, match="All image workers are busy"):
+                dispatcher.generate(payload(4))
+        finally:
+            run.release.set()
+        assert [len(task.result(timeout=5)) for task in tasks] == [4, 4]
+    assert run.peak == 2 and len(run.calls) == 8
+
+
+def test_started_serial_batch_waits_for_capacity(make_dispatcher, monkeypatch):
+    blocker_started, release_blocker, waiting = Event(), Event(), Event()
+
+    def run(identifier, request):
+        if request.prompt == "other job":
+            blocker_started.set()
+            assert release_blocker.wait(5)
+        return image(identifier)
+
+    dispatcher = make_dispatcher(accounts(1), run, limit=1, batch_concurrency=1)
+    submit_batch, wait = dispatcher._submit_batch, dispatcher._lock.wait
+    with ThreadPoolExecutor(max_workers=2) as callers:
+        def submit_with_competitor(reservations, request):
+            futures, error = submit_batch(reservations, request)
+            if request.n == 4 and not blocker_started.is_set():
+                next(iter(futures)).result(timeout=5)
+                callers.submit(dispatcher.generate, ImageRequest(prompt="other job"))
+                assert blocker_started.wait(5)
+            return futures, error
+
+        def observe_wait(timeout):
+            waiting.set()
+            return wait(timeout)
+
+        monkeypatch.setattr(dispatcher, "_submit_batch", submit_with_competitor)
+        monkeypatch.setattr(dispatcher._lock, "wait", observe_wait)
+        task = callers.submit(dispatcher.generate, payload(4))
+        try:
+            assert waiting.wait(5)
+        finally:
+            release_blocker.set()
+        assert task.result(timeout=5) == image("0") * 4
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_serial_batch_replaces_only_verified_unsubmitted_work(make_dispatcher, uncertain):
+    calls = []
+
+    def run(identifier, request):
+        calls.append(identifier)
+        if identifier == "0":
+            raise PreSubmissionRejection("quota_zero")
+        if uncertain and identifier == "2":
+            raise RuntimeError("upstream result unknown")
+        return image(identifier)
+
+    dispatcher = make_dispatcher(accounts(5), run, batch_concurrency=1)
+    if uncertain:
+        assert dispatcher.generate(payload(4)) == image("1")
+        assert calls == ["0", "1", "2"]
+    else:
+        assert dispatcher.generate(payload(4)) == [*image("1"), *image("2"), *image("3"), *image("4")]
+        assert calls == ["0", "1", "2", "3", "4"]
     assert dispatcher.active_count == 0
 
 

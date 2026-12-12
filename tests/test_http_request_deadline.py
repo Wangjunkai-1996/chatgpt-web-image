@@ -45,6 +45,23 @@ def test_replacement_uses_remaining_budget_and_keeps_caller_model_reusable(clock
         dispatcher.close()
 
 
+def test_serial_four_image_batch_stops_at_shared_deadline(clock):
+    deadlines = []
+
+    def run(_identifier, payload):
+        deadlines.append(payload._deadline)
+        clock.now += 5
+        return [IMAGE]
+
+    dispatcher = Dispatcher(run_image=run, load_accounts=lambda: accounts(4), batch_concurrency=1)
+    try:
+        assert dispatcher.generate(ImageRequest(prompt="tree", n=4)) == [IMAGE, IMAGE]
+        assert deadlines == [110, 110]
+        assert dispatcher.active_count == 0
+    finally:
+        dispatcher.close()
+
+
 @pytest.mark.parametrize("elapsed,attempts", [(11, 1), (4, 3)])
 def test_expired_reselection_does_not_read_pool_or_start_another_worker(clock, elapsed, attempts):
     calls, loads = [], []

@@ -9,7 +9,7 @@ import time
 from cgimg import http_diagnostics as diag, http_managed as managed
 from cgimg.auth import tokens
 from cgimg.http_account_proof import Proof, parse_proof
-from cgimg.http_image_poll import image_quota_denied, poll_policy_error
+from cgimg.http_image_poll import poll_policy_error, poll_turn_error
 from cgimg.http_image_recovery import recover_image_result
 from cgimg.http_image_trace import ImageResultError
 from cgimg.http_quota_preflight import preflight_last_image, read_binding_proof
@@ -108,15 +108,17 @@ def outputs(work, request):
     diag.enter(work, "prepare")
     backend = _new_backend(token, work)
     polled = False
-    quota_denied = False
+    terminal_result = None
+    polled_conversation = None
     deadline = getattr(work, "deadline", None)
     poll = backend._poll_image_results
 
     def poll_result(conversation_id, timeout_secs=120.0, *args, **kwargs):
-        nonlocal polled, quota_denied
+        nonlocal polled, polled_conversation, terminal_result
         polled = True
-        if quota_denied:
+        if terminal_result is not None:
             return [], []
+        polled_conversation = conversation_id
         if deadline is not None and isinstance(conversation_id, str) and re.fullmatch(r"[A-Za-z0-9_-]+", conversation_id):
             work.result_poll = (
                 f"https://chatgpt.com/backend-api/conversation/{conversation_id}",
@@ -125,23 +127,27 @@ def outputs(work, request):
         try:
             return poll(conversation_id, timeout_secs, *args, **kwargs)
         except ImageResultError as exc:
-            if exc.reason != "upstream_quota_exhausted":
-                raise
-            # A terminal denial leaves no IDs to resolve. Suppress further vendor
-            # polls and emit the typed failure once the vendor iterator returns.
-            quota_denied = True
+            # The vendor may catch failures in its text fallback. Suppress its
+            # remaining polls and report the original typed result after it returns.
+            terminal_result = exc
             return [], []
         finally:
+            polled_conversation = None
             work.result_poll = None
 
     def check_poll_policy(document):
-        refusal = poll_policy_error(document)
-        evidence = getattr(work, "upstream_evidence", {})
-        if (not refusal and evidence.get("saw_done") and not evidence.get("saw_image_ref")
-                and image_quota_denied(document, getattr(work, "stream_conversation_id", None),
-                                       getattr(work, "submitted_message_id", None))):
-            raise ImageResultError("upstream_quota_exhausted")
-        return refusal
+        conversation_id = getattr(work, "stream_conversation_id", None)
+        message_id = getattr(work, "submitted_message_id", None)
+        if conversation_id and message_id and isinstance(document, dict):
+            if (conversation_id != polled_conversation
+                    or any(document[key] != conversation_id for key in ("id", "conversation_id") if key in document)):
+                return ""
+            if "current_node" in document:
+                evidence = getattr(work, "upstream_evidence", {})
+                return poll_turn_error(document, conversation_id, message_id,
+                                       check_quota=evidence.get("saw_done") and not evidence.get("saw_image_ref"))
+        # Keep explicit moderation for older responses without a turn graph.
+        return poll_policy_error(document)
 
     backend._poll_image_results = poll_result
     backend._find_content_policy_error_in_conversation = check_poll_policy
@@ -162,32 +168,34 @@ def outputs(work, request):
     success = False
     last_output = None
     try:
-        preflight_last_image(work, backend)
-        for output in conversation.stream_image_outputs(backend, request):
-            last_output = output
-            last_id = output.conversation_id or last_id
-            success |= output.kind == "result"
-            yield output
-        if not success and quota_denied:
-            raise ImageResultError("upstream_quota_exhausted")
-        if not success and not polled and deadline is not None:
-            recovered = recover_image_result(work, backend, last_output)
-            if recovered is not None:
-                success = True
-                yield recovered
+        try:
+            preflight_last_image(work, backend)
+            for output in conversation.stream_image_outputs(backend, request):
+                last_output = output
+                last_id = output.conversation_id or last_id
+                success |= output.kind == "result"
+                yield output
+            if not success and terminal_result is not None:
+                raise terminal_result
+            if not success and not polled and deadline is not None:
+                recovered = recover_image_result(work, backend, last_output)
+                if recovered is not None:
+                    success = True
+                    yield recovered
+        except ImagePollTimeoutError as exc:
+            last_id = last_id or exc.conversation_id
+            if not success and deadline is not None and not getattr(exc, "task_error", None) and exc.conversation_id:
+                recovered = recover_image_result(work, backend, last_output,
+                                                 timed_out_conversation=exc.conversation_id, model=request.model)
+                if recovered is not None:
+                    success = True
+                    yield recovered
+                    return
+            diag.capture(work, exc, stage="poll", code="upstream_timeout", terminal_reason="result_poll_timeout")
+            raise
     except ImageResultError as exc:
-        diag.capture(work, exc, stage="poll" if polled else "stream", code="no_image", terminal_reason=exc.reason)
-        raise
-    except ImagePollTimeoutError as exc:
-        last_id = last_id or exc.conversation_id
-        if not success and deadline is not None and not getattr(exc, "task_error", None) and exc.conversation_id:
-            recovered = recover_image_result(work, backend, last_output,
-                                             timed_out_conversation=exc.conversation_id, model=request.model)
-            if recovered is not None:
-                success = True
-                yield recovered
-                return
-        diag.capture(work, exc, stage="poll", code="upstream_timeout", terminal_reason="result_poll_timeout")
+        stage = "poll" if polled or diag.current_stage(work) == "poll" else "stream"
+        diag.capture(work, exc, stage=stage, code="no_image", terminal_reason=exc.reason)
         raise
     except Exception as exc:
         last_id = last_id or str(getattr(exc, "conversation_id", "") or "")

@@ -1,7 +1,7 @@
 """Recognize image task failures in managed conversation polls."""
 import re
 
-from cgimg.http_image_trace import is_image_quota_reply
+from cgimg.http_image_trace import ImageResultError, is_image_quota_reply
 
 
 # Match a complete affirmative reply. The same words can otherwise occur inside
@@ -53,19 +53,18 @@ def _image_tool(message):
             or (isinstance(metadata, dict) and metadata.get("async_task_type") == "image_gen"))
 
 
-def poll_policy_error(document, *, include_multimodal=False):
-    from services.openai_backend_api import ImageTaskError
-
+def poll_policy_error(document, *, exact_turn=False):
     failed = False
-    types = (None, "text", "multimodal_text") if include_multimodal else (None, "text")
+    types = (None, "text", "multimodal_text") if exact_turn else (None, "text")
     for node in (document.get("mapping") or {}).values():
         message = (node or {}).get("message") or {}
         author = message.get("author") or {}
-        if str(author.get("role") or "").strip().lower() not in ("assistant", "tool"):
+        role = str(author.get("role") or "").strip().lower()
+        if role not in ("assistant", "tool"):
             continue
         metadata = message.get("metadata")
         status = message.get("status")
-        image_tool = _image_tool(message)
+        image_tool = exact_turn and _image_tool(message)
         for envelope in (message, metadata):
             if not isinstance(envelope, dict):
                 continue
@@ -76,7 +75,7 @@ def poll_policy_error(document, *, include_multimodal=False):
                 return "Image request blocked by upstream moderation."
             if image_tool and status != "in_progress" and (error or envelope.get("is_error") is True):
                 failed = True
-        if image_tool and status in ("failed", "error"):
+        if image_tool and status in ("failed", "error", "cancelled"):
             failed = True
         if status == "in_progress":
             continue
@@ -86,7 +85,7 @@ def poll_policy_error(document, *, include_multimodal=False):
     # Check every message for authoritative moderation before reporting a tool
     # failure. Do not copy prompts or raw tool errors into the exception.
     if failed:
-        raise ImageTaskError("Image tool reported a failure.", document.get("conversation_id") or "")
+        raise ImageResultError("image_result_missing")
     return ""
 
 
@@ -134,12 +133,9 @@ def _asset_pointers(message):
                 yield match.groups()
 
 
-def image_quota_denied(document, conversation_id, message_id):
+def _image_quota_denied(document, nodes, message_id):
     from services.protocol.conversation import is_visible_assistant_message
 
-    nodes = _active_turn(document, conversation_id, message_id)
-    if not nodes:
-        return False
     reply = nodes[document["current_node"]]["message"]
     if (reply.get("status") != "finished_successfully" or reply.get("end_turn") is False
             or not is_visible_assistant_message(reply)):
@@ -156,14 +152,27 @@ def image_quota_denied(document, conversation_id, message_id):
     return not any(_image_tool(message) or any(_asset_pointers(message)) for message in replies)
 
 
+def poll_turn_error(document, conversation_id, message_id, *, check_quota=True):
+    """Interpret terminal evidence only on the original submission's active turn."""
+    nodes = _active_turn(document, conversation_id, message_id)
+    return _turn_error(document, nodes, message_id, check_quota=check_quota) if nodes else ""
+
+
+def _turn_error(document, nodes, message_id, *, check_quota=True):
+    refusal = poll_policy_error({"mapping": nodes}, exact_turn=True)
+    if not refusal and check_quota and _image_quota_denied(document, nodes, message_id):
+        raise ImageResultError("upstream_quota_exhausted")
+    return refusal
+
+
 def recovery_image_ids(backend, document, conversation_id, message_id):
     """Find a final output on this submission's active turn during bounded recovery."""
-    from services.openai_backend_api import ImageContentPolicyError, ImageTaskError
+    from services.openai_backend_api import ImageContentPolicyError
 
     nodes = _active_turn(document, conversation_id, message_id)
     if not nodes:
         return [], []
-    refusal = poll_policy_error({"mapping": nodes, "conversation_id": conversation_id}, include_multimodal=True)
+    refusal = _turn_error(document, nodes, message_id)
     if refusal:
         raise ImageContentPolicyError(refusal, conversation_id)
 
@@ -182,10 +191,6 @@ def recovery_image_ids(backend, document, conversation_id, message_id):
             continue
         status = message.get("status")
         metadata = message.get("metadata")
-        if (status in ("failed", "error", "cancelled")
-                or (status != "in_progress" and any(isinstance(item, dict)
-                    and (item.get("error") or item.get("is_error") is True) for item in (message, metadata)))):
-            raise ImageTaskError("Upstream turn reported a failure.", conversation_id)
         if status not in (None, "finished_successfully") or message.get("recipient") not in (None, "all", "assistant"):
             continue
         # An assistant describing a reference or invoking a tool is not an output.

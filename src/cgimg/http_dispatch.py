@@ -237,15 +237,25 @@ class Reservation:
 
 
 class Dispatcher:
-    def __init__(self, max_concurrency=4, run_image=run_image, load_accounts=None):
+    def __init__(self, max_concurrency=4, run_image=run_image, load_accounts=None, *,
+                 batch_concurrency=4, admission_wait_secs=0):
         if not 1 <= max_concurrency <= 128:
             raise ValueError("CGIMG_MAX_CONCURRENCY must be between 1 and 128")
+        if type(batch_concurrency) is not int or not 1 <= batch_concurrency <= 4:
+            raise ValueError("CGIMG_BATCH_CONCURRENCY must be between 1 and 4")
+        if type(admission_wait_secs) is not int or not 0 <= admission_wait_secs <= 120:
+            raise ValueError("CGIMG_ADMISSION_WAIT_SECS must be between 0 and 120")
         http_upscale_slots.concurrency()
         inference_threads()
         self.max_concurrency = max_concurrency
+        self.batch_concurrency = batch_concurrency
+        self.admission_wait_secs = admission_wait_secs
+        self.admission_waiters = min(max_concurrency, 8) if admission_wait_secs else 0
+        self._waiting_for_admission = 0
+        self._active_requests = 0
         self._run = run_image
         self._load = load_accounts
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
         self._active = {}
         self._last_used = {}
         self._executor = ThreadPoolExecutor(max_workers=max_concurrency)
@@ -254,6 +264,14 @@ class Dispatcher:
     def active_count(self):
         with self._lock:
             return len(self._active)
+
+    def activity(self):
+        with self._lock:
+            return {
+                "active_images": len(self._active),
+                "active_image_requests": self._active_requests,
+                "waiting_image_requests": self._waiting_for_admission,
+            }
 
     def _reserve(self, count, rejected_aliases):
         with self._lock:
@@ -301,6 +319,42 @@ class Dispatcher:
                 self._active[reservation.identifier] = reservation
             return chosen, counts.get("pool_lock_wait_ms", 0.0)
 
+    def _reserve_continuation(self, count, rejected_aliases, payload, *, admission_wait=None):
+        admission_deadline = None if admission_wait is None else time.monotonic() + admission_wait
+        with self._lock:
+            while True:
+                remaining_time(payload)
+                try:
+                    return self._reserve(count, rejected_aliases)
+                except CapacityError as exc:
+                    blocked_accounts = _BUSY_ALTERNATIVES & exc.snapshot.get("excluded_rows", {}).keys()
+                    busy_workers = exc.snapshot["reason"] == "worker_limit"
+                    remaining = remaining_time(payload)
+                    if admission_deadline is not None:
+                        remaining = min(remaining, admission_deadline - time.monotonic())
+                        if remaining <= 0 or not (busy_workers or blocked_accounts):
+                            raise
+                        # Account maintenance may release a lease without a local worker notification.
+                        if blocked_accounts:
+                            remaining = min(remaining, 1)
+                    elif not self._active or not (busy_workers or blocked_accounts):
+                        raise
+                    self._lock.wait(remaining)
+
+    def _reserve_initial(self, count, rejected_aliases, payload):
+        with self._lock:
+            try:
+                return self._reserve(count, rejected_aliases)
+            except CapacityError:
+                if self._waiting_for_admission >= self.admission_waiters:
+                    raise
+                self._waiting_for_admission += 1
+            try:
+                return self._reserve_continuation(count, rejected_aliases, payload,
+                                                  admission_wait=self.admission_wait_secs)
+            finally:
+                self._waiting_for_admission -= 1
+
     def _execute(self, reservation, payload):
         with self._lock:
             if (self._active.get(reservation.identifier) is not reservation or not reservation.approved):
@@ -311,6 +365,7 @@ class Dispatcher:
         finally:
             with self._lock:
                 self._active.pop(reservation.identifier)
+                self._lock.notify_all()
 
     def _submit_batch(self, reservations, payload):
         futures = {}
@@ -325,6 +380,7 @@ class Dispatcher:
                 # still holding their approved reservation can claim an account.
                 for reservation in reservations[len(futures):]:
                     self._active.pop(reservation.identifier)
+                self._lock.notify_all()
                 return futures, exc
         return futures, None
 
@@ -341,12 +397,17 @@ class Dispatcher:
         pool_lock_wait_ms = 0.0
         retry_limit = 0
         retry_rounds = 0
+        with self._lock:
+            self._active_requests += 1
         try:
             while len(data) < payload.n:
-                limit = retry_limit or payload.n - len(data)
+                limit = retry_limit or min(self.batch_concurrency, payload.n - len(data))
                 try:
                     remaining_time(payload)
-                    reservations, wait_ms = self._reserve(limit, excluded_aliases)
+                    if self.batch_concurrency == 1 and (data or retry_limit):
+                        reservations, wait_ms = self._reserve_continuation(limit, excluded_aliases, payload)
+                    else:
+                        reservations, wait_ms = self._reserve_initial(limit, excluded_aliases, payload)
                     pool_lock_wait_ms += wait_ms
                 except Exception as exc:
                     if isinstance(exc, CapacityError):
@@ -424,6 +485,8 @@ class Dispatcher:
                 retry_limit = 0
             return data
         finally:
+            with self._lock:
+                self._active_requests -= 1
             if initial_attempts:
                 event = "image_admission_reselection" if rejection_counts else "image_admission_attempts"
                 log_admission({"event": event, "rejected": dict(rejection_counts),

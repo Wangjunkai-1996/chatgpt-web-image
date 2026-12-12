@@ -217,6 +217,7 @@ def test_generation_fault_survives_optional_probe(monkeypatch, failure, expected
     _, identifier = ready()
     work = managed.claim_generation(identifier, 90)
     client = backend(200)
+    client._poll_image_results = lambda *_args, **_kwargs: ([], [])
     client.close = lambda: None
     monkeypatch.setattr(upstream, "_new_backend", lambda *_: client)
 

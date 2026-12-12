@@ -3,7 +3,7 @@ import base64
 import time
 
 from cgimg import http_diagnostics as diag
-from cgimg.http_image_poll import image_quota_denied, is_policy_refusal, recovery_image_ids
+from cgimg.http_image_poll import is_policy_refusal, recovery_image_ids
 from cgimg.http_image_trace import ImageResultError, is_image_quota_reply, needs_local_file
 from cgimg.http_managed import may_have_submitted
 
@@ -50,6 +50,7 @@ def recover_image_result(work, backend, last_output, *, timed_out_conversation=N
                 if not after_poll:
                     work.result_poll = (f"https://chatgpt.com/backend-api/conversation/{conversation_id}", deadline)
                 try:
+                    diag.enter(work, "poll")
                     document = backend._get_conversation(conversation_id)
                 finally:
                     work.result_poll = None
@@ -68,8 +69,6 @@ def recover_image_result(work, backend, last_output, *, timed_out_conversation=N
                         error = ImageResultError("image_result_missing")
                         diag.capture(work, error, stage="download", code="no_image", terminal_reason=error.reason)
                         raise error
-                elif image_quota_denied(document, conversation_id, message_id):
-                    raise ImageResultError("upstream_quota_exhausted")
                 if after_poll or not evidence.get("tool_invoked"):
                     break
                 delay = config.image_poll_interval_secs

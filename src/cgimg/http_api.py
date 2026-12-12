@@ -132,10 +132,12 @@ def _request_timeout() -> HTTPException:
     return failure(504, "image_request_timeout", "The image request deadline was exceeded.")
 
 
-def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> FastAPI:
+def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch_concurrency: int = 4,
+               admission_wait_secs: int = 0) -> FastAPI:
     if len(api_key) < 24:
         raise RuntimeError("CGIMG_API_KEY_FILE must contain a key of at least 24 characters")
-    dispatcher = Dispatcher(max_concurrency=max_concurrency)
+    dispatcher = Dispatcher(max_concurrency=max_concurrency, batch_concurrency=batch_concurrency,
+                            admission_wait_secs=admission_wait_secs)
     maintenance = Maintenance() if management else None
 
     @asynccontextmanager
@@ -143,7 +145,7 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
         limiter = anyio.to_thread.current_default_thread_limiter()
         previous_tokens = limiter.total_tokens
         # Blocking generation requests must not exhaust the framework's default 40.
-        limiter.total_tokens = max_concurrency + 8
+        limiter.total_tokens = max_concurrency + dispatcher.admission_waiters + 8
         if maintenance:
             maintenance.start()
         try:
@@ -208,7 +210,9 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None) -> Fa
         if not configured:
             raise failure(503, "upstream_not_configured", "Import a ChatGPT account first.")
         return {"status": "configured", "accounts": count,
-                "max_concurrency": max_concurrency, "active_images": dispatcher.active_count,
+                "max_concurrency": max_concurrency, **dispatcher.activity(),
+                "batch_concurrency": dispatcher.batch_concurrency,
+                "admission_wait_secs": dispatcher.admission_wait_secs,
                 "note": "Local account presence only; upstream quota is not probed."}
 
     @app.get("/v1/models", dependencies=[Depends(authenticate)])
@@ -295,4 +299,6 @@ def application() -> FastAPI:
     key_path = os.environ.get("CGIMG_API_KEY_FILE", "/run/secrets/cgimg_api_key")
     return create_app(Path(key_path).read_text(encoding="utf-8").strip(),
                       max_concurrency=int(os.environ.get("CGIMG_MAX_CONCURRENCY", "4")),
+                      batch_concurrency=int(os.environ.get("CGIMG_BATCH_CONCURRENCY", "1")),
+                      admission_wait_secs=int(os.environ.get("CGIMG_ADMISSION_WAIT_SECS", "0")),
                       management=http_management_api.Settings.from_env())
