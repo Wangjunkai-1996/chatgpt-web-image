@@ -4,9 +4,13 @@ from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import pytest
+from fastapi.testclient import TestClient
 
+from cgimg import http_event_log
+from cgimg.http_api import create_app
+from cgimg.http_capacity import log_admission
 from cgimg.http_image_trace import ImageResultError, REQUEST_ID_HEADER
-from tests.test_http_api import HEADERS, api
+from tests.test_http_api import HEADERS, KEY, api
 from tests.test_http_edits import post as edit
 from tests.test_http_image_sse import completed_image
 
@@ -78,3 +82,46 @@ def test_concurrent_generate_and_edit_keep_independent_request_ids(api, caplog):
         assert first.result(timeout=5).status_code == second.result(timeout=5).status_code == 200
     assert sorted((event["sub2api_request_id"], event["route"], event["response_images"])
                   for event in results(caplog)) == sorted([(generated, "generate", 2), (edited, "edit", 1)])
+
+
+def test_private_request_events_survive_application_recreation(monkeypatch, tmp_path):
+    directory = tmp_path / "image-events"
+    monkeypatch.setenv("CGIMG_IMAGE_EVENT_LOG_DIR", str(directory))
+    request_ids = [str(uuid4()), str(uuid4())]
+
+    for rid in request_ids:
+        app = create_app(KEY)
+        app.state.accounts = lambda: [object()]
+
+        def generate(payload):
+            log_admission({"event": "image_request_admission", "initial_wait_ms": 1.25,
+                           "prompt": payload.prompt, "lease": "private lease"},
+                          payload._sub2api_request_id, routine=True)
+            return [completed_image()]
+
+        app.state.generate = generate
+        with TestClient(app) as client:
+            response = client.post(GENERATE, headers={**HEADERS, REQUEST_ID_HEADER: rid},
+                                   json={"prompt": "private prompt", "n": 2})
+            assert response.status_code == 200
+
+    records = [json.loads(line) for line in (directory / "events.jsonl").read_text().splitlines()]
+    assert [(row["event"], row["sub2api_request_id"]) for row in records] == [
+        (event, rid) for rid in request_ids for event in ("image_request_admission", "image_request_result")
+    ]
+    assert records[0]["initial_wait_ms"] == 1.25 and records[1]["outcome"] == "partial"
+    assert all(row["at"].endswith("+00:00") for row in records)
+    assert all("prompt" not in row and "lease" not in row for row in records)
+    assert directory.stat().st_mode & 0o777 == 0o700
+
+
+def test_retained_image_events_rotate_with_bounded_backups(monkeypatch, tmp_path):
+    monkeypatch.setattr(http_event_log, "_MAX_BYTES", 196)
+    with http_event_log.image_event_log(str(tmp_path)):
+        for i in range(8):
+            http_event_log.retain_image_event({"event": "image_request_result", "duration_ms": i})
+    assert {path.name for path in tmp_path.iterdir()} == {
+        "events.jsonl", "events.jsonl.1", "events.jsonl.2", "events.jsonl.3",
+    }
+    newest = json.loads((tmp_path / "events.jsonl").read_text().splitlines()[-1])
+    assert newest["duration_ms"] == 7

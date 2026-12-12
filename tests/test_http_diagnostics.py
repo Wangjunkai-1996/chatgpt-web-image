@@ -6,6 +6,7 @@ import sys
 from types import SimpleNamespace
 
 from cgimg import http_diagnostics as diag, http_managed_usage as usage
+from cgimg.http_event_log import image_event_log
 
 
 def attempt():
@@ -77,6 +78,27 @@ def test_worker_timings_and_retry_share_diagnostic_channel(caplog, monkeypatch):
     assert timing["event"] == "image_worker_timing" and timing["outcome"] == "success"
     assert timing["sub2api_request_id"] == retry["sub2api_request_id"] == parent.sub2api_request_id
     assert timing["timing_ms"] == {"upscale_wait": 25, "upscale": 150, "worker": 2000}
+
+
+def test_worker_failure_and_timing_persist_after_diagnostic_channel_closes(tmp_path):
+    directory = tmp_path / "image-events"
+    work = SimpleNamespace(purpose="generate", image_route="generate", image_format="png",
+                           image_upscale="disabled", image_outcome="worker_failed",
+                           image_lease="private lease",
+                           sub2api_request_id="70f719c3-f06d-4f60-b06d-4f69c9c670fc")
+    account, lease = attempt()
+    with image_event_log(str(directory)), diag.channel(work):
+        diag.enter(work, "poll")
+        diag.timing(work, "worker", 2)
+        usage.settle(account, lease, "worker_failed", work=work)
+        assert (directory / "events.jsonl").read_text() == ""
+    failure, timing = [json.loads(line) for line in (directory / "events.jsonl").read_text().splitlines()]
+    assert (failure["event"], failure["stage"], failure["code"]) == (
+        "image_worker_failure", "poll", "worker_failed",
+    )
+    assert timing["event"] == "image_worker_timing" and timing["timing_ms"]["worker"] == 2000
+    assert failure["sub2api_request_id"] == timing["sub2api_request_id"] == work.sub2api_request_id
+    assert "lease" not in timing
 
 
 def test_diagnostics_io_failure_allows_worker_and_accounting(monkeypatch):

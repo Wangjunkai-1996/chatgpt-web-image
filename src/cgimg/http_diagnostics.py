@@ -13,6 +13,7 @@ from itertools import islice
 from uuid import uuid4
 
 from cgimg import __version__
+from cgimg.http_event_log import retain_image_event
 from cgimg.http_image_trace import ImageResultError, REQUEST_ID_ENV, RESULT_ERROR_CODES, request_id
 from cgimg.http_managed_schema import OBSERVATION_CODES, OBSERVATION_STAGES
 
@@ -39,6 +40,12 @@ _log = logging.getLogger(__name__)
 _timing_log = logging.getLogger("uvicorn.error")
 
 
+def _retain_parent_failure(work):
+    if entry := getattr(work, "image_failure_event", None):
+        retain_image_event(entry)
+        work.image_failure_event = None
+
+
 @contextmanager
 def channel(work):
     if work.purpose != "generate":
@@ -51,7 +58,10 @@ def channel(work):
     except OSError:
         # Diagnostics must not strand a claimed lease or stop a healthy job.
         _log.warning("image_worker_diagnostic_channel_unavailable")
-        yield {}
+        try:
+            yield {}
+        finally:
+            _retain_parent_failure(work)
         return
     with temporary as file:
         fd = file.fileno()
@@ -65,9 +75,12 @@ def channel(work):
             early = _read(fd, _MAX_FAULT, _STAGE_BYTES + _MAX_FAULT).split(b"\n", 1)
             if len(early) == 2:
                 _log.warning("%s", early[0].decode("ascii", "replace"))
+                with suppress(ValueError):
+                    retain_image_event(json.loads(early[0]))
             retry = _read(fd, 512, _RETRY_OFFSET).split(b"\n", 1)
             if len(retry) == 2:
                 _timing_log.info("%s", retry[0].decode("ascii", "replace"))
+            _retain_parent_failure(work)
             _log_timing(work, fd)
             work.diagnostic_fd = None
 
@@ -153,6 +166,7 @@ def _log_timing(work, fd):
         if sizes := getattr(work, "image_ipc_bytes", None):
             entry["ipc_bytes"] = sizes
         _timing_log.info("%s", json.dumps(entry, separators=(",", ":")))
+        retain_image_event(entry)
 
 
 def edit_upload_timing(correlation, started, reference_count, bytes_read):
@@ -177,6 +191,7 @@ def image_request_result(route, requested, images, status, transport, code, elap
     if correlation:
         entry["sub2api_request_id"] = correlation
     _timing_log.info("%s", json.dumps(entry, separators=(",", ":")))
+    retain_image_event(entry)
 
 
 def current_stage(work):
@@ -314,4 +329,8 @@ def failure(lease, code, work=None, exit_code=None):
         _write(work.diagnostic_fd, message.encode("ascii") + b"\n", _STAGE_BYTES + _MAX_FAULT)
     else:
         _log.warning("%s", message)
+        # The parent can settle while holding the account store lock. Write
+        # to the rotating log only when its diagnostic channel closes.
+        if getattr(work, "purpose", None) == "generate":
+            work.image_failure_event = entry
     return diagnostic, status

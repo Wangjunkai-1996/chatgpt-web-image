@@ -7,6 +7,7 @@ import time
 
 from cgimg.auth import reset_at
 from cgimg.http_accounts import ID_FIELD, MANAGED_FIELD, account_aliases
+from cgimg.http_event_log import retain_image_event
 from cgimg.http_image_trace import request_id
 from cgimg.http_leases import LEASE_FIELD, _active, busy_aliases
 
@@ -50,6 +51,7 @@ def log_admission(entry, correlation, *, routine=False):
     with suppress(Exception):
         logger = logging.getLogger("uvicorn.error" if routine else __name__)
         logger.log(logging.INFO if routine else logging.WARNING, "%s", json.dumps(entry, separators=(",", ":")))
+        retain_image_event(entry)
 
 
 def dispatch_lease_reasons(rows, now):

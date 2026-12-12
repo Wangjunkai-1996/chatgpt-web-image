@@ -194,7 +194,7 @@ mode `0600` 后启动。不要直接导入其他 OAuth 客户端的 refresh toke
 部署主机的 Docker 使用 `route_localnet=0` 时，可将 `CGIMG_MANAGEMENT_HOST_IP` 设为
 实际的私有网络网关，并在 AUTH 显式允许同一地址；
 不要绑定 `0.0.0.0` 或公网地址。
-唯一持久化目录是 `data`，保存账号凭据。
+持久化目录 `data` 保存账号凭据和独立轮转的图服诊断日志。
 镜像以源码提交标记并固定 ID，本机构建、归档校验后上传；生产不构建。
 运行用户 UID/GID `10030`、只读根文件系统、16 GiB 内存上限（不额外使用 swap）、4 核 CPU 配额；
 PID/thread 总上限 1088、nofile 8192。内存与 CPU 可由
@@ -212,6 +212,18 @@ PID/thread 总上限 1088、nofile 8192。内存与 CPU 可由
 可用账号少于并发上限时，以实际空闲账号数为准；只有一个账号时仍然串行。
 共享凭据通过文件锁逐账号更新，避免不同任务覆盖彼此刷新后的 Token 和额度。
 重复账号按 ID、邮箱和 Token 身份去重；近期有效额度提示可复用，避免每张都探测。
+
+每单默认串行时，可在 `.env` 设置 `CGIMG_BATCH_TWO_CANARY_PERCENT`，按有效网关请求 ID
+对四张静态文生图请求稳定分组，命中的请求每轮最多并行两张。取值 `0`–`100`，默认 `0`。
+灰度期间保持 `CGIMG_MAX_CONCURRENCY` 和超时配置，按组比较四图整单 P95 和完整交付率，
+同时观察单图 P95 和 429 率。`image_request_admission` 记录分组、实际派发的最大单轮张数、
+首轮等位和后续等位。`pool_lock_wait_ms` 单独记录账号池文件锁耗时。
+
+Compose 将脱敏的请求结果、等位时间、子任务阶段耗时和失败码保存在宿主机
+`data/image-events/events.jsonl`。当前文件与三份轮转文件各约 10 MiB，跨容器替换保留。
+日志目录由运行用户创建，已有目录需对组及其他用户关闭访问。如 `data` 无法由运行用户写入，
+部署前用 `install -d -o 10030 -g 10030 -m 0700 data/image-events` 准备日志目录。
+将 `CGIMG_IMAGE_EVENT_LOG_DIR` 设置为空可关闭文件留存，保留原有容器日志。
 
 调整并发时，在 `.env` 设置 `CGIMG_MAX_CONCURRENCY=128`（允许 1–128），
 然后只重建本服务，同时把 Sub2API 上游账号并发调成相同值。

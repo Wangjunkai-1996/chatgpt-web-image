@@ -5,9 +5,15 @@ from threading import Event, Lock
 
 import pytest
 
-from cgimg.http_api import ImageRequest
+from cgimg import http_dispatch
+from cgimg.http_api import ImageEditRequest, ImageRequest
 from cgimg.http_capacity import PreSubmissionRejection
 from cgimg.http_dispatch import CapacityError, Dispatcher
+from cgimg.http_image_trace import ImageResultError
+
+
+CANARY_ID = "52ea5dea-a5c6-11ef-9ab2-325096b39f00"
+CONTROL_ID = "52ea5dea-a5c6-11ef-9ab2-325096b39f01"
 
 
 def accounts(count):
@@ -52,9 +58,9 @@ class BlockingRunner:
 def make_dispatcher():
     created = []
 
-    def make(rows, run, limit=4, batch_concurrency=4):
+    def make(rows, run, limit=4, batch_concurrency=4, **settings):
         dispatcher = Dispatcher(max_concurrency=limit, run_image=run,
-                                load_accounts=lambda: rows, batch_concurrency=batch_concurrency)
+                                load_accounts=lambda: rows, batch_concurrency=batch_concurrency, **settings)
         created.append(dispatcher)
         return dispatcher
 
@@ -94,8 +100,11 @@ def test_serial_batches_share_global_capacity(make_dispatcher):
     assert run.peak == 2 and len(run.calls) == 8
 
 
-def test_started_serial_batch_waits_for_capacity(make_dispatcher, monkeypatch):
+@pytest.mark.parametrize("canary_percent", [0, 100])
+def test_started_batch_waits_for_capacity(make_dispatcher, monkeypatch, canary_percent):
     blocker_started, release_blocker, waiting = Event(), Event(), Event()
+    events = []
+    monkeypatch.setattr(http_dispatch, "log_admission", lambda entry, correlation, **_: events.append(entry))
 
     def run(identifier, request):
         if request.prompt == "other job":
@@ -103,7 +112,8 @@ def test_started_serial_batch_waits_for_capacity(make_dispatcher, monkeypatch):
             assert release_blocker.wait(5)
         return image(identifier)
 
-    dispatcher = make_dispatcher(accounts(1), run, limit=1, batch_concurrency=1)
+    dispatcher = make_dispatcher(accounts(1), run, limit=1, batch_concurrency=1,
+                                 batch_two_canary_percent=canary_percent)
     submit_batch, wait = dispatcher._submit_batch, dispatcher._lock.wait
     with ThreadPoolExecutor(max_workers=2) as callers:
         def submit_with_competitor(reservations, request):
@@ -120,12 +130,66 @@ def test_started_serial_batch_waits_for_capacity(make_dispatcher, monkeypatch):
 
         monkeypatch.setattr(dispatcher, "_submit_batch", submit_with_competitor)
         monkeypatch.setattr(dispatcher._lock, "wait", observe_wait)
-        task = callers.submit(dispatcher.generate, payload(4))
+        request = payload(4)
+        request._sub2api_request_id = CANARY_ID
+        task = callers.submit(dispatcher.generate, request)
         try:
             assert waiting.wait(5)
         finally:
             release_blocker.set()
         assert task.result(timeout=5) == image("0") * 4
+    event, = [entry for entry in events if entry["event"] == "image_request_admission" and entry["requested_images"] == 4]
+    assert event["batch_concurrency"] == (2 if canary_percent else 1)
+    assert event["cohort"] == ("batch_two" if canary_percent else "control")
+    assert event["max_wave_size"] == 1
+    assert event["continuation_wait_ms"] > 0
+    assert event["initial_wait_ms"] == event["pool_lock_wait_ms"] == 0
+
+
+def test_batch_two_canary_selects_only_static_four_image_generations(make_dispatcher):
+    dispatcher = make_dispatcher(accounts(4), lambda identifier, _: image(identifier),
+                                 batch_concurrency=1, batch_two_canary_percent=10)
+    for request, correlation, cohort in (
+        (payload(4), CANARY_ID.upper(), "batch_two"),
+        (payload(4), CONTROL_ID, "control"),
+        (payload(4), None, "control"),
+        (payload(4), "invalid", "control"),
+        (payload(), CANARY_ID, "ineligible"),
+        (payload(3), CANARY_ID, "ineligible"),
+        (ImageRequest(prompt="tree", model="gpt-image-2.6-flare", output_format="gif", n=4),
+         CANARY_ID, "ineligible"),
+        (ImageEditRequest(prompt="tree", n=4, reference_images=("data:image/png;base64,aA==",)),
+         CANARY_ID, "ineligible"),
+    ):
+        request._sub2api_request_id = correlation
+        assert dispatcher._batch_cohort(request) == cohort
+
+
+def test_batch_two_canary_keeps_confirmed_sibling_when_result_is_unknown(make_dispatcher, monkeypatch):
+    run = BlockingRunner(2)
+    events = []
+    monkeypatch.setattr(http_dispatch, "log_admission", lambda entry, correlation, **_: events.append(entry))
+
+    def run_with_timeout(identifier, request):
+        result = run(identifier, request)
+        if identifier == "0":
+            raise ImageResultError("result_poll_timeout")
+        return result
+
+    dispatcher = make_dispatcher(accounts(4), run_with_timeout, batch_concurrency=1, batch_two_canary_percent=10)
+    request = payload(4)
+    request._sub2api_request_id = CANARY_ID
+    with ThreadPoolExecutor(max_workers=1) as callers:
+        future = callers.submit(dispatcher.generate, request)
+        try:
+            assert run.entered.wait(5)
+            assert run.peak == dispatcher.active_count == 2
+        finally:
+            run.release.set()
+        assert future.result(timeout=5) == image("1")
+    assert sorted(run.calls) == ["0", "1"]
+    event, = [entry for entry in events if entry["event"] == "image_request_admission"]
+    assert event["max_wave_size"] == 2
 
 
 @pytest.mark.parametrize("uncertain", [False, True])

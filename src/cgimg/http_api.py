@@ -19,6 +19,7 @@ from cgimg.http_capacity import (AuthenticationUnavailable, NoAccountsConfigured
                                  RequestDeadlineExceeded, eligible_account_count)
 from cgimg.http_dispatch import CapacityError, Dispatcher
 from cgimg.http_edits import MAX_REFERENCE_IMAGES, read_edit_request, validate_reference_sources
+from cgimg.http_event_log import image_event_log
 from cgimg import http_diagnostics as diag, http_dispatch, http_management_api
 from cgimg.http_maintenance import Maintenance
 from cgimg.http_image_models import ImageModel, IMPLEMENTED_WEB_MODELS, MAX_GIF_FRAMES, MAX_GIF_PIXELS
@@ -134,11 +135,11 @@ def _request_timeout() -> HTTPException:
 
 
 def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch_concurrency: int = 4,
-               admission_wait_secs: int = 0) -> FastAPI:
+               admission_wait_secs: int = 0, batch_two_canary_percent: int = 0) -> FastAPI:
     if len(api_key) < 24:
         raise RuntimeError("CGIMG_API_KEY_FILE must contain a key of at least 24 characters")
     dispatcher = Dispatcher(max_concurrency=max_concurrency, batch_concurrency=batch_concurrency,
-                            admission_wait_secs=admission_wait_secs)
+                            admission_wait_secs=admission_wait_secs, batch_two_canary_percent=batch_two_canary_percent)
     maintenance = Maintenance() if management else None
 
     @asynccontextmanager
@@ -147,15 +148,16 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         previous_tokens = limiter.total_tokens
         # Blocking generation requests must not exhaust the framework's default 40.
         limiter.total_tokens = max_concurrency + dispatcher.admission_waiters + 8
-        if maintenance:
-            maintenance.start()
-        try:
-            yield
-        finally:
+        with image_event_log(os.environ.get("CGIMG_IMAGE_EVENT_LOG_DIR")):
             if maintenance:
-                maintenance.close()
-            dispatcher.close()
-            limiter.total_tokens = previous_tokens
+                maintenance.start()
+            try:
+                yield
+            finally:
+                if maintenance:
+                    maintenance.close()
+                dispatcher.close()
+                limiter.total_tokens = previous_tokens
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.generate = dispatcher.generate
@@ -213,6 +215,7 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         return {"status": "configured", "accounts": count,
                 "max_concurrency": max_concurrency, **dispatcher.activity(),
                 "batch_concurrency": dispatcher.batch_concurrency,
+                "batch_two_canary_percent": dispatcher.batch_two_canary_percent,
                 "admission_wait_secs": dispatcher.admission_wait_secs,
                 "note": "Local account presence only; upstream quota is not probed."}
 
@@ -303,5 +306,6 @@ def application() -> FastAPI:
     return create_app(Path(key_path).read_text(encoding="utf-8").strip(),
                       max_concurrency=int(os.environ.get("CGIMG_MAX_CONCURRENCY", "4")),
                       batch_concurrency=int(os.environ.get("CGIMG_BATCH_CONCURRENCY", "1")),
+                      batch_two_canary_percent=int(os.environ.get("CGIMG_BATCH_TWO_CANARY_PERCENT", "0")),
                       admission_wait_secs=int(os.environ.get("CGIMG_ADMISSION_WAIT_SECS", "0")),
                       management=http_management_api.Settings.from_env())

@@ -1,5 +1,6 @@
 """Real ASGI requests must exceed the framework's default 40 blocking threads."""
 import asyncio
+import json
 from threading import Event, Lock
 import time
 
@@ -8,6 +9,7 @@ import pytest
 
 from cgimg.http_api import application, create_app
 from cgimg.http_dispatch import Dispatcher
+from cgimg.http_image_trace import REQUEST_ID_HEADER
 
 
 KEY = "capacity-test-key-with-no-production-use"
@@ -109,10 +111,33 @@ def test_runtime_image_batch_concurrency(monkeypatch, tmp_path, setting, expecte
         assert ready["max_concurrency"] == 4
 
 
-@pytest.mark.parametrize("request_timeout", [False, True])
-def test_initial_wait_preserves_health_and_shared_deadline(monkeypatch, request_timeout):
+@pytest.mark.parametrize(("setting", "expected"), [(None, 0), ("37", 37), ("100", 100), ("-1", None), ("101", None)])
+def test_runtime_batch_two_canary_percent(monkeypatch, tmp_path, setting, expected):
+    from fastapi.testclient import TestClient
+
+    key_file = tmp_path / "api-key"
+    key_file.write_text(KEY)
+    monkeypatch.setenv("CGIMG_API_KEY_FILE", str(key_file))
+    if setting is None:
+        monkeypatch.delenv("CGIMG_BATCH_TWO_CANARY_PERCENT", raising=False)
+    else:
+        monkeypatch.setenv("CGIMG_BATCH_TWO_CANARY_PERCENT", setting)
+    if expected is None:
+        with pytest.raises(ValueError, match="CGIMG_BATCH_TWO_CANARY_PERCENT must be between 0 and 100"):
+            application()
+        return
+    app = application()
+    app.state.accounts = lambda: [{}]
+    with TestClient(app) as client:
+        assert client.get("/readyz", headers=HEADERS).json()["batch_two_canary_percent"] == expected
+
+
+@pytest.mark.parametrize("result", ["success", "request_timeout", "admission_timeout"])
+def test_initial_wait_preserves_health_and_shared_deadline(monkeypatch, caplog, result):
     from cgimg import http_api
 
+    caplog.set_level("INFO", logger="uvicorn.error")
+    request_ids = [f"52ea5dea-a5c6-11ef-9ab2-325096b39f0{i}" for i in range(3)]
     rows = [{"_cgimg_http_id": "a", "user_id": "fake", "access_token": "test"}]
     entered, release = Event(), Event()
 
@@ -121,19 +146,21 @@ def test_initial_wait_preserves_health_and_shared_deadline(monkeypatch, request_
         assert release.wait(5), "capacity test did not release worker"
         return [{"b64_json": "cG5n"}]
 
+    admission_wait_secs = 1 if result == "admission_timeout" else 5
     dispatcher = Dispatcher(1, run_image=run_image, load_accounts=lambda: rows,
-                            batch_concurrency=1, admission_wait_secs=5)
+                            batch_concurrency=1, admission_wait_secs=admission_wait_secs)
     monkeypatch.setattr(http_api, "Dispatcher", lambda **kwargs: dispatcher)
-    monkeypatch.setenv("CGIMG_TASK_TIMEOUT", "1" if request_timeout else "10")
-    app = create_app(KEY, max_concurrency=1, batch_concurrency=1, admission_wait_secs=5)
+    monkeypatch.setenv("CGIMG_TASK_TIMEOUT", "1" if result == "request_timeout" else "10")
+    app = create_app(KEY, max_concurrency=1, batch_concurrency=1, admission_wait_secs=admission_wait_secs)
     app.state.accounts = lambda: rows
 
     async def exercise():
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-                async def generate():
-                    return await client.post("/v1/images/generations", headers=HEADERS,
+                async def generate(index):
+                    headers = {**HEADERS, REQUEST_ID_HEADER: request_ids[index]}
+                    return await client.post("/v1/images/generations", headers=headers,
                                              json={"prompt": "local test", "n": 1})
 
                 async def ready():
@@ -141,28 +168,30 @@ def test_initial_wait_preserves_health_and_shared_deadline(monkeypatch, request_
                     assert response.status_code == 200
                     return response.json()
 
-                first = asyncio.create_task(generate())
+                first = asyncio.create_task(generate(0))
                 second = None
                 try:
                     async with asyncio.timeout(2):
                         while not entered.is_set():
                             await asyncio.sleep(0.01)
-                        second = asyncio.create_task(generate())
+                        second = asyncio.create_task(generate(1))
                         while (await ready())["waiting_image_requests"] == 0:
                             await asyncio.sleep(0.01)
                     assert (await client.get("/healthz")).json() == {"status": "ok"}
                     status = await ready()
                     assert status["active_images"] == 1
                     assert status["active_image_requests"] == 2
-                    assert status["admission_wait_secs"] == 5
+                    assert status["admission_wait_secs"] == admission_wait_secs
                     assert not second.done()
-                    overflow = await asyncio.wait_for(generate(), 0.5)
+                    overflow = await asyncio.wait_for(generate(2), 0.5)
                     assert overflow.status_code == 429
-                    if request_timeout:
+                    if result == "request_timeout":
                         response = await asyncio.wait_for(second, 2)
                         assert response.status_code == 504
                         assert response.json()["error"]["code"] == "image_request_timeout"
                         assert (await ready())["waiting_image_requests"] == 0
+                    elif result == "admission_timeout":
+                        assert (await asyncio.wait_for(second, 2)).status_code == 429
                     else:
                         release.set()
                         assert (await asyncio.wait_for(second, 2)).status_code == 200
@@ -174,3 +203,11 @@ def test_initial_wait_preserves_health_and_shared_deadline(monkeypatch, request_
                 assert (await ready())["active_image_requests"] == 0
 
     asyncio.run(exercise())
+    events = {entry["sub2api_request_id"]: entry for record in caplog.records
+              if record.getMessage().startswith('{"event":"image_request_admission"')
+              for entry in (json.loads(record.getMessage()),)}
+    first, second, overflow = (events[identifier] for identifier in request_ids)
+    assert first["initial_wait_ms"] == overflow["initial_wait_ms"] == 0
+    assert second["initial_wait_ms"] > 0
+    assert second["max_wave_size"] == (1 if result == "success" else 0)
+    assert overflow["max_wave_size"] == 0 and overflow["cohort"] == "ineligible"

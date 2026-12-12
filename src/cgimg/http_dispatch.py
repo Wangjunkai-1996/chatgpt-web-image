@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 import os
 import subprocess
@@ -16,7 +17,7 @@ from cgimg.http_accounts import account_aliases, cooldown_account, load_dispatch
 from cgimg.http_capacity import (AuthenticationUnavailable, CapacityError, NoAccountsConfigured,
                                  PreSubmissionRejection, RequestDeadlineExceeded,
                                  candidate_exclusion, log_admission, positive_quota_hint)
-from cgimg.http_image_trace import ImageResultError, WORKER_DEADLINE_ENV
+from cgimg.http_image_trace import ImageResultError, WORKER_DEADLINE_ENV, request_id
 from cgimg.http_leases import LeaseBusy, busy_aliases, claim_account, release_account
 from cgimg import http_diagnostics as diag, http_managed, http_managed_usage, http_upscale_slots
 from cgimg.super_resolution import SuperResolutionError, inference_threads
@@ -238,17 +239,20 @@ class Reservation:
 
 class Dispatcher:
     def __init__(self, max_concurrency=4, run_image=run_image, load_accounts=None, *,
-                 batch_concurrency=4, admission_wait_secs=0):
+                 batch_concurrency=4, admission_wait_secs=0, batch_two_canary_percent=0):
         if not 1 <= max_concurrency <= 128:
             raise ValueError("CGIMG_MAX_CONCURRENCY must be between 1 and 128")
         if type(batch_concurrency) is not int or not 1 <= batch_concurrency <= 4:
             raise ValueError("CGIMG_BATCH_CONCURRENCY must be between 1 and 4")
         if type(admission_wait_secs) is not int or not 0 <= admission_wait_secs <= 120:
             raise ValueError("CGIMG_ADMISSION_WAIT_SECS must be between 0 and 120")
+        if type(batch_two_canary_percent) is not int or not 0 <= batch_two_canary_percent <= 100:
+            raise ValueError("CGIMG_BATCH_TWO_CANARY_PERCENT must be between 0 and 100")
         http_upscale_slots.concurrency()
         inference_threads()
         self.max_concurrency = max_concurrency
         self.batch_concurrency = batch_concurrency
+        self.batch_two_canary_percent = batch_two_canary_percent
         self.admission_wait_secs = admission_wait_secs
         self.admission_waiters = min(max_concurrency, 8) if admission_wait_secs else 0
         self._waiting_for_admission = 0
@@ -273,7 +277,7 @@ class Dispatcher:
                 "waiting_image_requests": self._waiting_for_admission,
             }
 
-    def _reserve(self, count, rejected_aliases):
+    def _reserve(self, count, rejected_aliases, timings):
         with self._lock:
             slots = min(count, self.max_concurrency - len(self._active))
             if slots <= 0:
@@ -282,6 +286,7 @@ class Dispatcher:
             counts = {}
             if self._load is None:
                 pool = load_dispatch_pool()
+                timings["pool_lock_wait_ms"] += pool.lock_wait_ms
                 if not pool.configured:
                     raise NoAccountsConfigured()
                 counts["configured_rows"] = pool.configured
@@ -317,15 +322,15 @@ class Dispatcher:
             for reservation in chosen:
                 self._last_used[reservation.identifier] = time.monotonic()
                 self._active[reservation.identifier] = reservation
-            return chosen, counts.get("pool_lock_wait_ms", 0.0)
+            return chosen
 
-    def _reserve_continuation(self, count, rejected_aliases, payload, *, admission_wait=None):
+    def _reserve_continuation(self, count, rejected_aliases, payload, timings, wait_phase, *, admission_wait=None):
         admission_deadline = None if admission_wait is None else time.monotonic() + admission_wait
         with self._lock:
             while True:
                 remaining_time(payload)
                 try:
-                    return self._reserve(count, rejected_aliases)
+                    return self._reserve(count, rejected_aliases, timings)
                 except CapacityError as exc:
                     blocked_accounts = _BUSY_ALTERNATIVES & exc.snapshot.get("excluded_rows", {}).keys()
                     busy_workers = exc.snapshot["reason"] == "worker_limit"
@@ -339,18 +344,22 @@ class Dispatcher:
                             remaining = min(remaining, 1)
                     elif not self._active or not (busy_workers or blocked_accounts):
                         raise
-                    self._lock.wait(remaining)
+                    started = time.monotonic()
+                    try:
+                        self._lock.wait(remaining)
+                    finally:
+                        timings[wait_phase] += (time.monotonic() - started) * 1000
 
-    def _reserve_initial(self, count, rejected_aliases, payload):
+    def _reserve_initial(self, count, rejected_aliases, payload, timings, wait_phase):
         with self._lock:
             try:
-                return self._reserve(count, rejected_aliases)
+                return self._reserve(count, rejected_aliases, timings)
             except CapacityError:
                 if self._waiting_for_admission >= self.admission_waiters:
                     raise
                 self._waiting_for_admission += 1
             try:
-                return self._reserve_continuation(count, rejected_aliases, payload,
+                return self._reserve_continuation(count, rejected_aliases, payload, timings, wait_phase,
                                                   admission_wait=self.admission_wait_secs)
             finally:
                 self._waiting_for_admission -= 1
@@ -384,34 +393,46 @@ class Dispatcher:
                 return futures, exc
         return futures, None
 
+    def _batch_cohort(self, payload):
+        if payload.n != 4 or hasattr(payload, "reference_images") or payload.output_format == "gif":
+            return "ineligible"
+        if self.batch_concurrency == 1 and self.batch_two_canary_percent:
+            if correlation := request_id(payload._sub2api_request_id):
+                bucket = int.from_bytes(sha256(correlation.encode("ascii")).digest(), "big") % 100
+                if bucket < self.batch_two_canary_percent:
+                    return "batch_two"
+        return "control"
+
     def generate(self, payload):
         # Copies for all initial/batch/replacement workers retain one deadline.
         # Keep a reusable caller-owned model free of this request's timing state.
         payload = payload.model_copy()
-        remaining_time(payload)
+        cohort = self._batch_cohort(payload)
+        batch_concurrency = 2 if cohort == "batch_two" else self.batch_concurrency
+        timings = dict(initial_wait_ms=0.0, continuation_wait_ms=0.0, pool_lock_wait_ms=0.0)
+        max_wave_size = 0
         data = []
         excluded_aliases = set()
         rejection_counts = Counter()
         retry_count = retry_success = retry_unavailable = 0
         initial_attempts = initial_conflicts = 0
-        pool_lock_wait_ms = 0.0
         retry_limit = 0
         retry_rounds = 0
         with self._lock:
             self._active_requests += 1
         try:
+            remaining_time(payload)
             while len(data) < payload.n:
-                limit = retry_limit or min(self.batch_concurrency, payload.n - len(data))
+                limit = retry_limit or min(batch_concurrency, payload.n - len(data))
+                continuing = bool(data or retry_limit)
+                wait_phase = "continuation_wait_ms" if continuing else "initial_wait_ms"
                 try:
                     remaining_time(payload)
-                    if self.batch_concurrency == 1 and (data or retry_limit):
-                        reservations, wait_ms = self._reserve_continuation(limit, excluded_aliases, payload)
+                    if self.batch_concurrency == 1 and continuing:
+                        reservations = self._reserve_continuation(limit, excluded_aliases, payload, timings, wait_phase)
                     else:
-                        reservations, wait_ms = self._reserve_initial(limit, excluded_aliases, payload)
-                    pool_lock_wait_ms += wait_ms
+                        reservations = self._reserve_initial(limit, excluded_aliases, payload, timings, wait_phase)
                 except Exception as exc:
-                    if isinstance(exc, CapacityError):
-                        pool_lock_wait_ms += exc.snapshot.get("pool_lock_wait_ms", 0.0)
                     if retry_limit and isinstance(exc, (CapacityError, NoAccountsConfigured)):
                         retry_unavailable += retry_limit
                     if data:
@@ -423,6 +444,7 @@ class Dispatcher:
                         raise ImageResultError("upstream_quota_exhausted") from None
                     raise
                 futures, submit_error = self._submit_batch(reservations, payload)
+                max_wave_size = max(max_wave_size, len(futures))
                 other_failure = submit_error is not None
                 result_errors = set()
                 upscale_error = None
@@ -487,11 +509,16 @@ class Dispatcher:
         finally:
             with self._lock:
                 self._active_requests -= 1
+            timings = {name: round(value, 3) for name, value in timings.items()}
+            log_admission({"event": "image_request_admission", "cohort": cohort,
+                           "requested_images": payload.n, "batch_concurrency": batch_concurrency,
+                           "max_wave_size": max_wave_size, **timings},
+                          payload._sub2api_request_id, routine=True)
             if initial_attempts:
                 event = "image_admission_reselection" if rejection_counts else "image_admission_attempts"
                 log_admission({"event": event, "rejected": dict(rejection_counts),
                                "initial_attempts": initial_attempts, "initial_conflicts": initial_conflicts,
-                               "pool_lock_wait_ms": round(pool_lock_wait_ms, 3),
+                               "pool_lock_wait_ms": timings["pool_lock_wait_ms"],
                                "retry_attempts": retry_count, "retry_successes": retry_success,
                                "retry_unavailable": retry_unavailable},
                               payload._sub2api_request_id, routine=not rejection_counts)
