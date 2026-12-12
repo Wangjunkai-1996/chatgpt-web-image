@@ -93,6 +93,7 @@ def test_managed_worker_copies_correlation(monkeypatch):
     ("generate", None, 502, "image_generation_failed", None),
     ("generate", "local_file_required", 422, "image_local_file_required", "prompt"),
     ("stream", "text_only_response", 502, "image_text_only", None),
+    ("generate", "image_result_missing", 502, "image_result_missing", None),
     ("edit", "image_result_missing", 502, "image_result_missing", None),
     ("edit", "upstream_quota_exhausted", 502, "image_upstream_quota_exhausted", None),
 ])

@@ -93,11 +93,14 @@ def observe_conversation(conversation, work):
 
 
 def needs_local_file(evidence, reply):
-    # ponytail: match explicit final replies in Chinese and English. Keep
-    # polling ambiguous replies until upstream supplies a typed terminal state.
-    return (isinstance(reply, str) and evidence.get("saw_done")
-            and not any(evidence.get(key) for key in ("saw_image_ref", "image_turn", "moderation_blocked", "stream_error"))
-            and bool(_LOCAL_FILE_REPLY.search(reply[:8000])))
+    # A tool signal keeps the outcome ambiguous even if the reply mentions local files.
+    return (
+        isinstance(reply, str) and evidence.get("saw_done")
+        and not any(evidence.get(key) for key in (
+            "tool_invoked", "saw_image_ref", "image_turn", "moderation_blocked", "stream_error",
+        ))
+        and bool(_LOCAL_FILE_REPLY.search(reply[:8000]))
+    )
 
 
 def is_image_quota_reply(reply):

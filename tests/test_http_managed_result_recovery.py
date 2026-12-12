@@ -25,11 +25,18 @@ RESULT_PATH = "/backend-api/conversation/this-submission"
     "no_id", "nested_untrusted_id", "conflicting_ids",
     "plain_chat", "missing_done", "reset", "stream_block", "poll_block", "revoked", "expired",
     "explicit_refusal", "error_envelope", "wrapped_error",
-    "local_desktop", "local_project", "local_script",
+    "local_desktop", "local_project", "local_script", "local_tool_late", "local_tool_missing", "local_tool_no_id",
 ])
 def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, monkeypatch, caplog, backend, case):
     after_poll = case in {"already_polled", "polled_late_image", "polled_missing_file"}
-    succeeds = case in {"late_image", "late_download", "polled_late_image"}
+    succeeds = case in {"late_image", "late_download", "polled_late_image", "local_tool_late"}
+    local_without_tool = case in {"local_desktop", "local_project", "local_script"}
+    missing_result = case in {"local_tool_missing", "local_tool_no_id"}
+    expected_empty_reason = None
+    if local_without_tool:
+        expected_empty_reason = "local_file_required"
+    elif missing_result:
+        expected_empty_reason = "image_result_missing"
     work = generation_work(tmp_path, monkeypatch)
     now = [time.monotonic()]
     work.deadline = now[0] + (10 if after_poll else 3)
@@ -63,13 +70,13 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
     encoded = image_result().data[0]["b64_json"]
 
     def stream():
-        metadata = {"tool_invoked": case != "plain_chat"}
+        metadata = {"tool_invoked": case != "plain_chat" and not local_without_tool}
         if after_poll:
             metadata["turn_use_case"] = "image gen"
         event = {"type": "server_ste_metadata", "metadata": metadata}
         if case == "nested_untrusted_id":
             event["metadata"]["conversation_id"] = "this-submission"
-        elif case != "no_id":
+        elif case not in {"no_id", "local_tool_no_id"}:
             event["v"] = {"conversation_id": "this-submission"}
         yield b"data: " + json.dumps(event).encode()
         if case == "conflicting_ids":
@@ -91,6 +98,8 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
             "local_project": "请把项目文件发到这里，最好连同前几版的参数记录一起上传。",
             "local_script": "Please upload your script before I can render the changes.",
         }.get(case, "Working on it.")
+        if case.startswith("local_tool_"):
+            reply = "Please upload the project files."
         message = {"author": {"role": "assistant"}, "content": {"content_type": "text", "parts": [reply]}}
         yield b"data: " + json.dumps({"message": message}).encode()
         if case == "reset":
@@ -122,7 +131,7 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
             mapping["reply"] = {"id": "reply", "parent": user_id, "message": {
                 "id": "reply", "author": {"role": "assistant"}, "metadata": {"moderation_response": {"blocked": True}},
             }}
-        if (case == "late_download" or (case == "late_image" and len(reads) == 2)
+        if (case == "late_download" or (case in {"late_image", "local_tool_late"} and len(reads) == 2)
                 or (case in {"polled_late_image", "polled_missing_file"} and len(reads) == 5)):
             document["current_node"] = "output"
             mapping["output"] = {"id": "output", "parent": user_id, "message": {
@@ -171,8 +180,8 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
         else:
             result = adapter.generate_images(payload, work)
             assert result == ([{"b64_json": encoded}] if succeeds else [])
-        if case.startswith("local_"):
-            assert diag.result_error(parent).reason == "local_file_required"
+        if expected_empty_reason:
+            assert diag.result_error(parent).reason == expected_empty_reason
             work.diagnostic_child = False
             usage.finish(work, "no_image", exit_code=0)
         if case == "already_polled":
@@ -184,6 +193,9 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
         assert len(reads) == 5  # The vendor window and one final GET of the same submission.
     elif succeeds or case == "poll_block":
         assert len(reads) == (2 if succeeds else 1)
+    elif case == "local_tool_missing":
+        assert reads
+        assert all(started < work.deadline for started in reads)
     elif case != "never_ready":
         assert not reads
     timing, = [json.loads(r.getMessage()) for r in caplog.records
@@ -193,13 +205,13 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
         assert 0 <= timings["result_recovery"] <= 3000
     elif succeeds:
         assert timings["result_recovery"] == 1000
-    elif case == "never_ready":
+    elif case in {"never_ready", "local_tool_missing"}:
         assert 0 < timings["result_recovery"] <= 3000
     elif case != "poll_block":
         assert "result_recovery" not in timings
     if succeeds:
         usage.finish(work)
-    elif not case.startswith("local_"):
+    elif not expected_empty_reason:
         usage.finish(work, "worker_failed", exit_code=1)
     row = managed.query("model-test", 1)["row"]
     event, = row["recent_usage"]
@@ -207,9 +219,12 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
     if case == "polled_missing_file":
         assert event["diagnostic"]["stage"] == "download"
         assert "image_poll_timeout" not in event
-    if case.startswith("local_"):
+    if expected_empty_reason:
         assert event["code"] == "no_image"
-        assert event["diagnostic"]["code"] == "image_local_file_required"
+        assert event["diagnostic"]["code"] == (
+            "image_local_file_required" if local_without_tool else "image_result_missing"
+        )
+    if local_without_tool:
         assert event["diagnostic"]["stage"] == "stream"
     if succeeds:
         assert row["quota_remaining"] == 1
