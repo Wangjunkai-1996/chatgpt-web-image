@@ -30,6 +30,12 @@ _INTEGER_FIELDS = {"n", "frame_count", "frame_duration_ms"}
 _NOOP_FIELDS = {"background": "auto", "moderation": "auto"}
 
 
+class _ReferenceImageError(HTTPException):
+    def __init__(self, reason: str, message: str):
+        super().__init__(400, {"code": "invalid_request", "param": "image", "message": message})
+        self.reason = reason
+
+
 def validate_reference_sources(images: tuple[str, ...]) -> tuple[str, ...]:
     """Reject paths/URLs again when an internal worker payload is deserialized."""
     prefixes = tuple(f"data:{mime};base64," for mime in _MIME_TYPES.values())
@@ -54,7 +60,7 @@ def _reference_image(upload: UploadFile, number: int, remaining_pixels: int) -> 
     label = f"Reference image {number}"
     raw = upload.file.read(MAX_REFERENCE_BYTES + 1)
     if not raw:
-        raise invalid_image_request(f"{label} is empty.", "image")
+        raise _ReferenceImageError("empty_file", f"{label} is empty.")
     if len(raw) > MAX_REFERENCE_BYTES:
         raise _TooLarge("reference upload exceeds byte limit")
     try:
@@ -62,25 +68,25 @@ def _reference_image(upload: UploadFile, number: int, remaining_pixels: int) -> 
             mime = _MIME_TYPES.get(image.format)
             if mime is None:
                 detected = _DIAGNOSTIC_MIME_TYPES.get(image.format, "unrecognized format")
-                raise invalid_image_request(f"{label} has an unsupported format ({detected}). Use PNG, JPEG or WebP.", "image")
+                raise _ReferenceImageError("unsupported_format", f"{label} has an unsupported format ({detected}). Use PNG, JPEG or WebP.")
             if upload.content_type not in (None, "", "application/octet-stream", mime):
                 declared = upload.content_type if upload.content_type in _DIAGNOSTIC_MIME_TYPES.values() else "unrecognized MIME type"
-                raise invalid_image_request(f"{label} has a MIME type mismatch (declared {declared}, detected {mime}).", "image")
+                raise _ReferenceImageError("mime_mismatch", f"{label} has a MIME type mismatch (declared {declared}, detected {mime}).")
             pixels = image.width * image.height
             if pixels > MAX_REFERENCE_PIXELS:
-                raise invalid_image_request(f"{label} exceeds the per-image limit of {MAX_REFERENCE_PIXELS} pixels.", "image")
+                raise _ReferenceImageError("image_pixel_limit", f"{label} exceeds the per-image limit of {MAX_REFERENCE_PIXELS} pixels.")
             if pixels > remaining_pixels:
-                raise invalid_image_request(f"{label} exceeds the combined limit of {MAX_REFERENCE_TOTAL_PIXELS} pixels.", "image")
+                raise _ReferenceImageError("total_pixel_limit", f"{label} exceeds the combined limit of {MAX_REFERENCE_TOTAL_PIXELS} pixels.")
             if getattr(image, "n_frames", 1) != 1:
-                raise invalid_image_request(f"{label} is animated. Use a single-frame image.", "image")
+                raise _ReferenceImageError("animated_image", f"{label} is animated. Use a single-frame image.")
             image.verify()
         # Verify alone does not decode JPEG scan data or catch all truncated files.
         with Image.open(io.BytesIO(raw)) as image:
             image.load()
     except Image.DecompressionBombError:
-        raise invalid_image_request(f"{label} exceeds the per-image limit of {MAX_REFERENCE_PIXELS} pixels.", "image") from None
+        raise _ReferenceImageError("image_pixel_limit", f"{label} exceeds the per-image limit of {MAX_REFERENCE_PIXELS} pixels.") from None
     except (OSError, SyntaxError, ValueError, EOFError, struct.error):
-        raise invalid_image_request(f"{label} could not be decoded. Upload a valid PNG, JPEG or WebP file.", "image") from None
+        raise _ReferenceImageError("decode_failed", f"{label} could not be decoded. Upload a valid PNG, JPEG or WebP file.") from None
     return f"data:{mime};base64," + base64.b64encode(raw).decode("ascii"), pixels
 
 
@@ -150,6 +156,9 @@ async def read_edit_request(request, request_type):
         if not parser.complete:
             raise invalid_image_request("Incomplete multipart body. Include the closing boundary.")
         return await anyio.to_thread.run_sync(_validated_request, form, request_type)
+    except _ReferenceImageError as exc:
+        request.state.image_reference_failure = exc.reason
+        raise
     except _TooLarge:
         raise HTTPException(413, {"code": "image_upload_too_large", "message": "Reference upload exceeds the size limit."}) from None
     except ValidationError as exc:

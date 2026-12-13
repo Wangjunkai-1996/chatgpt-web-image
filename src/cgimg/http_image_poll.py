@@ -56,17 +56,19 @@ def _image_tool(message):
             or (isinstance(metadata, dict) and metadata.get("async_task_type") == "image_gen"))
 
 
-def explicit_policy_block(envelope):
+def explicit_policy_block(envelope, *, allow_moderation_code=False):
     if not isinstance(envelope, dict):
         return False
     moderation = envelope.get("moderation_response")
     error = envelope.get("error")
+    codes = ("content_policy_violation", "moderation_blocked") if allow_moderation_code else ("content_policy_violation",)
     return ((isinstance(moderation, dict) and moderation.get("blocked") is True)
-            or (isinstance(error, dict) and "content_policy_violation" in (error.get("code"), error.get("type"))))
+            or (isinstance(error, dict) and any(error.get(key) in codes for key in ("code", "type"))))
 
 
 def poll_policy_error(document, *, exact_turn=False):
     failed = False
+    refusal = ""
     types = (None, "text", "multimodal_text") if exact_turn else (None, "text")
     for node in (document.get("mapping") or {}).values():
         message = (node or {}).get("message") or {}
@@ -81,7 +83,9 @@ def poll_policy_error(document, *, exact_turn=False):
             if not isinstance(envelope, dict):
                 continue
             error = envelope.get("error")
-            if explicit_policy_block(envelope):
+            if explicit_policy_block(envelope, allow_moderation_code=exact_turn and status != "in_progress"):
+                if exact_turn:
+                    raise ImageResultError("content_policy_violation")
                 return "Image request blocked by upstream moderation."
             if image_tool and status != "in_progress" and (error or envelope.get("is_error") is True):
                 failed = True
@@ -90,13 +94,15 @@ def poll_policy_error(document, *, exact_turn=False):
         if status == "in_progress":
             continue
         for part in _reply_parts(message, types):
-            if is_policy_refusal(part):
-                return part.strip()[:500]
+            if not refusal and is_policy_refusal(part):
+                refusal = part.strip()[:500]
+                if not exact_turn:
+                    return refusal
     # Check every message for authoritative moderation before reporting a tool
     # failure. Do not copy prompts or raw tool errors into the exception.
-    if failed:
+    if failed and not refusal:
         raise ImageResultError("image_result_missing")
-    return ""
+    return refusal
 
 
 def _active_turn(document, conversation_id, message_id):
@@ -209,6 +215,26 @@ def _turn_error(document, nodes, message_id, output_format, *, check_quota=True)
     return refusal
 
 
+def _reference_exclusions(backend, document, nodes, message_id, output_format):
+    excluded = {"file_upload", *getattr(backend, "_cgimg_reference_ids", ())}
+    # A pointer already displayed on another turn/branch can be echoed back by a tool.
+    for key, node in document["mapping"].items():
+        if key == message_id or key not in nodes:
+            message = node.get("message") if isinstance(node, dict) else None
+            if isinstance(message, dict):
+                excluded.update(identifier for _, identifier in _asset_pointers(message, output_format))
+    return excluded
+
+
+def _is_recovery_output_message(message):
+    role = message["author"].get("role")
+    metadata = message.get("metadata")
+    # An assistant describing a reference or invoking a tool is not an output.
+    return (message.get("recipient") in (None, "all", "assistant") and
+            (role == "tool" or role == "assistant" and
+             isinstance(metadata, dict) and metadata.get("async_task_type") == "image_gen"))
+
+
 def recovery_image_ids(backend, document, conversation_id, message_id, *, output_format="png"):
     """Find a final output on this submission's active turn during bounded recovery."""
     from services.openai_backend_api import ImageContentPolicyError
@@ -220,25 +246,11 @@ def recovery_image_ids(backend, document, conversation_id, message_id, *, output
     if refusal:
         raise ImageContentPolicyError(refusal, conversation_id)
 
-    excluded = {"file_upload", *getattr(backend, "_cgimg_reference_ids", ())}
-    # A pointer already displayed on another turn/branch can be echoed back by a tool.
-    for key, node in document["mapping"].items():
-        if key == message_id or key not in nodes:
-            message = node.get("message") if isinstance(node, dict) else None
-            if isinstance(message, dict):
-                excluded.update(identifier for _, identifier in _asset_pointers(message, output_format))
+    excluded = _reference_exclusions(backend, document, nodes, message_id, output_format)
     files, sediments = [], []
     for node in nodes.values():
         message = node["message"]
-        role = message["author"].get("role")
-        if role not in ("tool", "assistant"):
-            continue
-        status = message.get("status")
-        metadata = message.get("metadata")
-        if status not in (None, "finished_successfully") or message.get("recipient") not in (None, "all", "assistant"):
-            continue
-        # An assistant describing a reference or invoking a tool is not an output.
-        if role == "assistant" and not (isinstance(metadata, dict) and metadata.get("async_task_type") == "image_gen"):
+        if message.get("status") not in (None, "finished_successfully") or not _is_recovery_output_message(message):
             continue
         for scheme, identifier in _output_pointers(message, output_format):
             target = files if scheme == "file-service" else sediments

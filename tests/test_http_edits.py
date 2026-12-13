@@ -1,6 +1,7 @@
 """Multipart edit contracts with a local dispatch stub; no account/network use."""
 import base64
 import io
+import json
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,6 +12,7 @@ from cgimg import http_edits
 from cgimg.http_api import ImageEditRequest, create_app
 from cgimg.http_capacity import NoAccountsConfigured, RequestDeadlineExceeded
 from cgimg.http_dispatch import CapacityError
+from cgimg.http_error_report import report
 
 KEY = "edit-api-key-long-enough-for-local-tests"
 HEADERS = {"Authorization": f"Bearer {KEY}"}
@@ -131,6 +133,36 @@ def test_untrusted_image_bytes_are_rejected(api, raw):
     assert response.status_code == 400
     assert "secret-name" not in response.text and "private-corrupt" not in response.text
     assert seen == []
+
+
+@pytest.mark.parametrize("raw,mime,reason,message,conclusion", [
+    (b"private-corrupt-image", "image/png", "decode_failed",
+     "Reference image 1 could not be decoded. Upload a valid PNG, JPEG or WebP file.", "参考图解码失败"),
+    (picture("GIF"), "image/gif", "unsupported_format",
+     "Reference image 1 has an unsupported format (image/gif). Use PNG, JPEG or WebP.", "参考图格式不受支持"),
+    (picture(), "image/x-private-marker", "mime_mismatch",
+     "Reference image 1 has a MIME type mismatch (declared unrecognized MIME type, detected image/png).",
+     "参考图的声明类型与文件格式不一致"),
+    (b"", "image/png", "empty_file", "Reference image 1 is empty.", "参考图文件为空"),
+])
+def test_reference_failure_reason_is_only_in_private_archive(
+        monkeypatch, tmp_path, caplog, raw, mime, reason, message, conclusion):
+    monkeypatch.setenv("CGIMG_IMAGE_EVENT_LOG_DIR", str(tmp_path))
+    caplog.set_level("INFO", logger="uvicorn.error")
+    app = create_app(KEY)
+    with TestClient(app) as client:
+        response = post(client, images=[("image", ("private-name.png", raw, mime))])
+    assert response.status_code == 400
+    assert response.json()["error"] == {"code": "invalid_request", "type": "invalid_request_error",
+                                         "param": "image", "message": message}
+    archive = (tmp_path / "errors.jsonl").read_text()
+    upload, result = map(json.loads, archive.splitlines())
+    assert upload["event"] == "image_edit_upload_timing" and upload["reference_failure"] == reason
+    assert result["event"] == "image_request_result" and "reference_failure" not in result
+    assert conclusion in report(tmp_path, case_id=upload["case_id"])["diagnosis"]["conclusion"]
+    assert "reference_failure" not in caplog.text
+    for private in ("private-name", "private-corrupt-image", "image/x-private-marker"):
+        assert private not in archive and private not in caplog.text
 
 
 @pytest.mark.parametrize("limit,value,count,status", [

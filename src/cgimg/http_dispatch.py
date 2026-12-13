@@ -5,6 +5,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import copy_context
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from functools import partial
 from hashlib import sha256
 import json
@@ -462,6 +463,9 @@ class Dispatcher:
                     try:
                         return self._reserve(count, rejected_aliases, timings, check_deadline)
                     except PoolLockBusy:
+                        observed_at = time.time()
+                        timings.setdefault("pool_lock_first_busy_at", observed_at)
+                        timings["pool_lock_last_busy_at"] = observed_at
                         self._wait_for_storage(started, timings, check_deadline, lock_budget)
                     except CapacityError as exc:
                         if exc is capacity_error:
@@ -667,7 +671,11 @@ class Dispatcher:
                 outcome.stop_reason = stop_reason
             with self._lock:
                 self._active_requests -= 1
-            admission = {name: round(value, 3) for name, value in timings.items()}
+            admission = {name: round(value, 3) for name, value in timings.items() if name.endswith("_ms")}
+            if stop_reason == "pool_lock_busy":
+                for name in ("pool_lock_first_busy_at", "pool_lock_last_busy_at"):
+                    if name in timings:
+                        admission[name] = datetime.fromtimestamp(timings[name], UTC).isoformat(timespec="milliseconds")
             if stop_reason:
                 admission["stop_reason"] = stop_reason
             log_admission({"event": "image_request_admission", "cohort": cohort,

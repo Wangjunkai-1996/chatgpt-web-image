@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from cgimg import http_event_log
 from cgimg.http_api import create_app
 from cgimg.http_capacity import log_admission
+from cgimg.http_error_report import report
 from cgimg.http_image_trace import ImageResultError, REQUEST_ID_HEADER
 from tests.test_http_api import HEADERS, KEY, api
 from tests.test_http_edits import post as edit
@@ -137,3 +138,20 @@ def test_retained_image_events_rotate_with_bounded_backups(monkeypatch, tmp_path
     }
     newest = json.loads((tmp_path / "events.jsonl").read_text().splitlines()[-1])
     assert newest["duration_ms"] == 7
+
+
+def test_json_encoding_failure_is_sanitized_and_archived(monkeypatch, tmp_path):
+    monkeypatch.setenv("CGIMG_IMAGE_EVENT_LOG_DIR", str(tmp_path))
+    app = create_app(KEY)
+    app.state.accounts = lambda: [object()]
+    app.state.generate = lambda _: [{"b64_json": "private worker output", "metadata": object()}]
+    with TestClient(app) as client:
+        response = client.post(GENERATE, headers=HEADERS, json={"prompt": "private prompt"})
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "image_generation_failed"
+    issue, = report(tmp_path)["issues"]
+    assert issue["reason"] == "response_failed"
+    case = report(tmp_path, case_id=issue["case_id"])
+    assert case["diagnosis"]["delivery"]["request_stage"] == "response"
+    assert case["diagnosis"]["delivery"]["response_images"] == 0
+    assert "private" not in response.text and "private" not in json.dumps(case)

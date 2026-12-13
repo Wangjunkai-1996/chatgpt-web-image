@@ -43,7 +43,7 @@ def claim_account(account_id: str, seconds: float) -> str:
 
     if isinstance(seconds, bool) or not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("Account lease duration must be positive and finite")
-    with http_accounts._locked():
+    with http_accounts._locked(operation="claim_legacy_account"):
         accounts = http_accounts._read_all()
         try:
             _, target = http_accounts._find(accounts, account_id)
@@ -67,7 +67,7 @@ def release_account(account_id: str, lease_id: str) -> None:
     """Release only the exact reservation created by this caller; never its successor."""
     if not isinstance(lease_id, str) or not lease_id:
         return
-    with http_accounts._locked():
+    with http_accounts._locked(operation="release_legacy_account"):
         accounts = http_accounts._read_all()
         matches = [row for row in accounts if isinstance(row, dict)
                    and row.get(http_accounts.ID_FIELD) == account_id]

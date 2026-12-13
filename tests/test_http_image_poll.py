@@ -31,7 +31,9 @@ POLICY_NOTICE_ZH = "非常抱歉，生成的图片可能违反了我们的内容
     "unnamed_tool_error",
     "sse_blocked", "timeout", "task_error_timeout",
     "busy", "busy_finished", "busy_timeout", "busy_and_refused", "mixed_text", "busy_error",
-    "direct_refusal", "structured_block", "edit_rewritten", "intermediate_error", "busy_partial", *PROGRESS_TEXT,
+    "direct_refusal", "structured_block", "structured_block_code", "structured_block_type",
+    "structured_other_branch", "structured_output", "structured_in_progress",
+    "edit_rewritten", "intermediate_error", "busy_partial", *PROGRESS_TEXT,
     "policy_zh", "policy_zh_fallback", "policy_zh_commentary", "policy_zh_unmarked", "policy_zh_in_progress",
     "policy_zh_quoted", "policy_zh_other_branch", "policy_zh_commentary_hidden", "policy_zh_commentary_open",
     "terminal", "terminal_fallback", "terminal_late_image", "terminal_changed", "terminal_active_task",
@@ -40,6 +42,7 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
     from services import openai_backend_api as vendor
 
     confirmed_policy = outcome in {"policy_zh", "policy_zh_fallback", "policy_zh_commentary"}
+    structured_policy = outcome in {"structured_block", "structured_block_code", "structured_block_type"}
     confirmed_error = outcome in {"terminal", "terminal_fallback", "terminal_changed"}
     prompt = "Draw an insurance policy booklet"
     if outcome == "policy_zh_quoted":
@@ -99,9 +102,13 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
         busy["content"]["parts"] = [PROGRESS_TEXT[outcome]]
     if outcome == "direct_refusal":
         refusal["content"]["parts"] = ["抱歉，我无法为你生成这类图片。"]
-    if outcome == "structured_block":
+    if outcome.startswith("structured_"):
         refusal["content"]["parts"] = []
-        refusal["metadata"] = {"error": {"code": "content_policy_violation"}}
+        key = "type" if outcome == "structured_block_type" else "code"
+        refusal["metadata"] = {"error": {key: ("content_policy_violation" if outcome == "structured_block"
+                                              else "moderation_blocked")}}
+        if outcome == "structured_in_progress":
+            refusal["status"] = "in_progress"
     if outcome.startswith("policy_zh"):
         refusal.update(
             recipient="all", channel="commentary" if outcome.startswith("policy_zh_commentary") else "final",
@@ -141,7 +148,18 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
             append("service", busy)
         if outcome == "unnamed_tool_error":
             append("failed", {"author": {"role": "tool"}, "status": "failed"})
-        if outcome in {"refused", "busy_and_refused", "direct_refusal", "structured_block"}:
+        if outcome == "structured_other_branch":
+            mapping["answer"] = {"parent": user_id, "message": refusal}
+            if len(polls) > 1:
+                append("image", final)
+        elif outcome == "structured_output":
+            append("answer", refusal)
+            append("image", final)
+        elif outcome == "structured_in_progress":
+            append("answer", refusal)
+            if len(polls) > 1:
+                append("image", final)
+        elif structured_policy or outcome in {"refused", "busy_and_refused", "direct_refusal"}:
             append("answer", refusal)
         elif outcome.startswith("policy_zh") and (len(polls) == 1 or outcome == "policy_zh_commentary"):
             if outcome == "policy_zh_other_branch":
@@ -188,9 +206,9 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
         event, = managed.query("model-test", 1)["row"]["recent_usage"]
         assert event["charge"] == "unknown" and event["diagnostic"]["code"] == failure.value.reason
         assert event["diagnostic"]["stage"] == "poll" and "image_poll_timeout" not in event
-    elif confirmed_policy or outcome in {"refused", "tool_error", "late_tool_error", "sse_blocked",
-                                       "busy_and_refused", "mixed_text", "direct_refusal", "structured_block"}:
-        typed_result = confirmed_policy or outcome in {"tool_error", "late_tool_error"}
+    elif structured_policy or confirmed_policy or outcome in {"refused", "tool_error", "late_tool_error", "sse_blocked",
+                                                            "busy_and_refused", "mixed_text", "direct_refusal"}:
+        typed_result = structured_policy or confirmed_policy or outcome in {"tool_error", "late_tool_error", "sse_blocked"}
         error = ImageResultError if typed_result else vendor.ImageContentPolicyError
         with pytest.raises(error) as failure:
             adapter.generate_images(payload, work)
@@ -202,12 +220,15 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
         assert event["charge"] == "unknown"
         if outcome == "direct_refusal":
             assert work.poll_evidence["refusal_seen"] and "policy_match" not in work.poll_evidence
-        if outcome == "structured_block":
+        if structured_policy:
             assert work.poll_evidence["policy_match"]
+        if outcome == "sse_blocked":
+            assert work.upstream_evidence["moderation_blocked"] is True
         if typed_result:
-            reason = "content_policy_violation" if confirmed_policy else "image_result_missing"
+            policy = confirmed_policy or structured_policy or outcome == "sse_blocked"
+            reason = "content_policy_violation" if policy else "image_result_missing"
             assert failure.value.reason == reason
-            assert event["diagnostic"]["stage"] == "poll"
+            assert event["diagnostic"]["stage"] == ("stream" if outcome == "sse_blocked" else "poll")
             assert event["diagnostic"]["code"] == reason
         if confirmed_policy:
             assert now[0] == poll_times[0]
@@ -231,7 +252,7 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
         assert now[0] == config.image_poll_timeout_secs
     else:
         assert adapter.generate_images(payload, work)[0]["b64_json"]
-        assert len(polls) == (3 if outcome == "terminal_active_task" else 2)
+        assert len(polls) == {"terminal_active_task": 3, "structured_output": 1}.get(outcome, 2)
     assert all(value == "one-conversation" for value in polls)
     assert [urlsplit(url).path for _, url, _ in backend.session.calls] == [PREPARE, SUBMIT]
 
@@ -308,7 +329,9 @@ def test_recovery_checks_terminal_evidence_before_picture(block):
     if block in ("unused_branch", "unnamed_tool_error"):
         assert recovery_image_ids(SimpleNamespace(), doc, "one", "user") == ([], ["out"])
     else:
-        expected = ImageContentPolicyError if block in ("policy", "mixed_policy") else ImageResultError
+        expected = ImageContentPolicyError if block == "mixed_policy" else ImageResultError
         with pytest.raises(expected) as info:
             recovery_image_ids(SimpleNamespace(), doc, "one", "user")
         assert type(info.value) == expected
+        if block == "policy":
+            assert info.value.reason == "content_policy_violation"

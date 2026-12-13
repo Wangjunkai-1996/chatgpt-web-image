@@ -58,7 +58,7 @@ def _claim(row, purpose, duration, now):
 
 
 def claim_generation(account_id, duration):
-    with store._locked():
+    with store._locked(operation="claim_generation"):
         rows = store._read_all()
         try:
             _, row = store._find(rows, account_id)
@@ -76,7 +76,7 @@ def claim_generation(account_id, duration):
 
 
 def claim_maintenance(duration=240):
-    with store._locked():
+    with store._locked(operation="claim_maintenance"):
         rows = store._read_all()
         now = time.time()
         busy = leases.busy_aliases(rows, now)
@@ -110,7 +110,7 @@ def _work(row, lease_id):
 
 
 def open_work(account_id, lease_id):
-    with store._locked():
+    with store._locked(operation="open_managed_lease"):
         _, row = store._find(store._read_all(), account_id)
         return _work(row, lease_id)
 
@@ -133,7 +133,7 @@ def _locked_work(work, *, credential=True, live=True):
 
 
 def snapshot(work):
-    with store._locked():
+    with store._locked(operation="read_managed_lease"):
         _, row, m, _ = _locked_work(work)
         return row, m
 
@@ -146,7 +146,7 @@ def _require_quota_preflight(work, m, lease):
 
 
 def last_image_identity(work):
-    with store._locked():
+    with store._locked(operation="read_last_image_identity"):
         _, _, m, lease = _locked_work(work)
         if m["quota_remaining"] != 1:
             return None
@@ -155,7 +155,7 @@ def last_image_identity(work):
 
 
 def can_finish(work):
-    with store._locked():
+    with store._locked(operation="check_managed_lease"):
         try:
             _locked_work(work, credential=False)
             return True
@@ -164,7 +164,7 @@ def can_finish(work):
 
 
 def may_have_submitted(work):
-    with store._locked():
+    with store._locked(operation="check_image_submission"):
         try:
             _, _, _, lease = _locked_work(work, credential=False, live=False)
             return lease["possibly_submitted"]
@@ -173,7 +173,7 @@ def may_have_submitted(work):
 
 
 def release(work):
-    with store._locked():
+    with store._locked(operation="release_managed_lease"):
         try:
             rows, row, m, _ = _locked_work(work, credential=False, live=False)
         except leases.LeaseBusy:
@@ -187,7 +187,7 @@ def release(work):
 def mark_submit(work):
     from cgimg.http_capacity import PreSubmissionRejection
 
-    with store._locked():
+    with store._locked(operation="mark_image_submission"):
         rows, row, m, lease = _locked_work(work)
         if (work.purpose != "generate" or lease["possibly_submitted"]
                 or m["state"] not in {"ready", "draining"}):
@@ -203,7 +203,7 @@ def mark_submit(work):
 
 
 def rotate(work, fields):
-    with store._locked():
+    with store._locked(operation="rotate_managed_credentials"):
         rows, row, m, _ = _locked_work(work)
         if work.purpose == "validate" or m["state"] not in {"ready", "quota_wait", "draining"}:
             raise leases.LeaseBusy("Managed credentials cannot be refreshed")

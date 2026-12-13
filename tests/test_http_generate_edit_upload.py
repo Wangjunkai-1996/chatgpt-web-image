@@ -4,18 +4,22 @@ import io
 import pytest
 from PIL import Image
 
+from cgimg import http_web_edit
 from cgimg.engine.upstream_model import use_upstream_model
 from cgimg.http_upstream_transport import _endpoint
 from cgimg.http_web_edit import use_edit_uploads
 from services.config import config
 from services.openai_backend_api import ChatRequirements, OpenAIBackendAPI
+from utils.helper import UpstreamHTTPError
 
 
 class Response:
-    status_code = 200
+    text = ""
 
-    def __init__(self, payload=None):
+    def __init__(self, payload=None, *, status=200, headers=None):
         self.payload = payload or {}
+        self.status_code = status
+        self.headers = headers or {}
 
     def json(self):
         return self.payload
@@ -26,6 +30,7 @@ class Session:
         self.url = url
         self.headers = {"Authorization": "Bearer fixture-token"}
         self.calls = []
+        self.put_responses = iter(())
 
     def post(self, url, **kwargs):
         self.calls.append(("POST", url, kwargs))
@@ -33,7 +38,7 @@ class Session:
 
     def put(self, url, **kwargs):
         self.calls.append(("PUT", url, kwargs))
-        return Response()
+        return next(self.put_responses, Response())
 
 
 def backend(url="https://blob.example.test/signed"):
@@ -83,6 +88,50 @@ def test_uploaded_reference_ids_are_removed_from_both_result_namespaces():
         client._upload_image(image()[0])
         assert client._resolve_image_urls("conversation", ["file-reference", "output"],
                                          ["file-reference", "final"]) == ["file:output", "sediment:final"]
+
+
+def test_signed_upload_retries_only_the_same_put_before_submitting_once():
+    client = backend()
+    client.session.put_responses = iter([Response(status=500), Response(status=201)])
+    encoded, raw = image()
+    with use_edit_uploads():
+        uploaded = client._upload_image(encoded)
+        client._start_image_generation("Edit", ChatRequirements("fixture"), "", "gpt-image-2", [uploaded])
+    create, failed, retried, complete, submit = client.session.calls
+    assert [call[0] for call in (create, failed, retried, complete, submit)] == ["POST", "PUT", "PUT", "POST", "POST"]
+    assert failed[1] == retried[1] == client.session.url
+    assert failed[2]["data"] == retried[2]["data"] == raw
+    assert failed[2]["headers"] == retried[2]["headers"]
+    assert retried[2]["headers"]["Authorization"] == ""
+    assert retried[2]["allow_redirects"] is False
+    assert complete[1].endswith("/files/file-reference/uploaded")
+    assert submit[1].endswith("/backend-api/f/conversation")
+
+
+@pytest.mark.parametrize(("statuses", "headers"), [
+    ((500, 503), {}),
+    ((500,), {"Retry-After": "30"}),
+    ((307,), {"Location": "https://redirect.example.test/file"}),
+    ((403,), {}),
+])
+def test_signed_upload_rejection_never_confirms_or_submits(statuses, headers):
+    client = backend()
+    client.session.put_responses = iter([Response(status=status, headers=headers) for status in statuses])
+    with use_edit_uploads(), pytest.raises(UpstreamHTTPError) as exc:
+        client._upload_image(image()[0])
+    assert exc.value.status_code == statuses[-1]
+    assert [call[0] for call in client.session.calls] == ["POST", *(["PUT"] * len(statuses))]
+
+
+@pytest.mark.parametrize(("last_clock", "timeouts"), [(103, [11, 8]), (111, [11])])
+def test_signed_upload_retries_only_within_the_worker_deadline(monkeypatch, last_clock, timeouts):
+    client = backend()
+    client.session.put_responses = iter([Response(status=500), Response(status=500)])
+    clock = iter((100, last_clock))
+    monkeypatch.setattr(http_web_edit, "monotonic", lambda: next(clock))
+    with use_edit_uploads(deadline=111), pytest.raises(UpstreamHTTPError, match="status=500"):
+        client._upload_image(image()[0])
+    assert [call[2]["timeout"] for call in client.session.calls if call[0] == "PUT"] == timeouts
 
 
 def test_input_only_sse_ids_cannot_skip_polling(monkeypatch):

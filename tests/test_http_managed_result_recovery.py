@@ -206,7 +206,7 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
         return [base64.b64decode(encoded)]
 
     backend.download_image_bytes = download
-    errors = {"stream_block": vendor.ImageContentPolicyError, "poll_block": vendor.ImageContentPolicyError,
+    errors = {"stream_block": ImageResultError, "poll_block": ImageResultError,
               "revoked": managed.UpstreamIssue, "reset": IncompleteRead, "already_polled": vendor.ImagePollTimeoutError,
               "polled_missing_file": ImageResultError, "terminal_error": ImageResultError}
     payload = ImageRequest(prompt="Draw a red square")
@@ -244,7 +244,11 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
             assert work.poll_evidence["recovery"] == "no_url"
             assert work.poll_evidence["accepted"] == work.poll_evidence["candidates"] == 1
         if case == "poll_block":
+            assert diag.result_error(parent).reason == "content_policy_violation"
             assert work.poll_evidence["policy_match"] is True
+        if case == "stream_block":
+            assert diag.result_error(parent).reason == "content_policy_violation"
+            assert diag.current_stage(work) == "stream" and work.upstream_evidence["moderation_blocked"] is True
         if case == "terminal_error":
             assert diag.result_error(parent).reason == "image_upstream_turn_error"
             assert work.poll_evidence["turn_check"] == "confirmed"

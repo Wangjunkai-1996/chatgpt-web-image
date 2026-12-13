@@ -17,9 +17,18 @@ _POLL = {
     "poll_timeout_with_task_error": ("同时出现任务级错误", "核对本轮错误标志和任务列表变化，确认两者是否相关。"),
     "result_poll_timeout": ("未获得可交付结果", "检查本次提交的轮询读取、匹配次数和补查结果。"),
 }
+_REFERENCE_FAILURES = {
+    "empty_file": "参考图文件为空",
+    "unsupported_format": "参考图格式不受支持",
+    "mime_mismatch": "参考图的声明类型与文件格式不一致",
+    "image_pixel_limit": "参考图超过单张像素上限",
+    "total_pixel_limit": "参考图超过合计像素上限",
+    "animated_image": "参考图包含多帧",
+    "decode_failed": "参考图解码失败",
+}
 _FINDINGS = {
     "worker_limit": ("图服执行槽已满", "对照占用数、上限和等位耗时。"),
-    "pool_lock_busy": ("调度存储锁繁忙", "核对文件锁等待耗时和同期拒绝数。"),
+    "pool_lock_busy": ("调度存储锁繁忙", "按首次和最后一次锁冲突时间对照容器日志的 image_account_lock_timing。"),
     "no_eligible_accounts": ("调度时没有可用账号", "检查 excluded_rows 中的占用、额度和冷却计数。"),
     "no_accounts_configured": ("账号池未配置可用记录", "核对图服的账号池配置。"),
     "edit_upload_busy": ("参考图校验槽已占用", "检查并发上传数和校验耗时。"),
@@ -62,18 +71,23 @@ def rejected_attempt(row):
     return row.get("pre_submission_rejected") or row.get("rejected_at_submission")
 
 
-def _finding(reason, delivery, policy_match):
+def _finding(reason, delivery, policy_match, reference_failure):
     if reason in _POLL:
         detail, check = _POLL[reason]
         return "结果轮询超时，" + detail, check
-    if delivery.get("request_stage") == "edit_upload":
-        return "参考图接收或校验失败", "核对上传字节数、图片数和报错参数。"
     if reason == "image_local_file_required":
         reason = "local_file_required"
     if reason == "image_text_only":
         reason = "text_only_response"
     if reason in _FINDINGS:
         return _FINDINGS[reason]
+    if delivery.get("request_stage") == "edit_upload":
+        if reason == "invalid_request" and (field := delivery.get("error_param")):
+            if field in ("image", "image[]", "reference_images"):
+                detail = _REFERENCE_FAILURES.get(reference_failure, "参考图接收或校验失败")
+                return detail, "核对上传文件的数量、格式和大小。"
+            return "图片编辑参数校验失败", "根据 error_param 核对字段类型、取值和参数组合。"
+        return "图片编辑请求在接收或校验阶段失败", "核对 HTTP 状态、上传记录和请求字段。"
     if delivery.get("request_stage") == "validate" or reason == "invalid_request":
         return "请求校验失败", "根据 error_param 核对字段类型、取值和参数组合。"
     if reason == "content_policy_violation":
@@ -125,6 +139,7 @@ def explain_case(rows, reason, outcome):
     """Rows are revalidated and sorted by observation time by the archive reader."""
     timings = {r["attempt_id"]: r for r in rows if r["event"] == "image_worker_timing" and "attempt_id" in r}
     delivery, dispatch, failures, retries = {}, {}, [], []
+    reference_failure = None
     for row in rows:
         event = row["event"]
         if event == "image_request_result":
@@ -133,6 +148,8 @@ def explain_case(rows, reason, outcome):
         elif event.startswith(("image_admission_", "image_request_admission")):
             dispatch.update({k: v for k, v in row.items()
                              if k not in ("at", "event", "model", "case_id", "sub2api_request_id")})
+        elif event == "image_edit_upload_timing":
+            reference_failure = row.get("reference_failure")
         elif event == "image_worker_failure":
             failures.append(_failure(row, timings))
         elif event == "image_poll_retry":
@@ -140,7 +157,7 @@ def explain_case(rows, reason, outcome):
 
     policy_match = any(f.get("upstream", {}).get("moderation_blocked") or f.get("poll", {}).get("policy_match")
                        for f in failures if not rejected_attempt(f))
-    finding, check = _finding(reason, delivery, policy_match)
+    finding, check = _finding(reason, delivery, policy_match, reference_failure)
     limits = []
     if outcome == "no_result":
         limits.append("缺少请求终态，可能仍在处理或部分日志已轮转。")

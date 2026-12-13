@@ -184,7 +184,7 @@ def _quota_rejected_after_submit(m, lease, work):
 def finish(work, code=None, *, exit_code=None, require_unsubmitted=False):
     if work.purpose != "generate":
         return
-    with store._locked():
+    with store._locked(operation="finish_generation"):
         rows = store._read_all()
         _, row = store._find(rows, work.account_id)
         lease = row.get(L)

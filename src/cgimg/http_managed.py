@@ -58,7 +58,7 @@ def _current_receipt(row, rows, now, aliases_to_reasons):
 def query(source, account=None, after=0, limit=100):
     from cgimg.http_capacity import dispatch_lease_reasons
 
-    with store._locked():
+    with store._locked(operation="query_managed_accounts"):
         rows = store._read_all(migrate=False)
         now = time.time()
     aliases = dispatch_lease_reasons(rows, now)
@@ -85,7 +85,7 @@ def receive(source, account_id, command, key, cancel=lambda *_: None):
     except (ValueError, UnicodeError):
         raise ProtocolError(422, "invalid_payload") from None
     cancelled = None
-    with store._locked():
+    with store._locked(operation="receive_managed_account"):
         rows = store._read_all()
         row = next((r for r in rows if M in r and r[M]["source_instance"] == source
                     and r[M]["account_id"] == account_id), None)

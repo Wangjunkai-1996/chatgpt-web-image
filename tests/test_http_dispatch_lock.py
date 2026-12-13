@@ -1,6 +1,7 @@
 """Use the real dispatch snapshot and a separate local process holding its lock."""
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
+from datetime import datetime
 import errno
 import json
 import select
@@ -171,6 +172,10 @@ def test_file_lock_budget_without_capacity_queue(service, tmp_path, monkeypatch,
         case = report(tmp_path / "events", case_id=archived["case_id"])["diagnosis"]
         assert case["reason"] == "pool_lock_busy"
         assert "调度存储锁繁忙" in case["conclusion"]
+        first_busy = case["dispatch"]["pool_lock_first_busy_at"]
+        last_busy = case["dispatch"]["pool_lock_last_busy_at"]
+        assert first_busy <= last_busy <= archived["at"]
+        assert datetime.fromisoformat(first_busy).utcoffset().total_seconds() == 0
     if scenario == "initial":
         rejected, = [row for row in rows if row["event"] == "image_admission_rejected"]
         assert rejected["reason"] == "pool_lock_busy"

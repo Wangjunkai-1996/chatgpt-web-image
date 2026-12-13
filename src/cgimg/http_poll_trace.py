@@ -4,8 +4,10 @@ import time
 
 from cgimg import http_diagnostics as diag
 from cgimg.http_image_evidence import CHANGE_LIMIT, safe_change, safe_poll
-from cgimg.http_image_poll import _active_turn, _asset_pointers, explicit_policy_block
-from cgimg.http_turn_evidence import TURN_VALUES, turn_evidence
+from cgimg.http_image_poll import _active_turn, _asset_pointers
+from cgimg.http_turn_evidence import (
+    BRANCH_ERROR_FIELDS, TURN_DETAIL_COUNTS, TURN_DETAIL_STATUS, TURN_VALUES, image_turn_details, turn_evidence,
+)
 from cgimg.http_upstream_errors import transport_code
 
 
@@ -96,7 +98,7 @@ def _task_summary(work, tasks, conversation_id):
     return result
 
 
-def _document_summary(work, document, conversation_id):
+def _document_summary(work, backend, document, conversation_id):
     message_id = getattr(work, "submitted_message_id", None)
     if not message_id or not getattr(work, "stream_conversation_id", None):
         return {"turn": "missing_ids"}
@@ -108,31 +110,19 @@ def _document_summary(work, document, conversation_id):
     nodes = _active_turn(document, conversation_id, message_id)
     if not nodes:
         return {"turn": "unmatched"}
-    reply = nodes[document["current_node"]]["message"]
+    leaf = document["current_node"]
+    reply = nodes[leaf]["message"]
+    user_message = nodes[message_id]["message"]
     result = {"turn": "matched", "matched_reads": _increment(work, "matched_reads"),
               "role": reply["author"].get("role"), "status": reply.get("status"),
               "channel": reply.get("channel"), "end_turn": reply.get("end_turn")}
     metadata = reply.get("metadata")
     if isinstance(metadata, dict):
         result.update(is_error=metadata.get("is_error"), hidden=metadata.get("is_visually_hidden_from_conversation"))
-        if result["role"] == "assistant" and result["is_error"] is True and not result["hidden"]:
-            result.update(turn_evidence(reply, nodes[message_id]["message"]))
-    candidates = 0
-    for node in nodes.values():
-        message = node["message"]
-        if message["author"].get("role") not in ("assistant", "tool"):
-            continue
-        candidates += sum(1 for _ in _asset_pointers(message, getattr(work, "image_format", "png")))
-        meta = message.get("metadata")
-        if explicit_policy_block(message) or explicit_policy_block(meta):
-            result["policy_match"] = True
-        if (message.get("status") != "in_progress" and
-                (message.get("status") in ("failed", "error", "cancelled")
-                 or isinstance(meta, dict) and meta.get("is_error") is True)):
-            result["turn_error_seen"] = True
-    if candidates:
-        result["turn_image_seen"] = True
-    result["candidates"] = candidates
+    visible_error = result["role"] == "assistant" and result.get("is_error") is True and not result.get("hidden")
+    if result["role"] in ("assistant", "tool"):
+        result.update(turn_evidence(reply, user_message, codes_only=not visible_error))
+    result.update(image_turn_details(backend, document, nodes, leaf, message_id, getattr(work, "image_format", "png")))
     return result
 
 
@@ -162,10 +152,11 @@ def observe_reads(backend, work):
         with suppress(Exception):
             # Last-read attributes must not leak into a later, unrelated or incomplete document.
             for key in ("role", "channel", "status", "is_error", "hidden", "end_turn", "candidates",
+                        *BRANCH_ERROR_FIELDS, *TURN_DETAIL_STATUS, *TURN_DETAIL_COUNTS,
                         *TURN_VALUES, "notice_fingerprint", "turn_check"):
                 getattr(work, "poll_evidence", {}).pop(key, None)
             checkpoint(work, source="turn", reads=_increment(work, "reads"),
-                       **_document_summary(work, value, conversation_id))
+                       **_document_summary(work, backend, value, conversation_id))
         return value
 
     if callable(get_tasks):

@@ -6,7 +6,11 @@ import sys
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from cgimg import http_diagnostics as diag, http_managed_usage as usage
+from cgimg.http_account_lock_timing import LOCK_TIMING_OFFSET
+from cgimg.http_error_archive import ImageCase, bind_case
 from cgimg.http_event_log import image_event_log
 
 
@@ -45,6 +49,58 @@ os.kill(os.getpid(), signal.SIGKILL)
     assert record["poll"] == {"reads": 2} and record["attribution"]
 
 
+@pytest.mark.parametrize("new_conversation", [False, True])
+def test_stream_checkpoint_survives_signal_exit_in_error_archive(tmp_path, new_conversation):
+    parent = SimpleNamespace(purpose="generate")
+    with image_event_log(str(tmp_path)), bind_case(ImageCase()), diag.channel(parent) as options:
+        script = """
+import os, signal, sys
+from types import SimpleNamespace
+from cgimg import http_diagnostics as diag
+from cgimg.http_image_trace import observe_conversation
+from cgimg.http_upstream_transport import install_hooks
+
+def read(response, hard_cap_secs):
+    yield {"file_ids": ["private-output-id"], "raw": {"conversation_id": "private-session-id"}}
+    if sys.argv[1] == "False":
+        os.kill(os.getpid(), signal.SIGKILL)
+
+def events(api, before_read=False):
+    if before_read:
+        os.kill(os.getpid(), signal.SIGKILL)
+    yield from api._iter_sse_payloads_capped(None, 120)
+
+work = SimpleNamespace(purpose="generate")
+diag.attach(work)
+diag.enter(work, "stream")
+session = SimpleNamespace(request=None)
+backend = SimpleNamespace(session=session, _stream_picture_conversation=None,
+                          _iter_sse_payloads_capped=read)
+install_hooks(backend, work)
+conversation = SimpleNamespace(conversation_events=events)
+with observe_conversation(conversation, work):
+    list(conversation.conversation_events(backend))
+    list(conversation.conversation_events(backend, before_read=True))
+"""
+        result = subprocess.run([sys.executable, "-c", script, str(new_conversation)], timeout=10, **options)
+        assert result.returncode == -signal.SIGKILL
+        account, lease = attempt()
+        usage.settle(account, lease, "worker_interrupted", work=parent, exit_code=result.returncode)
+
+    archive = (tmp_path / "errors.jsonl").read_text()
+    row = json.loads(archive)
+    assert row["stage"] == "stream" and row["code"] == "worker_interrupted"
+    evidence = row["upstream"]
+    assert evidence["saw_done"] is False
+    if new_conversation:
+        assert "stream_state" not in evidence and evidence["saw_image_ref"] is False
+    else:
+        assert evidence["stream_state"] == "reading"
+        assert evidence["stream_events"] == 1 and evidence["stream_limit_ms"] == 120_000
+        assert evidence["saw_image_ref"] is True and evidence["first_ref_ms"] == evidence["last_event_ms"]
+    assert "private-" not in archive
+
+
 def test_early_settlement_reaches_parent_log_once(caplog, monkeypatch):
     parent = SimpleNamespace(purpose="generate")
     account, lease = attempt()
@@ -62,6 +118,34 @@ def test_early_settlement_reaches_parent_log_once(caplog, monkeypatch):
     record = json.loads(message.getMessage())
     assert event["diagnostic"] == {k: record[k] for k in ("id", "stage", "code")}
     assert record["code"] == "account_deactivated" and record["http_status"] == 401
+
+
+@pytest.mark.parametrize("purpose", ["generate", "maintain"])
+def test_completed_worker_lock_timing_survives_signal_exit(purpose, tmp_path, caplog, monkeypatch):
+    monkeypatch.setenv("CGIMG_HTTP_ACCOUNT_DIR", str(tmp_path))
+    work = SimpleNamespace(purpose=purpose)
+    script = """
+import os, signal
+from types import SimpleNamespace
+from cgimg import http_accounts as store
+now = iter((0, 1_000_000, 81_000_000))
+store.time = SimpleNamespace(monotonic_ns=lambda: next(now), time=lambda: 100.125)
+with store._locked(operation='read_managed_lease'):
+    pass
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+    assert diag._STREAM_OFFSET + diag._STREAM_BYTES <= LOCK_TIMING_OFFSET
+    with caplog.at_level("INFO", logger="uvicorn.error"), diag.channel(work) as args:
+        fd, = args["pass_fds"]
+        diag._write(fd, b"stream", diag._STREAM_OFFSET)
+        result = subprocess.run([sys.executable, "-c", script], stderr=subprocess.DEVNULL, timeout=10, **args)
+        assert result.returncode == -signal.SIGKILL
+        assert diag._read(fd, 6, diag._STREAM_OFFSET) == b"stream"
+        assert not caplog.records
+    event, = [json.loads(row.getMessage()) for row in caplog.records]
+    assert event == {"event": "image_account_lock_timing", "operation": "read_managed_lease",
+                     "wait_ms": 1, "hold_ms": 80, "lock_acquired_at": "1970-01-01T00:01:40.045+00:00",
+                     "lock_released_at": "1970-01-01T00:01:40.125+00:00"}
 
 
 def test_worker_timings_and_retry_share_diagnostic_channel(caplog, monkeypatch, tmp_path):

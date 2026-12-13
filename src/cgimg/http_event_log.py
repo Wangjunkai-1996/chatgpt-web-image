@@ -25,11 +25,12 @@ _FIELDS = {
     "image_request_admission": (
         "cohort", "requested_images", "batch_concurrency", "max_wave_size",
         "initial_wait_ms", "continuation_wait_ms", "pool_lock_wait_ms", "stop_reason",
+        "pool_lock_first_busy_at", "pool_lock_last_busy_at",
     ),
     "image_admission_rejected": ("reason",),
     "image_admission_reselection": _ATTEMPTS,
     "image_admission_attempts": _ATTEMPTS,
-    "image_edit_upload_timing": ("outcome", "reference_count", "bytes_read", "duration_ms"),
+    "image_edit_upload_timing": ("outcome", "reference_count", "bytes_read", "duration_ms", "reference_failure"),
     "image_poll_retry": ("stage", "code", "http_status"),
     "image_request_result": (
         "route", "requested_images", "response_images", "outcome", "http_status",
@@ -58,6 +59,8 @@ _ENUMS = {
     "code": CODES,
     "request_stage": {"edit_upload", "dispatch", "response", "validate"},
     "error_code": PUBLIC_IMAGE_ERRORS,
+    "reference_failure": {"empty_file", "unsupported_format", "mime_mismatch", "image_pixel_limit",
+                          "total_pixel_limit", "animated_image", "decode_failed"},
     "error_param": {"size", "prompt", "n", "model", "quality", "output_format", "response_format", "user",
                     "frame_count", "frame_duration_ms", "upscale", "stream", "image", "image[]", "mask",
                     "partial_images", "reference_images", "background", "input_fidelity", "style", "markup",
@@ -139,16 +142,17 @@ def safe_record(entry):
     for key in ("pre_submission_rejected", "rejected_at_submission"):
         if entry.get(key) is True:
             record[key] = True
-    if isinstance(stamp := entry.get("observed_at"), str) and re.fullmatch(
-            r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}\+00:00", stamp, re.ASCII):
-        with suppress(ValueError):
-            record["observed_at"] = datetime.fromisoformat(stamp).isoformat(timespec="milliseconds")
+    for key in ("observed_at", "pool_lock_first_busy_at", "pool_lock_last_busy_at"):
+        if (key == "observed_at" or key in fields) and isinstance(stamp := entry.get(key), str) and re.fullmatch(
+                r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}\+00:00", stamp, re.ASCII):
+            with suppress(ValueError):
+                record[key] = datetime.fromisoformat(stamp).isoformat(timespec="milliseconds")
     if entry.get("model") in IMPLEMENTED_WEB_MODELS:
         record["model"] = entry["model"]
     if correlation := request_id(entry.get("sub2api_request_id")):
         record["sub2api_request_id"] = correlation
     for field in fields:
-        if field not in entry:
+        if field not in entry or field in ("pool_lock_first_busy_at", "pool_lock_last_busy_at"):
             continue
         value = entry[field]
         if field == "timing_ms" and isinstance(value, dict):

@@ -1,6 +1,7 @@
 """Reuse web image uploads while keeping signed transfers and results isolated."""
 from contextlib import contextmanager
 from pathlib import PurePosixPath
+from time import monotonic
 from urllib.parse import urlsplit
 
 import cgimg._vendor_path  # noqa: F401
@@ -10,7 +11,7 @@ _MIME_EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".w
 
 
 @contextmanager
-def use_edit_uploads():
+def use_edit_uploads(*, deadline=None):
     """Keep upload hooks scoped to one HTTP worker through stream cleanup."""
     original_upload = OpenAIBackendAPI._upload_image
     original_start = OpenAIBackendAPI._start_image_generation
@@ -35,7 +36,20 @@ def use_edit_uploads():
                                  if key.lower() != "authorization"}
             kwargs["headers"]["Authorization"] = ""
             kwargs["allow_redirects"] = False
-            return put(url, **kwargs)
+            started = monotonic()
+            transfer_deadline = started + kwargs["timeout"]
+            if deadline is not None:
+                transfer_deadline = min(transfer_deadline, deadline)
+            remaining = transfer_deadline - started
+            if remaining < 0.001:
+                raise TimeoutError("Reference image upload deadline expired")
+            response = put(url, **{**kwargs, "timeout": remaining})
+            if response.status_code == 500 and not response.headers.get("Retry-After"):
+                remaining = transfer_deadline - monotonic()
+                if remaining >= 0.001:
+                    # The same bytes replace the same block blob before any image submission.
+                    return put(url, **{**kwargs, "timeout": remaining})
+            return response
 
         backend.session.put = signed_put
         try:

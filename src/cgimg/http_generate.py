@@ -49,7 +49,7 @@ def generate_images(payload, work=None, *, trace=None) -> list[dict[str, str]]:
     # Edit filtering must wrap the active record parser, including the GIF parser.
     with (use_upstream_model(model),
           (use_gif_results() if payload.output_format == "gif" else nullcontext()),
-          (use_edit_uploads() if references else nullcontext()),
+          (use_edit_uploads(deadline=getattr(work, "deadline", None)) if references else nullcontext()),
           observe_conversation(conversation, trace)):
         return _generate_images(payload, work, trace)
 

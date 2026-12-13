@@ -150,6 +150,58 @@ def test_observations_reset_between_legacy_conversations():
                                       "saw_conversation": False, "saw_image_ref": False, "tool_invoked": False}
 
 
+@pytest.mark.parametrize("state", ["done", "eof", "hard_timeout", "read_error", "stopped"])
+def test_stream_observations_distinguish_hard_timeout_and_last_event(monkeypatch, state):
+    from cgimg import http_image_trace, http_upstream_transport
+    from services.openai_backend_api import ImageStreamHardTimeoutError
+
+    now = [50.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    monkeypatch.setattr(http_image_trace, "time", clock)
+    monkeypatch.setattr(http_upstream_transport, "time", clock)
+    work = SimpleNamespace(purpose="generate")
+    account_error = ConnectionError("private transport")
+
+    def read(_response, _hard_cap_secs):
+        now[0] += 1
+        yield {"text": "private message"}
+        now[0] += 2
+        yield {"file_ids": ["fixture-image"]}
+        now[0] += 7
+        if state == "hard_timeout":
+            raise ImageStreamHardTimeoutError()
+        if state == "read_error":
+            raise account_error
+        if state == "done":
+            yield {"done": True}
+
+    session = SimpleNamespace(request=None)
+    backend = SimpleNamespace(session=session, _stream_picture_conversation=None, _iter_sse_payloads_capped=read)
+    http_upstream_transport.install_hooks(backend, work)
+    conversation = SimpleNamespace(conversation_events=lambda api: api._iter_sse_payloads_capped(None, 10))
+    with observe_conversation(conversation, work):
+        events = conversation.conversation_events(backend)
+        if state == "stopped":
+            next(events)
+            next(events)
+            events.close()
+        elif state == "read_error":
+            with pytest.raises(ConnectionError) as error:
+                list(events)
+            assert error.value is account_error
+        elif state == "hard_timeout":
+            with pytest.raises(ImageStreamHardTimeoutError):
+                list(events)
+        else:
+            list(events)
+    evidence = work.upstream_evidence
+    assert evidence["stream_state"] == state and evidence["stream_events"] == 2
+    assert evidence["first_event_ms"] == 1_000
+    assert evidence["last_event_ms"] == evidence["first_ref_ms"] == 3_000
+    assert evidence["stream_elapsed_ms"] == (3_000 if state == "stopped" else 10_000)
+    assert evidence["stream_limit_ms"] == 10_000 and "private" not in json.dumps(evidence)
+
+
 @pytest.mark.parametrize("raw_ids,output_id,outcome,expected", [
     (["stream-id"], "stream-id", "upscale_failed", ["debit", "process"]),
     (["stream-id"], "stream-id", "invalid_image", []),

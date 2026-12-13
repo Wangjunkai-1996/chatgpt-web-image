@@ -71,7 +71,7 @@ def test_unverified_poll_and_missing_timings_are_not_inferred_by_proximity(tmp_p
 @pytest.mark.parametrize("stage, reason, message", [
     ("response", "response_failed", "构造响应"),
     ("validate", "invalid_request", "请求校验"),
-    ("edit_upload", "invalid_request", "参考图"),
+    ("edit_upload", "invalid_request", "接收或校验阶段失败"),
 ])
 def test_request_stage_overrides_prior_attempt(tmp_path, stage, reason, message):
     write(tmp_path / "errors.jsonl", event("a", 1, "image_worker_failure", code="upstream_401"),
@@ -80,6 +80,21 @@ def test_request_stage_overrides_prior_attempt(tmp_path, stage, reason, message)
     diagnosis = report(tmp_path, case_id=CASE)["diagnosis"]
     assert diagnosis["reason"] == reason and message in diagnosis["conclusion"]
     assert diagnosis["failures"][0]["code"] == "upstream_401"
+
+
+@pytest.mark.parametrize("code, status, field, expected", [
+    ("invalid_request", 400, "n", "图片编辑参数校验失败"),
+    ("invalid_request", 400, "style", "图片编辑参数校验失败"),
+    ("invalid_request", 400, "image", "参考图接收或校验失败"),
+    ("image_upload_too_large", 413, None, "接收或校验阶段失败"),
+    ("image_request_timeout", 504, None, "请求超时"),
+])
+def test_edit_upload_diagnosis_distinguishes_options_and_reference_files(tmp_path, code, status, field, expected):
+    write(tmp_path / "errors.jsonl", event("a", 0, "image_request_result", outcome="failed", route="edit",
+                                          request_stage="edit_upload", error_code=code, http_status=status,
+                                          error_param=field))
+    diagnosis = report(tmp_path, case_id=CASE)["diagnosis"]
+    assert diagnosis["reason"] == code and expected in diagnosis["conclusion"]
 
 
 @pytest.mark.parametrize("poll, expected, message", [

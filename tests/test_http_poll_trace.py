@@ -117,6 +117,92 @@ def test_only_current_turn_contributes_and_last_status_is_not_stale():
     assert work.poll_evidence["matched_reads"] == 2
 
 
+def test_archived_poll_distinguishes_branch_error_from_successful_leaf(tmp_path):
+    work = SimpleNamespace(purpose="generate", submitted_message_id="u", stream_conversation_id="c")
+    failed_tool = {
+        "author": {"role": "tool", "name": "image_gen.text2im"},
+        "status": "failed",
+        "metadata": {"is_visually_hidden_from_conversation": True,
+                     "error": {"code": "server_error", "type": "private-tool-type"}},
+        "content": {"content_type": "text", "parts": ["private-tool-error"]},
+    }
+    doc = {"current_node": "leaf", "mapping": {
+        "u": {"message": {"author": {"role": "user"}}},
+        "tool": {"parent": "u", "message": failed_tool},
+        "leaf": {"parent": "tool", "message": {
+            "author": {"role": "assistant"}, "channel": "final",
+            "status": "finished_successfully", "end_turn": True,
+        }},
+    }}
+    backend = SimpleNamespace(_get_conversation=lambda _: doc)
+    observe_reads(backend, work)
+    with image_event_log(str(tmp_path)), diag.channel(work):
+        assert backend._get_conversation("c") is doc
+        diag.capture(work, TimeoutError(), stage="poll", code="upstream_timeout", terminal_reason="result_poll_timeout")
+        diag.failure({}, "worker_failed", work)
+    line = (tmp_path / "events.jsonl").read_text()
+    assert "private-tool-" not in line
+    status = json.loads(line)["poll"]
+    expected = {"branch_error_role": "tool", "branch_error_status": "failed",
+                "branch_error_image_tool": True, "branch_error_hidden": True,
+                "branch_error_code": "server_error", "branch_error_type": "other"}
+    assert expected.items() <= status.items()
+    change = status["changes"][0]
+    assert {key: expected[key] for key in ("branch_error_role", "branch_error_status", "branch_error_code",
+                                          "branch_error_type")}.items() <= change.items()
+    for fields in (status, change):
+        assert fields["role"] == "assistant" and fields["status"] == "finished_successfully"
+        assert fields["turn_error_seen"] and "is_error" not in fields
+    assert timeout(status) == "poll_unclassified_turn_error"
+    # Moving the current reply off the failed branch clears last-read details.
+    doc["mapping"]["leaf"]["parent"] = "u"
+    backend._get_conversation("c")
+    assert expected.keys().isdisjoint(work.poll_evidence)
+    assert expected.keys().isdisjoint(work.poll_evidence["changes"][-1])
+
+
+def test_poll_tracks_tool_and_reference_progress_without_recording_identifiers():
+    work = SimpleNamespace(submitted_message_id="private-user", stream_conversation_id="private-conversation")
+
+    def content(*references):
+        return {"content_type": "multimodal_text", "parts": [
+            {"content_type": "image_asset_pointer", "asset_pointer": "sediment://private-" + value}
+            for value in references
+        ]}
+
+    def node(role, parent, **fields):
+        return {"parent": parent, "message": {"author": {"role": role}, **fields}}
+
+    doc = {"current_node": "private-leaf", "mapping": {
+        "private-user": node("user", None, content=content("user-ref")),
+        "private-call": node("assistant", "private-user", recipient="image_gen.text2im", status="finished_successfully"),
+        "private-reply": node("assistant", "private-call", metadata={"async_task_type": "image_gen"},
+                              status="in_progress"),
+        "private-leaf": node("assistant", "private-reply", status="finished_successfully", end_turn=True),
+        "private-off-path": node("tool", "private-user", content=content("previous-ref")),
+    }}
+    backend = SimpleNamespace(_get_conversation=lambda _: doc, _cgimg_reference_ids=("private-upload-ref",))
+    observe_reads(backend, work)
+    backend._get_conversation("private-conversation")
+    summary = work.poll_evidence
+    assert summary["image_tool_calls"] == summary["image_tool_replies"] == 1
+    assert summary["turn_pending"] is True and summary["image_tool_status"] == "in_progress"
+    assert summary["turn_input_refs"] == 1 and summary["candidates"] == summary["turn_output_refs"] == 0
+    reply = doc["mapping"]["private-reply"]["message"]
+    reply["content"] = content("user-ref", "upload-ref", "previous-ref", "output-ref", "output-ref")
+    backend._get_conversation("private-conversation")
+    assert summary["turn_excluded_refs"] == 3 and summary["turn_unfinished_refs"] == 1
+    assert summary["turn_output_refs"] == 0
+    reply["status"] = "finished_successfully"
+    backend._get_conversation("private-conversation")
+    assert summary["turn_pending"] is False and summary["image_tool_status"] == "finished_successfully"
+    assert summary["turn_excluded_refs"] == 3 and summary["turn_unfinished_refs"] == 0
+    assert summary["turn_output_refs"] == 1
+    assert "private-" not in json.dumps(safe_poll(summary))
+    backend._get_conversation("other")
+    assert summary["turn"] == "wrong_conversation" and "turn_output_refs" not in summary
+
+
 def test_retention_revalidates_nested_fields_and_preserves_partial_reason(tmp_path):
     with image_event_log(str(tmp_path)):
         retain_image_event({"event": "image_worker_failure", "id": "private", "revision": "private",
@@ -131,6 +217,9 @@ def test_retention_revalidates_nested_fields_and_preserves_partial_reason(tmp_pa
     assert admission["stop_reason"] == "result_poll_timeout"
     assert attempts["rejected"] == {"auth_invalid": 1, "quota_zero": 1}
     assert safe_poll({"task_reads": -1, "status": {}, "turn": "private"}) == {}
+    assert safe_poll({"turn_pending": "true", "image_tool_replies": True, "branch_error_code": "private-code",
+                      "branch_error_type": "private-type", "image_tool_status": "private-status",
+                      "turn_input_refs": -1, "turn_output_refs": "private-id"}) == {}
 
 
 def test_changes_compress_alternating_reads_and_pin_first_error(monkeypatch):
@@ -181,3 +270,19 @@ def test_changes_revalidated_including_nested_fields_and_types():
               "conversation_id": "private", "reply": "private", "changes": [row]}
     assert safe_poll({"changes": [unsafe, {"source": "private"}, dict(row, count=True),
                                   dict(row, last_ms=-1), dict(row, source="turn")]}) == {"changes": [row]}
+
+
+def test_max_poll_snapshot_fits_its_diagnostic_slot():
+    from cgimg import http_image_evidence as evidence
+
+    maximum = 99_999_999
+    values = {key: max(options, key=len) for key, options in evidence._VALUES.items()}
+    values.update(dict.fromkeys(evidence._FLAGS, True))
+    values.update(dict.fromkeys(evidence._COUNTS, maximum))
+    values["notice_fingerprint"] = "f" * 16
+    row = dict(values, source="turn", read_error="upstream_response_invalid", http_status=599,
+               at_ms=maximum, last_ms=maximum, count=maximum)
+    values["changes"] = [row] * evidence.CHANGE_LIMIT
+    snapshot = safe_poll(values)
+    assert len(snapshot["changes"]) == evidence.CHANGE_LIMIT
+    assert len(json.dumps(snapshot, separators=(",", ":")).encode("ascii") + b"\n") <= diag._POLL_BYTES

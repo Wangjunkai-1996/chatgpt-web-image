@@ -1,12 +1,15 @@
 """Canonical storage checks, including actual concurrent worker processes."""
+import fcntl
 import json
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
 from cgimg.auth import reset_at, store, tokens
-from cgimg import http_accounts as accounts
+from cgimg import http_accounts as accounts, http_managed as managed
+from cgimg import http_account_lock_timing as lock_timing
 
 
 @pytest.fixture
@@ -30,6 +33,39 @@ def seed():
 
 def read(path):
     return json.loads(path.read_text())["accounts"]
+
+
+@pytest.mark.parametrize("wait_ms,hold_ms", [(10, 20), (10, 65), (65, 10)])
+def test_slow_account_query_logs_only_timings_after_unlock(auth_path, monkeypatch, wait_ms, hold_ms):
+    seed()
+    ticks = iter((0, wait_ms * 1_000_000, (wait_ms + hold_ms) * 1_000_000))
+    monkeypatch.setattr(accounts, "time", SimpleNamespace(monotonic_ns=lambda: next(ticks), time=lambda: 100.125))
+    records = []
+
+    def log_timing(_format, line):
+        with auth_path.with_suffix(".lock").open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            records.append(json.loads(line))
+
+    monkeypatch.setattr(lock_timing._log, "info", log_timing)
+    assert managed.query("test-source", 42) == {"row": None}
+    expected = [{"event": "image_account_lock_timing", "operation": "query_managed_accounts",
+                 "wait_ms": wait_ms, "hold_ms": hold_ms,
+                 "lock_acquired_at": "1970-01-01T00:01:40.060+00:00" if hold_ms == 65
+                 else "1970-01-01T00:01:40.115+00:00", "lock_released_at": "1970-01-01T00:01:40.125+00:00"}]
+    assert records == (expected if max(wait_ms, hold_ms) >= 50 else [])
+
+
+def test_slow_lock_log_failure_preserves_store_error(auth_path, monkeypatch):
+    auth_path.write_text("invalid JSON")
+    monkeypatch.setattr(accounts, "_LOCK_TIMING_LOG_THRESHOLD_MS", 0)
+
+    def broken_log(*args):
+        raise OSError("synthetic log failure")
+
+    monkeypatch.setattr(lock_timing._log, "info", broken_log)
+    with pytest.raises(accounts.StoreUnavailable):
+        managed.query("test-source", 42)
 
 
 def test_ids_are_durable_unique_and_preserve_other_rows(auth_path):

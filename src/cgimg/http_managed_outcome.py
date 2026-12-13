@@ -61,7 +61,7 @@ def _backoff(m, delay=None):
 
 
 def complete_validation(work, proof):
-    with store._locked():
+    with store._locked(operation="complete_validation"):
         rows, row, m, _ = _locked_work(work)
         p = m["pending"]
         identity = {"user_id": proof.user_id, "email": proof.email, **{
@@ -95,7 +95,7 @@ def _same_binding(m, proof):
 
 
 def complete_maintenance(work, proof):
-    with store._locked():
+    with store._locked(operation="complete_maintenance"):
         rows, _, m, _ = _locked_work(work)
         if m["state"] == "draining":
             return
@@ -111,7 +111,7 @@ def complete_maintenance(work, proof):
 
 
 def complete_generation_preflight(work, proof):
-    with store._locked():
+    with store._locked(operation="complete_generation_preflight"):
         rows, _, m, lease = _locked_work(work)
         _require_quota_preflight(work, m, lease)
         if not _same_binding(m, proof):
@@ -124,7 +124,7 @@ def complete_generation_preflight(work, proof):
 
 
 def generated(work):
-    with store._locked():
+    with store._locked(operation="record_generation_usage"):
         rows, _, m, lease = _locked_work(work)
         if (m["state"] in {"ready", "draining"} and not lease.get("usage_debited")
                 and not lease.get("submit_rejected")):
@@ -159,7 +159,7 @@ class UpstreamIssue(Exception):
 def record_issue(work, issue, *, generation_evidence=True, rejected_submit=False):
     if issue.recorded:
         return
-    with store._locked():
+    with store._locked(operation="record_managed_issue"):
         rows, row, m, lease = _locked_work(work)
         quota_preflight = hasattr(work, "quota_preflight_issue")
         if quota_preflight:

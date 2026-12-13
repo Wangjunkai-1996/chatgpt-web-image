@@ -1,6 +1,7 @@
 """Redacted web conversation observations and request correlation for image failures."""
 from contextlib import contextmanager
 import re
+import time
 
 from cgimg.http_result_errors import RESULT_ERRORS
 
@@ -42,6 +43,9 @@ def observe_conversation(conversation, work):
         yield
         return
 
+    from cgimg import http_diagnostics as diag
+    from services.openai_backend_api import ImageStreamHardTimeoutError
+
     original = conversation.conversation_events
 
     def observed(backend, *args, **kwargs):
@@ -51,8 +55,24 @@ def observe_conversation(conversation, work):
                                              "moderation_blocked": False, "saw_conversation": False,
                                              "saw_image_ref": False}
         work.stream_conversation_id = None
-        for event in original(backend, *args, **kwargs):
+        had_stream = getattr(work, "stream_read_started", None) is not None
+        work.stream_read_started = None
+        if had_stream:
+            diag.checkpoint_stream(work)
+        last_checkpoint_ms = 0
+
+        def elapsed_ms():
+            return max(0, round((time.monotonic() - work.stream_read_started) * 1000))
+
+        def complete(state):
+            if evidence.get("stream_state") == "reading":
+                evidence.update(stream_state=state, stream_elapsed_ms=elapsed_ms())
+                diag.checkpoint_stream(work)
+
+        def record_event(event):
+            nonlocal last_checkpoint_ms
             done = event.get("done") is True
+            had_ref = evidence["saw_image_ref"]
             evidence["saw_event"] |= not done
             evidence["saw_done"] |= done
             evidence["moderation_blocked"] |= event.get("blocked") is True
@@ -79,7 +99,36 @@ def observe_conversation(conversation, work):
                 evidence["saw_image_ref"] = any(item != "file_upload" and item not in excluded
                                                 for field in ("file_ids", "sediment_ids")
                                                 for item in event.get(field, ()))
-            yield event
+            if work.stream_read_started is None:
+                return
+            elapsed = elapsed_ms()
+            new_ref = evidence["saw_image_ref"] and not had_ref
+            if new_ref:
+                evidence["first_ref_ms"] = elapsed
+            if done:
+                complete("done")
+                return
+            evidence["stream_events"] += 1
+            evidence.setdefault("first_event_ms", elapsed)
+            evidence["last_event_ms"] = evidence["stream_elapsed_ms"] = elapsed
+            if evidence["stream_events"] == 1 or new_ref or elapsed - last_checkpoint_ms >= 1000:
+                diag.checkpoint_stream(work)
+                last_checkpoint_ms = elapsed
+
+        try:
+            for event in original(backend, *args, **kwargs):
+                record_event(event)
+                yield event
+        except ImageStreamHardTimeoutError:
+            complete("hard_timeout")
+            raise
+        except Exception:
+            complete("read_error")
+            raise
+        else:
+            complete("eof")
+        finally:
+            complete("stopped")
 
     conversation.conversation_events = observed
     try:

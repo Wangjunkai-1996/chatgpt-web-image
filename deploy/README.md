@@ -238,7 +238,7 @@ jq -cs --arg rid "$REQUEST_ID" 'map(select(.sub2api_request_id == $rid)) | sort_
 结合 `active_workers`、`max_workers` 区分槽位占满、账号占用、额度不足或冷却。
 没有合法网关 UUID 的请求仍可按本地 `case_id` 排查。
 
-`upstream` 只记录事件流布尔标记。`poll` 汇总轮询与补查的成功读取次数 `reads`、
+`upstream` 记录事件流标记、终态和计时。`poll` 汇总轮询与补查的成功读取次数 `reads`、
 读取失败次数 `read_errors`、可关联原请求的次数 `matched_reads`、最后一次读取的轮次与状态、
 当前轮次图片引用数 `candidates`、结果解析采用的引用数 `accepted`、补查阶段 `recovery`。
 `task_error_seen` 和 `task_image_seen` 表示同一会话的任务列表曾出现对应信号，不能证明属于本次提交。
@@ -289,14 +289,32 @@ docker exec kkai-chatgpt-web-image /app/.venv/bin/python -m cgimg.http_error_rep
 
 - `delivery` 是图服准备的响应，包含总耗时、返回状态和交付张数，不能证明客户端已收到图片。
 - `dispatch` 含首次、后续等位耗时、补派计数及停止原因。两段等位均为零只排除图服这两类等待。
+  遇到 `pool_lock_busy` 时，用 `pool_lock_first_busy_at` 和 `pool_lock_last_busy_at` 对照容器日志
+  `image_account_lock_timing` 的持锁起止时间。两组时间均为 UTC。图服父进程、生成和维护子进程中
+  已覆盖的账号池操作，在等锁或持锁达到 50 ms 时记录操作名、`wait_ms` 和 `hold_ms`。
+  子进程退出后由父进程输出最近 16 条。外部进程持锁、多次短时持锁和解锁前强制终止可能缺少记录。
+- 参考图校验失败时，`image_edit_upload_timing.reference_failure` 可区分解码、格式、MIME 等原因。
 - `poll_retries` 记录轮询读取重试，`failures` 逐次列出失败阶段、异常类型、源码位置和轮询摘要。
+  `branch_error_*` 记录本轮最后回复前最近的报错节点，包括角色、状态和白名单中的子码及类型。
+  `image_tool_calls`、`image_tool_replies`、`image_tool_status` 和 `turn_pending` 可区分工具是否调用、
+  是否回复和本轮是否还有进行中的节点。`turn_input_refs`、`turn_excluded_refs`、
+  `turn_unfinished_refs` 和 `turn_output_refs` 分别统计输入、已筛除、未完成及可进入恢复下载的图片引用。
+  可进入恢复下载的引用仍需验证图片内容和实际交付。
   `pre_submission_rejected` 标记提交前拒绝，`rejected_at_submission` 标记提交时确认的上游额度拒绝。
   补派也失败时，报告保留具体认证或额度错误及调度停止原因。只通过同一个 `attempt_id` 关联各阶段耗时，
   不按行序配对并行子任务。各阶段计时可能重叠，不要相加推算请求总时长。
+- `failures[].upstream` 中的 `stream_state` 记录上游 SSE 的最后观测状态。`reading` 表示最后记录时仍在读取，
+  `done` 表示看到结束标记，`eof` 表示读到流末尾但未看到该标记。`hard_timeout`、`read_error` 和
+  `stopped` 分别记录触及 SSE 读取上限、读取报错和读取提前中止。
+  `stream_events` 统计解析出的事件，排除 `[DONE]`。`first_event_ms`、`last_event_ms` 和
+  `first_ref_ms` 分别是首次事件、末次事件和首次非参考图引用相对开始读取上游响应流的耗时。
+  `stream_elapsed_ms` 截止最后一次记录或读取结束，`stream_limit_ms` 是上游 SSE 读取上限。
+  工作进程被强制终止时保留最近写入的快照。排查超时时，将该快照与请求和阶段耗时对照。
 - `events` 包含完整的留存证据。优先按异常或重试的观察时刻 `observed_at` 排序，
   其他事件按父进程记录时刻 `at` 排序。两种时间均为 UTC。未找到案例时 `diagnosis` 为 null。
 
-检查 `archive.first_at`、`last_at` 和 `skipped_lines`，留意轮转或损坏造成的证据缺失。
+检查 `archive.first_at`、`last_at` 和 `skipped_lines`。`skipped_lines` 统计无法读取的记录行。
+活跃归档在报告扫描期间轮转时可能漏读部分历史记录。需要复核时，以同一份稳定副本重跑报告。
 档案不包含鉴权前失败或全部正常请求，不能据此计算全站失败率。
 
 ### 并发与超时

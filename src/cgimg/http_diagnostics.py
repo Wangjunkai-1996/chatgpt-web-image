@@ -14,12 +14,12 @@ from itertools import islice
 from uuid import uuid4
 
 from cgimg import __version__
+from cgimg.http_account_lock_timing import DIAGNOSTIC_FD_ENV as _FD_ENV, log_worker_lock_timings
 from cgimg.http_event_log import retain_image_event
 from cgimg.http_image_evidence import (CODES, LOCAL_CODES, PUBLIC_IMAGE_ERRORS, STAGES, TIMING_PHASES,
                                       attribution, safe_poll, safe_stream)
 from cgimg.http_image_trace import ImageResultError, REQUEST_ID_ENV, RESULT_ERROR_CODES, request_id
 
-_FD_ENV = "CGIMG_DIAGNOSTIC_FD"
 _STAGE_BYTES = 16
 _MAX_FAULT = 12288
 _RETRY_OFFSET = _STAGE_BYTES + 2 * _MAX_FAULT
@@ -27,6 +27,8 @@ _TIMING_OFFSET = _RETRY_OFFSET + 512
 _TIMING_BYTES = 2048
 _POLL_OFFSET = _TIMING_OFFSET + _TIMING_BYTES
 _POLL_BYTES = 8192
+_STREAM_OFFSET = _POLL_OFFSET + _POLL_BYTES
+_STREAM_BYTES = 1024
 _log = logging.getLogger(__name__)
 _timing_log = logging.getLogger("uvicorn.error")
 
@@ -56,10 +58,9 @@ def _retain_parent_failure(work):
 
 @contextmanager
 def channel(work):
-    if work.purpose != "generate":
-        yield {}
-        return
-    work.attempt_id = uuid4().hex
+    is_generation = work.purpose == "generate"
+    if is_generation:
+        work.attempt_id = uuid4().hex
     # Anonymous and private to the attempt. SIGKILL leaves the last checkpoint
     # readable by the parent without one credential-store rewrite per phase.
     try:
@@ -82,7 +83,9 @@ def channel(work):
         work.diagnostic_fd = None
         try:
             with temporary:
-                _flush_channel(work, fd)
+                log_worker_lock_timings(fd)
+                if is_generation:
+                    _flush_channel(work, fd)
         except Exception:
             _log.warning("image_worker_diagnostic_cleanup_failed")
 
@@ -143,6 +146,15 @@ def checkpoint_poll(work):
         data = json.dumps(poll, separators=(",", ":")).encode("ascii") + b"\n"
         if len(data) <= _POLL_BYTES:
             _write(fd, data, _POLL_OFFSET)
+
+
+def checkpoint_stream(work):
+    fd = getattr(work, "diagnostic_fd", None)
+    if fd is not None and getattr(work, "diagnostic_child", False):
+        evidence = safe_stream(getattr(work, "upstream_evidence", None))
+        data = json.dumps(evidence, separators=(",", ":")).encode("ascii") + b"\n"
+        if len(data) <= _STREAM_BYTES:
+            _write(fd, data, _STREAM_OFFSET)
 
 
 def poll_retry(work, code, status):
@@ -210,7 +222,7 @@ def _log_timing(work, fd):
         _retain_attempt(work, entry)
 
 
-def edit_upload_timing(correlation, started, reference_count, bytes_read):
+def edit_upload_timing(correlation, started, reference_count, bytes_read, *, reference_failure=None):
     entry = {"event": "image_edit_upload_timing",
              "outcome": "validated" if reference_count else "failed",
              "reference_count": reference_count, "bytes_read": bytes_read,
@@ -218,6 +230,8 @@ def edit_upload_timing(correlation, started, reference_count, bytes_read):
     if correlation := request_id(correlation):
         entry["sub2api_request_id"] = correlation
     _timing_log.info("%s", json.dumps(entry, separators=(",", ":")))
+    if reference_failure:
+        entry["reference_failure"] = reference_failure
     retain_image_event(entry)
 
 
@@ -379,10 +393,14 @@ def failure(lease, code, work=None, exit_code=None):
     for key in ("exception", "cause", "frames", "terminal_reason", "observed_at"):
         if key in fault:
             entry[key] = fault[key]
-    if upstream := safe_stream(fault.get("upstream")):
+    fd = getattr(work, "diagnostic_fd", None)
+    upstream = safe_stream(fault.get("upstream"))
+    if fd is not None:
+        latest = safe_stream(_read_record(fd, _STREAM_BYTES, _STREAM_OFFSET))
+        upstream = {**latest, **upstream}
+    if upstream:
         entry["upstream"] = upstream
     poll = safe_poll(getattr(work, "poll_evidence", None))
-    fd = getattr(work, "diagnostic_fd", None)
     if not poll and fd is not None:
         poll = safe_poll(_read_record(fd, _POLL_BYTES, _POLL_OFFSET))
     if poll:

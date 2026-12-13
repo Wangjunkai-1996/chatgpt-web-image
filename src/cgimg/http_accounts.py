@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import base64
 from collections import Counter
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -16,9 +16,11 @@ import time
 import uuid
 
 from cgimg.auth import reset_at, store
+from cgimg.http_account_lock_timing import record_lock_timing
 
 ID_FIELD = "_cgimg_http_id"
 MANAGED_FIELD = "_cgimg_managed"
+_LOCK_TIMING_LOG_THRESHOLD_MS = 50.0
 
 
 class StoreUnavailable(RuntimeError):
@@ -44,7 +46,7 @@ def _unique_object(pairs):
 
 
 @contextmanager
-def _locked(*, blocking=True):
+def _locked(*, blocking=True, operation=None):
     path = _path().with_suffix(".lock")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -56,10 +58,18 @@ def _locked(*, blocking=True):
             if blocking:
                 raise
             raise PoolLockBusy from None
+        acquired = time.monotonic_ns()
+        wait_ms = (acquired - started) / 1_000_000
         try:
-            yield (time.monotonic_ns() - started) / 1_000_000
+            yield wait_ms
         finally:
+            hold_ms = (time.monotonic_ns() - acquired) / 1_000_000 if operation else 0.0
+            slow = operation and max(wait_ms, hold_ms) >= _LOCK_TIMING_LOG_THRESHOLD_MS
+            released_at = time.time() if slow else None
             fcntl.flock(handle, fcntl.LOCK_UN)
+            if slow:
+                with suppress(Exception):
+                    record_lock_timing(operation, wait_ms, hold_ms, released_at)
 
 
 def _read_all(*, migrate=True) -> list[dict]:
@@ -220,7 +230,7 @@ def cooldown_account(account_id: str, seconds: int = 900) -> None:
     """Bench an uncertain timed-out account without shortening an existing cooldown."""
     if not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("Account cooldown must be a positive finite duration")
-    with _locked():
+    with _locked(operation="cooldown_account"):
         accounts = _read_all()
         _, account = _find(accounts, account_id)
         now = time.time()
@@ -237,7 +247,7 @@ def bind_account(account_id: str) -> None:
     The HTTP parent reserves the account for this process. CLI account changes
     require stopping the service; unexpected deletion/token replacement fails closed.
     """
-    with _locked():
+    with _locked(operation="bind_legacy_account"):
         _, original = _find(_read_all(), account_id)
         if MANAGED_FIELD in original:
             raise RuntimeError("Managed accounts require a versioned lease")
@@ -252,7 +262,7 @@ def bind_account(account_id: str) -> None:
         return index, current
 
     def load_one():
-        with _locked():
+        with _locked(operation="read_legacy_account"):
             _, current = checked(_read_all())
             return [current]
 
@@ -266,7 +276,7 @@ def bind_account(account_id: str) -> None:
                 or not isinstance(accounts[-1].get("access_token"), str)
                 or not accounts[-1]["access_token"].strip()):
             raise RuntimeError("Worker may only update its reserved account")
-        with _locked():
+        with _locked(operation="save_legacy_account"):
             all_accounts = _read_all()
             index, _ = checked(all_accounts)
             preserved = all_accounts[index]

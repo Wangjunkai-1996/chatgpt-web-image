@@ -12,6 +12,7 @@ from curl_cffi import CurlOpt
 
 from cgimg import http_diagnostics as diag, http_managed as managed
 from cgimg.http_accounts import _unique_object
+from cgimg.http_image_trace import ImageResultError
 from cgimg.http_managed_schema import _uuid
 from cgimg.http_upstream_errors import transport_code
 
@@ -169,6 +170,7 @@ def _endpoint(url):
 def install_hooks(backend, work):
     request = backend.session.request
     stream = backend._stream_picture_conversation
+    read_stream = getattr(backend, "_iter_sse_payloads_capped", None)
     halted = False
     poll_retry_used = False
 
@@ -328,11 +330,21 @@ def install_hooks(backend, work):
             if isinstance(payload, dict) and payload.get("type") == "moderation":
                 moderation = payload.get("moderation_response")
                 if isinstance(moderation, dict) and moderation.get("blocked") is True:
-                    from services.openai_backend_api import ImageContentPolicyError
                     # The upstream explicitly blocked this submission. Stop even if
                     # it emitted no human-readable message. Its charge is unknown.
-                    raise ImageContentPolicyError("Image request blocked by upstream moderation.")
+                    raise ImageResultError("content_policy_violation")
 
     backend.session.request = guarded_request
     backend._stream_picture_conversation = guarded_stream
+    if callable(read_stream) and getattr(work, "purpose", None) == "generate":
+        def observed_read(response, hard_cap_secs):
+            evidence = getattr(work, "upstream_evidence", None)
+            if evidence is not None:
+                work.stream_read_started = time.monotonic()
+                evidence.update(stream_state="reading", stream_events=0, stream_elapsed_ms=0,
+                                stream_limit_ms=round(hard_cap_secs * 1000))
+                diag.checkpoint_stream(work)
+            return read_stream(response, hard_cap_secs)
+
+        backend._iter_sse_payloads_capped = observed_read
     return backend

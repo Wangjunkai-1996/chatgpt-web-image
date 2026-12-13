@@ -257,11 +257,18 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
                 raise NoAccountsConfigured()
             data = app.state.generate(payload)[:payload.n]
             request.state.image_stage = "response"
-            if data and payload._dispatch_outcome is not None:
-                summary = completed_summary(payload.n, len(data), payload._dispatch_outcome.stop_reason)
-            if payload.stream and data:
-                event = "image_edit.completed" if isinstance(payload, ImageEditRequest) else "image_generation.completed"
-                response = completed_image_response(data, event, payload.output_format, summary=summary)
+            if data:
+                if payload._dispatch_outcome is not None:
+                    summary = completed_summary(payload.n, len(data), payload._dispatch_outcome.stop_reason)
+                if payload.stream:
+                    event = "image_edit.completed" if isinstance(payload, ImageEditRequest) else "image_generation.completed"
+                    response = completed_image_response(data, event, payload.output_format, summary=summary)
+                else:
+                    # Encode image base64 in this worker thread, keeping the event loop free.
+                    body = {"created": int(time.time()), "data": data}
+                    if summary is not None:
+                        body["summary"] = summary
+                    response = JSONResponse(body)
         except NoAccountsConfigured:
             raise failure(503, "upstream_not_configured", "Import a ChatGPT account first.") from None
         except CapacityError as exc:
@@ -284,14 +291,8 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         except Exception:
             # Upstream exceptions can contain tokens, account names or prompts.
             raise _result_failure() from None
-        if not data:
-            raise _result_failure()
         if response is None:
-            # Encode image base64 in this worker thread, keeping the event loop free.
-            body = {"created": int(time.time()), "data": data}
-            if summary is not None:
-                body["summary"] = summary
-            response = JSONResponse(body)
+            raise _result_failure()
         return image_response(request, response, images=len(data))
 
     async def edit(request: Request):
@@ -318,7 +319,8 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         finally:
             edit_uploads.release()
             diag.edit_upload_timing(request.headers.get(REQUEST_ID_HEADER), started, reference_count,
-                                    getattr(request.state, "image_upload_bytes", 0))
+                                    getattr(request.state, "image_upload_bytes", 0),
+                                    reference_failure=getattr(request.state, "image_reference_failure", None))
         return await anyio.to_thread.run_sync(generate, payload, request)
 
     for path, (route, version) in _IMAGE_ROUTES.items():

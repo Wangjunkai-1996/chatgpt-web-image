@@ -1,7 +1,9 @@
 """Closed vocabulary for private image diagnostics. Never keep response text or identifiers."""
 from cgimg.http_image_trace import RESULT_ERROR_CODES
 from cgimg.http_managed_schema import OBSERVATION_CODES, OBSERVATION_STAGES
-from cgimg.http_turn_evidence import TURN_VALUES, valid_notice_fingerprint
+from cgimg.http_turn_evidence import (
+    BRANCH_ERROR_FIELDS, POLL_STATUSES, TURN_DETAIL_COUNTS, TURN_DETAIL_STATUS, TURN_VALUES, valid_notice_fingerprint,
+)
 
 LOCAL_CODES = {"worker_timeout", "worker_failed", "lease_revoked", "invalid_image",
                "no_image", "worker_interrupted", "upscale_failed"}
@@ -19,22 +21,28 @@ PUBLIC_IMAGE_ERRORS = {"http_error", "invalid_request", "image_upload_too_large"
 
 _STREAM = ("saw_event", "saw_done", "saw_conversation", "saw_image_ref", "moderation_blocked",
            "tool_invoked", "image_turn", "stream_error", "source_validated", "source_correlated")
-_FLAGS = ("task_error_seen", "task_image_seen", "turn_error_seen", "turn_image_seen",
+_STREAM_STATES = ("reading", "done", "eof", "hard_timeout", "read_error", "stopped")
+_STREAM_NUMBERS = ("stream_events", "first_event_ms", "last_event_ms", "first_ref_ms",
+                   "stream_elapsed_ms", "stream_limit_ms")
+_FLAGS = ("task_error_seen", "task_image_seen", "turn_error_seen", "turn_image_seen", "turn_pending",
           "end_turn", "hidden", "is_error", "policy_match", "refusal_seen", "tool_failure",
-          "timeout_with_task_error")
+          "timeout_with_task_error", "branch_error_image_tool", "branch_error_hidden")
 _COUNTS = ("reads", "read_errors", "matched_reads", "task_reads", "task_read_errors",
-           "candidates", "accepted", "elapsed_ms", "dropped_changes")
-_STATUS = ("pending", "queued", "running", "in_progress", "finished_successfully", "completed",
-           "failed", "error", "cancelled", "other")
+           "candidates", "accepted", "elapsed_ms", "dropped_changes", *TURN_DETAIL_COUNTS)
 _VALUES = {
     **TURN_VALUES,
     "turn_check": ("nonterminal", "not_visible", "tool_input", "image_seen", "pending_work",
                    "stream_unverified", "confirming", "confirmed"),
     "turn": ("matched", "unmatched", "missing_ids", "missing_graph", "wrong_conversation"),
     "role": ("user", "assistant", "tool", "other"),
+    "branch_error_role": ("assistant", "tool"),
+    "branch_error_status": POLL_STATUSES,
+    "branch_error_code": TURN_VALUES["turn_code"],
+    "branch_error_type": TURN_VALUES["turn_type"],
+    "image_tool_status": POLL_STATUSES,
     "channel": ("commentary", "final", "other"),
-    "status": _STATUS,
-    "task": (*_STATUS, "empty", "multiple", "read_error", "unmatched"),
+    "status": POLL_STATUSES,
+    "task": (*POLL_STATUSES, "empty", "multiple", "read_error", "unmatched"),
     "recovery": ("reading", "no_output", "read_error", "resolving", "downloading", "no_url",
                  "no_bytes", "late", "recovered"),
 }
@@ -42,7 +50,9 @@ CHANGE_LIMIT = 8
 _CHANGE_KEYS = {
     "task": ("task", "task_error_seen", "task_image_seen"),
     "turn": ("turn", "role", "channel", "status", "is_error", "hidden", "end_turn", "candidates",
-             "turn_error_seen", "turn_image_seen", "policy_match", *TURN_VALUES, "notice_fingerprint"),
+             "turn_error_seen", "turn_image_seen", "policy_match", *TURN_VALUES, "notice_fingerprint",
+             "branch_error_role", "branch_error_status", "branch_error_code", "branch_error_type",
+             *TURN_DETAIL_STATUS, "image_tool_calls", "image_tool_replies", "turn_output_refs"),
     "recovery": ("recovery", "accepted"),
     "poll": ("accepted", "policy_match", "refusal_seen", "tool_failure", "timeout_with_task_error", "turn_check"),
 }
@@ -53,7 +63,13 @@ _READ_ERRORS = {"upstream_timeout", "upstream_connection_error", "upstream_http_
 def safe_stream(value):
     if not isinstance(value, dict):
         return {}
-    return {key: value[key] for key in _STREAM if type(value.get(key)) is bool}
+    result = {key: value[key] for key in _STREAM if type(value.get(key)) is bool}
+    if value.get("stream_state") in _STREAM_STATES:
+        result["stream_state"] = value["stream_state"]
+    for key in _STREAM_NUMBERS:
+        if type(number := value.get(key)) is int and 0 <= number < 86_400_000:
+            result[key] = number
+    return result
 
 
 def _poll_fields(value):
