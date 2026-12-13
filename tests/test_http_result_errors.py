@@ -86,3 +86,13 @@ def _assert_failure(api, caplog, route, stream, reason, expected):
 @pytest.mark.parametrize("reason", EXPECTED)
 def test_result_error_before_headers_is_json(api, caplog, route, stream, reason):
     _assert_failure(api, caplog, route, stream, reason, EXPECTED[reason])
+
+
+@pytest.mark.parametrize("route", ["generate", "edit"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reason", ["fixture-unknown-reason", ["fixture-unknown-reason"]], ids=["unknown", "malformed"])
+def test_unknown_result_reason_falls_back_to_safe_error(api, caplog, route, stream, reason):
+    _assert_failure(api, caplog, route, stream, reason, (
+        502, "image_generation_failed", "server_error", None,
+        "Image generation failed before an image was returned. The upstream result is unknown.",
+    ))

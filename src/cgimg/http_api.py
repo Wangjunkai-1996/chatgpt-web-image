@@ -256,7 +256,10 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         except SuperResolutionError:
             raise failure(503, "upscale_failed", "Local AI upscaling failed. Check the gateway model and runtime.") from None
         except ImageResultError as exc:
-            raise _result_failure(RESULT_ERRORS[exc.reason]) from None
+            # Only known result reasons may select a public response.
+            if isinstance(exc.reason, str) and exc.reason in RESULT_ERRORS:
+                raise _result_failure(RESULT_ERRORS[exc.reason]) from None
+            raise _result_failure() from None
         except Exception:
             # Upstream exceptions can contain tokens, account names or prompts.
             raise _result_failure() from None
