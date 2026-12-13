@@ -33,7 +33,7 @@ def claim(last_remaining, reset):
     (1, 0, "quota_zero", "quota_exhausted"),
     (1, 1, None, None),
     (1, 3, None, None),
-    (1, None, "quota_stale", "quota_unknown"),
+    (1, None, None, None),
     (1, 429, "quota_stale", "upstream_429"),
     (1, "timeout", "quota_stale", "upstream_timeout"),
 ])
@@ -103,11 +103,15 @@ def test_last_image_preflight_precedes_upload_and_submit(clock, monkeypatch, bac
         row = receipt()
         event, = row["recent_usage"]
         effective_remaining = fresh if cached == 1 else cached
-        assert row["quota_remaining"] == effective_remaining - 1
+        if effective_remaining is None:
+            assert row["quota_remaining"] is None and row["quota_mode"] == "unreported"
+            assert (event["charge"], event.get("cycle_reset_at"), event.get("slot")) == ("used", None, None)
+        else:
+            assert row["quota_remaining"] == effective_remaining - 1
+            assert (event["charge"], event["cycle_reset_at"], event["slot"]) == (
+                "used", reset if cached == 1 else old_reset, 5 - effective_remaining + 1)
         assert row["quota_checked_at"] == (managed.timestamp(clock[0], timespec="microseconds")
                                            if cached == 1 else old_checked)
-        assert (event["charge"], event["cycle_reset_at"], event["slot"]) == (
-            "used", reset if cached == 1 else old_reset, 5 - effective_remaining + 1)
 
 
 @pytest.mark.parametrize("transition", ["new_revision", "expired", "credential_rotation"])

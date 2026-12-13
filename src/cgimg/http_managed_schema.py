@@ -131,6 +131,9 @@ def validate_records(accounts):
                 raise ValueError
         if m["quota_remaining"] is not None and not safe_int(m["quota_remaining"]):
             raise ValueError
+        if "quota_mode" in m and (m["quota_mode"] != "unreported" or m["quota_remaining"] is not None
+                                  or m["plan_type"] != "free"):
+            raise ValueError
         if m["observation"] is not None:
             o = m["observation"]
             if not isinstance(o, dict) or not set(OBSERVATION_FIELDS) >= o.keys() or not (
@@ -170,8 +173,11 @@ def receipt(item):
     from cgimg import http_managed_usage as usage
     result = {key: item[key] for key in RECEIPT_FIELDS}
     result.update(usage.receipt(item))
+    if item.get("quota_mode") == "unreported":
+        result["quota_mode"] = "unreported"
     if item.get("usage_balance_uncertain"):
         result["quota_remaining"] = None
+        result.pop("quota_mode", None)
         if result["state"] == "ready":
             result["state"] = "quota_wait"
     if result["observation"] is not None:
@@ -187,6 +193,7 @@ def _wipe(row):
 def _clear_quota(m):
     from cgimg import http_managed_usage as usage
     usage.observe_quota(m, None, None, None)
+    m.pop("quota_mode", None)
     m["next_check_at"] = None
 
 

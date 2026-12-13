@@ -8,7 +8,7 @@ import uuid
 from cgimg import http_accounts as store, http_leases as leases, http_managed_usage as usage
 from cgimg.http_managed_schema import CREDENTIAL_FIELDS, L, M, _binding_aliases, _epoch, nonblank, safe_int
 from cgimg.http_quota_freshness import (
-    MAINTENANCE_PRIORITY, maintenance_due, quota_block_reason, quota_checked_at, stale_since,
+    MAINTENANCE_PRIORITY, maintenance_due, quota_block_reason, quota_checked_at, quota_is_unreported, stale_since,
 )
 
 
@@ -30,7 +30,7 @@ def _claimable(busy, row, purpose, now):
     if _binding_aliases(row) & busy:
         return False
     if purpose == "generate":
-        return (m["state"] == "ready" and m["desired_state"] == "active" and bool(m["quota_remaining"])
+        return (m["state"] == "ready" and m["desired_state"] == "active"
                 and quota_block_reason(row, now) is None)
     due = _epoch(m["next_check_at"]) <= now
     if purpose == "validate":
@@ -86,13 +86,13 @@ def claim_maintenance(duration=240):
                 continue
             if _claimable(busy, row, "validate", now):
                 due = _epoch(row[M]["next_check_at"] or row[M].get("validation_requested_at"))
-                candidates.append((due - MAINTENANCE_PRIORITY, "validate", row))
+                candidates.append((0, due, "validate", row))
             elif _claimable(busy, row, "maintain", now):
                 due = maintenance_due(row, now)
                 priority = MAINTENANCE_PRIORITY if quota_block_reason(row, now) else 0
-                candidates.append((due - priority, "maintain", row))
+                candidates.append((1, due - priority, "maintain", row))
         if candidates:
-            _, purpose, row = min(candidates, key=lambda candidate: candidate[0])
+            _, _, purpose, row = min(candidates, key=lambda candidate: candidate[:2])
             work = _claim(row, purpose, duration, now)
             store._save_all(rows)
             return work
@@ -194,6 +194,8 @@ def mark_submit(work):
             raise leases.LeaseBusy("Image submission is no longer permitted")
         if m["quota_remaining"] == 0:
             raise PreSubmissionRejection("quota_zero")
+        if m["quota_remaining"] is None and not quota_is_unreported(m):
+            raise PreSubmissionRejection("quota_stale")
         if stale_since(m, time.time()) is not None:
             raise PreSubmissionRejection("quota_stale")
         lease["possibly_submitted"] = True

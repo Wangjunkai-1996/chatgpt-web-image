@@ -20,6 +20,12 @@ def quota_checked_at(m):
     return None
 
 
+def quota_is_unreported(m):
+    return (m.get("quota_mode") == "unreported" and m.get("quota_remaining") is None
+            and m.get("plan_type") == "free" and bool(m.get("web_user_id")) and bool(m.get("workspace_id"))
+            and quota_checked_at(m) is not None and not m.get("usage_balance_uncertain"))
+
+
 def active_binding(m):
     return (m["desired_state"] == "active" and not m["terminal_blocked"]
             and m["state"] in {"ready", "quota_wait"} and m["active_revision"] == m["accepted_revision"])
@@ -84,12 +90,14 @@ def quota_block_reason(row, now):
     observation = m["observation"]
     if observation and observation["code"] == "upstream_429" and rate_limit_check_at(m, now):
         return "upstream_rate_limited"
-    if needs_quota_recheck(row, now) or remaining is None:
+    if needs_quota_recheck(row, now):
         return "quota_unknown"
-    if stale_since(m, now) is not None:
-        return "quota_stale"
+    if remaining is None and not quota_is_unreported(m):
+        return "quota_unknown"
     if remaining == 0:
         return "quota_zero"
+    if stale_since(m, now) is not None:
+        return "quota_stale"
     if m["state"] == "quota_wait" and not quota_checked_at(m):
         return "quota_unknown"
     if active_until(m, now):

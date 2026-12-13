@@ -17,7 +17,7 @@ from tests.test_http_web_models import Response, SUBMIT, backend, image_result
 
 @pytest.mark.parametrize("balance,fallback,status,public_code", [
     (0, False, 502, "image_upstream_quota_exhausted"),
-    (None, False, 429, "server_busy"),
+    (None, False, 200, None),
     (0, True, 200, None),
 ])
 def test_preflight_reselection(tmp_path, monkeypatch, backend, balance, fallback, status, public_code):
@@ -47,7 +47,8 @@ def test_preflight_reselection(tmp_path, monkeypatch, backend, balance, fallback
         backend._get_conversation_init = quota
         backend._stream_picture_conversation = original_stream
         def request(method, url, **kwargs):
-            assert row["web_user_id"] == "user-2" and fallback
+            expected_user = "user-2" if fallback else "user-1"
+            assert row["web_user_id"] == expected_user
             response = Response()
             if url.endswith(SUBMIT):
                 assert method == "POST"
@@ -96,12 +97,23 @@ def test_preflight_reselection(tmp_path, monkeypatch, backend, balance, fallback
     assert response.status_code == status
     if fallback:
         assert response.json()["data"][0]["b64_json"] == encoded
+    elif balance is None:
+        assert response.json()["data"][0]["b64_json"] == encoded
     else:
         assert response.json()["error"]["code"] == public_code
-    assert len(attempts) == 2 and attempts == quota_checks
-    assert submissions == (attempts[1:] if fallback else [])
+    expected_attempts = 2 if fallback or balance == 0 else 1
+    assert len(attempts) == expected_attempts and attempts == quota_checks
+    assert submissions == (attempts[1:] if fallback else attempts if balance is None else [])
     histories = [managed.query("quota-test", number)["row"]["recent_usage"] for number in (1, 2)]
-    assert [history[0]["charge"] for history in histories] == ["unused", "used" if fallback else "unused"]
-    event, = histories[0]
-    assert event["stage"] == "quota"
-    assert event["diagnostic"]["code"] == ("quota_exhausted" if balance == 0 else "quota_unknown")
+    if balance is None:
+        event, = histories[0]
+        assert event["charge"] == "used" and histories[1] == []
+    else:
+        assert [history[0]["charge"] for history in histories] == (
+            ["unused", "used"] if fallback else ["unused", "unused"])
+        event, = histories[0]
+    if balance == 0:
+        assert event["stage"] == "quota"
+        assert event["diagnostic"]["code"] == "quota_exhausted"
+    elif balance is None:
+        assert event["charge"] == "used" and "diagnostic" not in event

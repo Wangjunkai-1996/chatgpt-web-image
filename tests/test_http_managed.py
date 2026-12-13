@@ -261,9 +261,9 @@ def test_submission_attempt_is_persisted_and_unique_per_lease():
 def test_missing_quota_is_distinct_from_verified_zero():
     me = {"id": "user", "email": "person@example.test"}
     personal = {"account_structure": "personal", "account_id": "workspace", "plan_type": "free"}
-    with pytest.raises(managed.UpstreamIssue) as issue:
-        upstream.parse_proof(me, personal, {"limits_progress": []})
-    assert issue.value.code == "quota_unknown"
+    assert upstream.parse_proof(me, personal, {"limits_progress": []}) == upstream.Proof(
+        "user", "person@example.test", "workspace", None, None,
+    )
     assert upstream.parse_proof(me, personal, {"limits_progress": [
         {"feature_name": "image_gen", "remaining": 0},
     ]}).remaining == 0

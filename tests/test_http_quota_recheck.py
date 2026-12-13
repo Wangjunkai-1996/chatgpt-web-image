@@ -36,42 +36,28 @@ def missing_quota(_work):
     *({"limits_progress": [{"feature_name": "image_gen", "remaining": value}]}
       for value in (None, True, -1, "3")),
 ])
-def test_missing_or_invalid_quota_is_transient_evidence(init):
-    with pytest.raises(managed.UpstreamIssue) as raised:
-        upstream.parse_proof(ME, FREE, init)
-    issue = raised.value
-    assert (issue.kind, issue.stage, issue.endpoint, issue.code) == (
-        "transient", "quota", "web_conversation_init", "quota_unknown")
+def test_missing_or_invalid_quota_preserves_verified_identity(init):
+    proof = upstream.parse_proof(ME, FREE, init)
+    assert proof == upstream.Proof("web-user", "sample@example.test", "personal", None, None)
 
 
-def test_pending_validation_rechecks_without_reauthorization(clock, monkeypatch):
+def test_pending_validation_accepts_verified_identity_when_quota_is_omitted(clock, monkeypatch):
     receive(command())
     work = managed.claim_maintenance()
     monkeypatch.setattr(upstream, "inspect", missing_quota)
     upstream.perform_maintenance(work)
     row = receipt()
-    assert row["state"] == "pending_validation" and row["active_revision"] == 0
-    assert row["next_check_at"] == managed.timestamp(clock[0] + 60)
-    assert "pending" in store._read_all()[0][managed.M]
-    assert store.load_dispatch_accounts() == []
-    assert managed.claim_maintenance() is None
-
-    clock[0] += 60
-    retry = managed.claim_maintenance()
-    assert retry.purpose == "validate"
-    assert retry.operation_id == work.operation_id
-    monkeypatch.setattr(upstream, "inspect", lambda _: PROOF)
-    upstream.perform_maintenance(retry)
-    row = receipt()
-    assert row["state"] == "ready" and row["quota_remaining"] == 3
-    assert row["observation"] is None and row["active_revision"] == 1
+    assert row["state"] == "ready" and row["active_revision"] == 1
+    assert row["quota_remaining"] is None and row["quota_mode"] == "unreported"
+    assert row["observation"] is None
     assert "pending" not in store._read_all()[0][managed.M]
+    assert len(store.load_dispatch_accounts()) == 1
     generated = managed.claim_generation(work.account_id, 90)
     managed.release(generated)
 
 
 @pytest.mark.parametrize("installed", [False, True])
-def test_quota_rechecks_stop_after_third_failure_and_replay_keeps_budget(clock, monkeypatch, installed):
+def test_missing_quota_stays_dispatchable_and_maintenance_keeps_running(clock, monkeypatch, installed):
     if installed:
         body, account_id = ready()
         clock[0] = datetime.fromisoformat(receipt()["next_check_at"]).timestamp()
@@ -81,39 +67,37 @@ def test_quota_rechecks_stop_after_third_failure_and_replay_keeps_budget(clock, 
         account_id = store._read_all()[0][store.ID_FIELD]
     monkeypatch.setattr(upstream, "inspect", missing_quota)
 
-    for delay in (60, 120, None):
+    for _ in range(3):
         work = managed.claim_maintenance()
         assert work is not None
         upstream.perform_maintenance(work)
         row = receipt()
-        assert row["state"] == ("review_required" if delay is None else
-                                 "quota_wait" if installed else "pending_validation")
-        assert row["quota_remaining"] is None
-        assert row["next_check_at"] == (None if delay is None else managed.timestamp(clock[0] + delay))
-        assert store.load_dispatch_accounts() == []
-        with pytest.raises(LeaseBusy):
-            managed.claim_generation(account_id, 90)
-        assert receive(body) == (200, row)
+        assert row["state"] == "ready" and row["quota_remaining"] is None
+        assert row["quota_mode"] == "unreported"
+        assert row["next_check_at"] == managed.timestamp(clock[0] + 6 * 3600)
+        assert len(store.load_dispatch_accounts()) == 1
+        generation = managed.claim_generation(account_id, 90)
+        managed.mark_submit(generation)
+        managed.generated(generation)
+        assert usage.finish(generation) == "released"
+        assert receipt()["quota_remaining"] is None and receipt()["quota_mode"] == "unreported"
+        replay_status, replay = receive(body)
+        assert replay_status == 200
+        assert replay["state"] == "ready" and replay["quota_mode"] == "unreported"
         assert managed.claim_maintenance() is None
-        if delay is not None:
-            clock[0] += delay
+        clock[0] += 6 * 3600
 
     assert "pending" not in store._read_all()[0][managed.M]
-    clock[0] += 86400
-    assert managed.claim_maintenance() is None
-    receive(command(2, reason="reauthorize"))
-    upstream.perform_maintenance(managed.claim_maintenance())
-    assert receipt()["state"] == "pending_validation"
-    assert receipt()["next_check_at"] == managed.timestamp(clock[0] + 60)
+    assert receipt()["state"] == "ready" and receipt()["quota_mode"] == "unreported"
 
 
 def test_successful_maintenance_resets_missing_quota_budget(clock, monkeypatch):
     _, account_id = ready()
     clock[0] = datetime.fromisoformat(receipt()["next_check_at"]).timestamp()
     monkeypatch.setattr(upstream, "inspect", missing_quota)
-    for delay in (60, 120):
-        upstream.perform_maintenance(managed.claim_maintenance())
-        clock[0] += delay
+    upstream.perform_maintenance(managed.claim_maintenance())
+    assert receipt()["quota_mode"] == "unreported" and len(store.load_dispatch_accounts()) == 1
+    clock[0] = datetime.fromisoformat(receipt()["next_check_at"]).timestamp()
     monkeypatch.setattr(upstream, "inspect", lambda _: PROOF)
     upstream.perform_maintenance(managed.claim_maintenance())
     assert receipt()["state"] == "ready" and receipt()["observation"] is None
@@ -123,8 +107,7 @@ def test_successful_maintenance_resets_missing_quota_budget(clock, monkeypatch):
     clock[0] = datetime.fromisoformat(receipt()["next_check_at"]).timestamp()
     monkeypatch.setattr(upstream, "inspect", missing_quota)
     upstream.perform_maintenance(managed.claim_maintenance())
-    assert receipt()["state"] == "quota_wait"
-    assert receipt()["next_check_at"] == managed.timestamp(clock[0] + 60)
+    assert receipt()["state"] == "ready" and receipt()["quota_mode"] == "unreported"
 
 
 @pytest.mark.parametrize("fault,expected_state,expected_kind", [
@@ -153,9 +136,6 @@ def test_unknown_quota_does_not_override_identity_plan_or_auth(clock, monkeypatc
 def test_verified_zero_keeps_generation_blocked_and_uses_normal_quota_schedule(clock, monkeypatch):
     _, account_id = ready()
     clock[0] = datetime.fromisoformat(receipt()["next_check_at"]).timestamp()
-    monkeypatch.setattr(upstream, "inspect", missing_quota)
-    upstream.perform_maintenance(managed.claim_maintenance())
-    clock[0] += 60
     monkeypatch.setattr(upstream, "inspect", lambda _: upstream.Proof("web-user", "sample@example.test", "personal", 0, None))
     upstream.perform_maintenance(managed.claim_maintenance())
     row = receipt()
@@ -163,10 +143,12 @@ def test_verified_zero_keeps_generation_blocked_and_uses_normal_quota_schedule(c
     assert row["observation"] is None and row["next_check_at"] == managed.timestamp(clock[0] + 3600)
     with pytest.raises(LeaseBusy):
         managed.claim_generation(account_id, 90)
-    clock[0] += 3600
+    clock[0] = datetime.fromisoformat(row["next_check_at"]).timestamp()
     monkeypatch.setattr(upstream, "inspect", missing_quota)
     upstream.perform_maintenance(managed.claim_maintenance())
-    assert receipt()["next_check_at"] == managed.timestamp(clock[0] + 60)
+    assert receipt()["state"] == "ready" and receipt()["quota_mode"] == "unreported"
+    assert receipt()["next_check_at"] == managed.timestamp(clock[0] + 6 * 3600)
+    assert len(store.load_dispatch_accounts()) == 1
 
 
 def test_old_maintenance_cannot_quarantine_a_new_validation(clock, monkeypatch):
@@ -181,8 +163,7 @@ def test_old_maintenance_cannot_quarantine_a_new_validation(clock, monkeypatch):
     assert row["observation"] is None and row["next_check_at"] is None
     assert "pending" in store._read_all()[0][managed.M]
     upstream.perform_maintenance(managed.claim_maintenance())
-    assert receipt()["state"] == "pending_validation"
-    assert receipt()["next_check_at"] == managed.timestamp(clock[0] + 60)
+    assert receipt()["state"] == "ready" and receipt()["quota_mode"] == "unreported"
 
 
 def test_crossed_reset_blocks_existing_worker_and_rechecks_once(clock):
@@ -254,8 +235,8 @@ def test_explicit_submit_rejection_keeps_retry_time_without_retaining_lease(cloc
     row = receipt()
     event, = row["recent_usage"]
     assert (event["charge"], event["code"], row["dispatch_block_reason"]) == (
-        "unused", "quota_exhausted", "quota_unknown")
-    assert row["quota_remaining"] is None
+        "unused", "quota_exhausted", "quota_zero")
+    assert row["quota_remaining"] == 0
     assert row["quota_recheck_not_before"] == managed.timestamp(clock[0] + 120)
     assert managed.claim_maintenance() is None
     clock[0] += 120
@@ -397,7 +378,7 @@ def test_pre_submit_transient_preserves_verified_balance_while_maintenance_waits
     assert managed.claim_maintenance() is None
 
 
-def test_legacy_validation_keeps_its_place_and_normal_maintenance_ages(clock):
+def test_pending_validations_run_before_aged_maintenance(clock):
     _, first_id = ready()
     another = command()
     another["credentials"] = {"access_token": "different-access", "refresh_token": "different-refresh",
@@ -414,6 +395,8 @@ def test_legacy_validation_keeps_its_place_and_normal_maintenance_ages(clock):
     managed.receive("auth-test", 9, newer, b"d" * 32)
     validate = managed.claim_maintenance()
     assert validate.purpose == "validate" and validate.operation_id == another["operation_id"]
+    newer_validate = managed.claim_maintenance()
+    assert newer_validate.purpose == "validate" and newer_validate.operation_id == newer["operation_id"]
     maintain = managed.claim_maintenance()
     assert (maintain.purpose, maintain.account_id) == ("maintain", first_id)
 

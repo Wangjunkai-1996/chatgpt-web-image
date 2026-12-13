@@ -15,14 +15,18 @@ from cgimg.http_quota_freshness import expired_cycle_at, quota_checked_at
 
 def _quota(m, remaining, reset, total):
     usage.observe_quota(m, remaining, reset, total)
-    m["state"] = "ready" if remaining else "quota_wait"
+    m["state"] = "quota_wait" if remaining == 0 else "ready"
+    if remaining is None:
+        m["quota_mode"] = "unreported"
+    else:
+        m.pop("quota_mode", None)
     now = time.time()
     checked = timestamp(now, timespec="microseconds")
     m.update(checked_at=checked, quota_checked_at=checked, quota_observation_at=checked,
              failures=0, quota_failures=0,
              quota_checked_revision=[m["active_revision"], m["credential_revision"]])
     next_check = now + random.uniform(5.5 * 3600, 6.5 * 3600)
-    if not remaining:
+    if remaining == 0:
         next_check = _zero_balance_check(now, reset)
     m["next_check_at"] = timestamp(next_check)
 
@@ -131,7 +135,8 @@ def generated(work):
                 usage.require_quota_recheck(m, now)
                 store._save_all(rows)
                 return
-            m["quota_remaining"] = max((m["quota_remaining"] or 0) - 1, 0)
+            if m["quota_remaining"] is not None:
+                m["quota_remaining"] = max(m["quota_remaining"] - 1, 0)
             if m["quota_remaining"] == 0 and m["state"] == "ready":
                 m["state"] = "quota_wait"
                 m["next_check_at"] = timestamp(_zero_balance_check(now, m["quota_reset_at"]))
@@ -176,23 +181,7 @@ def record_issue(work, issue, *, generation_evidence=True, rejected_submit=False
             usage.note_issue(row.get(L), issue)
         if m["state"] in {"reauth_required", "review_required"}:
             return
-        if (work.purpose in {"validate", "maintain"} and m["state"] != "draining"
-                and issue.kind == "transient" and (issue.stage, issue.endpoint, issue.code) == (
-                    "quota", "web_conversation_init", "quota_unknown")):
-            _observe(m, work, issue, None if work.purpose == "validate" else m["web_user_id"])
-            # Count missing-quota responses across maintenance workers. Only a
-            # verified proof or a new management revision starts a fresh budget.
-            failures = m["quota_failures"] = min(m.get("quota_failures", 0) + 1, 3)
-            if failures < 3:
-                if work.purpose == "maintain":
-                    m["state"] = "quota_wait"
-                    m["usage_balance_uncertain"] = True
-                _backoff(m, 60 * 2 ** (failures - 1))
-            else:
-                m.update(state="review_required", next_check_at=None)
-                m.pop("pending", None)
-                row.pop(L, None)
-        elif work.purpose == "validate":
+        if work.purpose == "validate":
             _observe(m, work, issue, issue.observed_user)
             if issue.kind in {"transient", "rate_limit", "integration_error"}:
                 _backoff(m, issue.delay)
@@ -214,7 +203,7 @@ def record_issue(work, issue, *, generation_evidence=True, rejected_submit=False
             # result above still fences off both the active and pending credentials.
             if issue.kind == "rate_limit" and issue.status == 429:
                 _observe(m, work, issue, m["web_user_id"])
-                _backoff(m, issue.delay)
+                _backoff(m, _issue_delay(m, issue))
             elif issue.kind == "auth_invalid" and m["observation"] is None:
                 _observe(m, work, issue, m["web_user_id"])
         else:
@@ -223,10 +212,23 @@ def record_issue(work, issue, *, generation_evidence=True, rejected_submit=False
                 m.update(state="reauth_required", next_check_at=None)
             elif issue.kind in {"rate_limit", "transient", "integration_error"}:
                 m["state"] = "quota_wait"
-                _backoff(m, issue.delay)
+                if issue.kind == "rate_limit" and issue.code == "quota_exhausted":
+                    m["quota_remaining"] = 0
+                    m.pop("quota_mode", None)
+                    m.pop("usage_balance_uncertain", None)
+                _backoff(m, _issue_delay(m, issue))
             else:
                 m.update(state="review_required", next_check_at=None)
         store._save_all(rows)
         issue.recorded = True
         if quota_preflight:
             work.quota_preflight_issue = issue
+
+
+def _issue_delay(m, issue):
+    if issue.kind == "rate_limit" and issue.code == "quota_exhausted":
+        reset_delay = _epoch(m["quota_reset_at"]) - time.time()
+        if issue.delay or reset_delay > 0:
+            return max(issue.delay or 0, reset_delay, 60)
+        return 3600
+    return issue.delay

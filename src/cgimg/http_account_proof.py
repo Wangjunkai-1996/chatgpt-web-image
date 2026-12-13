@@ -14,7 +14,7 @@ class Proof:
     user_id: str
     email: str
     workspace_id: str
-    remaining: int
+    remaining: int | None
     reset: str | None
     total: int | None = None
 
@@ -61,12 +61,13 @@ def parse_proof(me, account, init, *, expected_identity=None):
     workspace_id = validate_account(account, expected_identity, observed_user=user_id)
     entries = init.get("limits_progress") if isinstance(init, dict) else None
     quotas = [entry for entry in entries if isinstance(entry, dict) and entry.get("feature_name") == "image_gen"] if isinstance(entries, list) else []
-    if len(quotas) != 1 or not managed.safe_int(quotas[0].get("remaining")):
-        raise managed.UpstreamIssue("transient", "quota", "web_conversation_init", "quota_unknown")
+    remaining = quotas[0].get("remaining") if len(quotas) == 1 else None
+    if not managed.safe_int(remaining):
+        return Proof(user_id, email, workspace_id, None, None)
     now = time.time()
     reset = reset_at._parse(quotas[0].get("reset_after"), now)
     reset = managed.timestamp(reset) if reset is not None and math.isfinite(reset) and reset <= now + 7 * 86400 else None
     total = quotas[0].get("total")
-    if not managed.safe_int(total, quotas[0]["remaining"]):
+    if not managed.safe_int(total, remaining):
         total = None
-    return Proof(user_id, email, workspace_id, quotas[0]["remaining"], reset, total)
+    return Proof(user_id, email, workspace_id, remaining, reset, total)

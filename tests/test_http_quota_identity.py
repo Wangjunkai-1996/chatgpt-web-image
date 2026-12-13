@@ -72,10 +72,11 @@ def test_inspect_rechecks_missing_quota_for_the_same_bound_identity(clock, monke
     upstream.perform_maintenance(work)
 
     row = receipt()
-    assert row["state"] == ("quota_wait" if phase == "maintain" else "pending_validation")
-    assert row["next_check_at"] == managed.timestamp(clock[0] + 60)
-    assert row["observation"]["kind"] == "transient" and row["observation"]["code"] == "quota_unknown"
-    assert managed.claim_maintenance() is None and store.load_dispatch_accounts() == []
+    assert row["state"] == "ready" and row["quota_mode"] == "unreported"
+    assert row["quota_remaining"] is None
+    assert row["next_check_at"] == managed.timestamp(clock[0] + 6 * 3600)
+    assert row["observation"] is None
+    assert managed.claim_maintenance() is None and len(store.load_dispatch_accounts()) == 1
 
 
 @pytest.mark.parametrize("field", ["id", "workspace"])

@@ -84,6 +84,15 @@ def test_one_four_image_request_runs_four_accounts_simultaneously(make_dispatche
     assert dispatcher.active_count == 0
 
 
+def test_confirmed_quota_accounts_are_reserved_before_unreported_accounts(make_dispatcher):
+    rows = accounts(2)
+    rows[0]["_cgimg_managed"] = {"quota_remaining": None, "quota_mode": "unreported"}
+    rows[1]["last_quota"] = 2
+    dispatcher = make_dispatcher(rows, lambda identifier, _: image(identifier), limit=1)
+    chosen = dispatcher._reserve(1, set(), {"pool_lock_wait_ms": 0})
+    assert chosen[0].identifier == "1"
+
+
 def test_serial_batches_share_global_capacity(make_dispatcher):
     run = BlockingRunner(2)
     dispatcher = make_dispatcher(accounts(4), run, limit=2, batch_concurrency=1)

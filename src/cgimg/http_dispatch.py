@@ -296,7 +296,8 @@ class Dispatcher:
                 rows = candidates = self._load()
                 excluded = Counter()
             now = time.time()
-            accounts = sorted(candidates, key=lambda a: self._last_used.get(a["_cgimg_http_id"], 0))
+            accounts = sorted(candidates, key=lambda a: (not positive_quota_hint(a),
+                                                           self._last_used.get(a["_cgimg_http_id"], 0)))
             used = busy_aliases(rows, now)
             for reservation in self._active.values():
                 used.update(reservation.aliases)
