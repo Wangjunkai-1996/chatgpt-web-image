@@ -164,17 +164,20 @@ def poll_turn_error(document, conversation_id, message_id, *, check_quota=True):
 def _turn_error(document, nodes, message_id, *, check_quota=True):
     from services.protocol.conversation import is_visible_assistant_message
 
-    # This upstream notice has no moderation code. Require the final visible
+    # This upstream notice has no moderation code. Require the terminal assistant
     # error on the submitted turn and rule out echoing the user's own text.
     reply = nodes[document["current_node"]]["message"]
     metadata = reply.get("metadata")
     if (reply.get("status") == "finished_successfully" and reply.get("end_turn") is not False
-            and isinstance(metadata, dict) and metadata.get("is_error") is True
-            and is_visible_assistant_message(reply)):
+            and isinstance(metadata, dict) and metadata.get("is_error") is True):
         notice = "".join(_reply_parts(reply, (None, "text", "multimodal_text"))).strip()
         prompt = "".join(_reply_parts(nodes[message_id]["message"], (None, "text", "multimodal_text")))
         if notice == _IMAGE_POLICY_NOTICE_ZH and notice not in prompt:
-            raise ImageResultError("content_policy_violation")
+            # The web backend can send this exact terminal notice on commentary.
+            if reply.get("channel") == "commentary" and reply.get("end_turn") is True:
+                reply = {**reply, "channel": None}
+            if is_visible_assistant_message(reply):
+                raise ImageResultError("content_policy_violation")
 
     refusal = poll_policy_error({"mapping": nodes}, exact_turn=True)
     if not refusal and check_quota and _image_quota_denied(document, nodes, message_id):

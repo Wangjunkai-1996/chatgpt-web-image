@@ -32,13 +32,13 @@ POLICY_NOTICE_ZH = "非常抱歉，生成的图片可能违反了我们的内容
     "sse_blocked", "timeout",
     "busy", "busy_finished", "busy_timeout", "busy_and_refused", "mixed_text", "busy_error",
     "direct_refusal", "structured_block", "edit_rewritten", "intermediate_error", "busy_partial", *PROGRESS_TEXT,
-    "policy_zh", "policy_zh_fallback", "policy_zh_unmarked", "policy_zh_in_progress",
-    "policy_zh_quoted", "policy_zh_other_branch",
+    "policy_zh", "policy_zh_fallback", "policy_zh_commentary", "policy_zh_unmarked", "policy_zh_in_progress",
+    "policy_zh_quoted", "policy_zh_other_branch", "policy_zh_commentary_hidden", "policy_zh_commentary_open",
 ])
 def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_path, backend, outcome):
     from services import openai_backend_api as vendor
 
-    confirmed_policy = outcome in {"policy_zh", "policy_zh_fallback"}
+    confirmed_policy = outcome in {"policy_zh", "policy_zh_fallback", "policy_zh_commentary"}
     prompt = "Draw an insurance policy booklet"
     if outcome == "policy_zh_quoted":
         prompt += f' with the text "{POLICY_NOTICE_ZH}"'
@@ -101,11 +101,14 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
         refusal["metadata"] = {"error": {"code": "content_policy_violation"}}
     if outcome.startswith("policy_zh"):
         refusal.update(
-            recipient="all", channel="final", end_turn=True,
+            recipient="all", channel="commentary" if outcome.startswith("policy_zh_commentary") else "final",
+            end_turn=outcome != "policy_zh_commentary_open",
             status="in_progress" if outcome == "policy_zh_in_progress" else "finished_successfully",
             metadata={"is_error": outcome != "policy_zh_unmarked"},
             content={"content_type": "text", "parts": [POLICY_NOTICE_ZH]},
         )
+        if outcome == "policy_zh_commentary_hidden":
+            refusal["metadata"]["is_visually_hidden_from_conversation"] = True
     final = {"author": {"role": "tool"}, "content": {"parts": [
         {"asset_pointer": "sediment://completed-image"}]}}
     polls = []
@@ -131,7 +134,7 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
             append("failed", {"author": {"role": "tool"}, "status": "failed"})
         if outcome in {"refused", "busy_and_refused", "direct_refusal", "structured_block"}:
             append("answer", refusal)
-        elif outcome.startswith("policy_zh") and len(polls) == 1:
+        elif outcome.startswith("policy_zh") and (len(polls) == 1 or outcome == "policy_zh_commentary"):
             if outcome == "policy_zh_other_branch":
                 mapping["answer"] = {"parent": user_id, "message": refusal}
             else:
@@ -152,7 +155,7 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
     backend.download_image_bytes = lambda _: [base64.b64decode(encoded)]
     backend._upload_image = lambda *_: dict(file_id="file-ref", mime_type="image/png",
                                             file_name="ref.png", width=4, height=4, file_size=100)
-    payload = (ImageRequest(prompt=prompt) if outcome == "generation" or confirmed_policy else
+    payload = (ImageRequest(prompt=prompt) if outcome in {"generation", "policy_zh", "policy_zh_fallback"} else
                ImageEditRequest(prompt=prompt, reference_images=("data:image/png;base64," + encoded,)))
     if confirmed_policy or outcome in {"refused", "tool_error", "late_tool_error", "sse_blocked",
                                        "busy_and_refused", "mixed_text", "direct_refusal", "structured_block"}:
