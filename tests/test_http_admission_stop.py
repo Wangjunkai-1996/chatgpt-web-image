@@ -22,6 +22,20 @@ def admission(caplog):
     return event
 
 
+@pytest.mark.parametrize("other, errors, upscale, late, expected", [
+    (set(), set(), False, False, None),
+    (set(), {"image_result_missing"}, False, True, ("mixed_worker_errors", http_dispatch.AuthenticationUnavailable)),
+    (set(), set(), True, True, ("mixed_worker_errors", SuperResolutionError)),
+    ({"worker_failed"}, set(), True, False, ("mixed_worker_errors", RuntimeError)),
+])
+def test_prior_rejection_only_affects_failure_priority(other, errors, upscale, late, expected):
+    original = other.copy(), errors.copy()
+    assert http_dispatch._batch_failure(
+        has_images=False, other_failures=other, result_errors=errors, upscale_failed=upscale,
+        deadline_exceeded=late, auth_invalid=True) == expected
+    assert (other, errors) == original
+
+
 @pytest.mark.parametrize("failures, expected", [
     ({}, None),
     ({"1": ImageResultError("result_poll_timeout")}, "result_poll_timeout"),

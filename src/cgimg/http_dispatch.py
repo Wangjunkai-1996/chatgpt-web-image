@@ -63,6 +63,40 @@ def _reservation_stop_reason(exc):
     return "reservation_failed"
 
 
+def _batch_failure(*, has_images: bool, other_failures: set[str], result_errors: set[str],
+                   upscale_failed: bool, deadline_exceeded: bool,
+                   auth_invalid: bool) -> tuple[str, type[Exception] | None] | None:
+    """Return no decision for a clean wave, or its stop reason and error class.
+
+    A stop without an error delivers all images collected so far.
+    """
+    if not (other_failures or result_errors or upscale_failed or deadline_exceeded):
+        return None
+
+    # Collapse unknown reasons only for diagnostics. Distinct raw failures
+    # still require the generic error when no image can be delivered.
+    reasons = other_failures | {r if r in RESULT_ERROR_CODES else "worker_failed" for r in result_errors}
+    if upscale_failed:
+        reasons.add("upscale_failed")
+    if deadline_exceeded:
+        reasons.add("request_deadline")
+    stop = next(iter(reasons)) if len(reasons) == 1 else "mixed_worker_errors"
+
+    if has_images:
+        return stop, None
+    if other_failures:
+        return stop, RuntimeError
+    if upscale_failed:
+        return stop, SuperResolutionError
+    if auth_invalid:
+        return stop, AuthenticationUnavailable
+    if deadline_exceeded:
+        return stop, RequestDeadlineExceeded
+    if len(result_errors) == 1:
+        return stop, ImageResultError
+    return stop, RuntimeError
+
+
 def remaining_time(payload):
     if payload._deadline is None:
         payload._deadline = time.monotonic() + int(os.environ.get("CGIMG_TASK_TIMEOUT", "900"))
@@ -582,26 +616,23 @@ class Dispatcher:
                         result_errors.add(exc.reason)
                     except Exception:
                         other_failures.add("worker_failed")
-                if other_failures or upscale_error is not None or deadline_error is not None or result_errors:
-                    # Preserve why a partial batch stopped, independent of future completion order.
-                    reasons = {reason if reason in RESULT_ERROR_CODES else "worker_failed" for reason in result_errors}
-                    reasons.update(other_failures)
-                    if upscale_error is not None:
-                        reasons.add("upscale_failed")
-                    if deadline_error is not None:
-                        reasons.add("request_deadline")
-                    stop_reason = reasons.pop() if len(reasons) == 1 else "mixed_worker_errors"
-                    if data:
+                failure = _batch_failure(
+                    has_images=bool(data), other_failures=other_failures, result_errors=result_errors,
+                    upscale_failed=upscale_error is not None, deadline_exceeded=deadline_error is not None,
+                    auth_invalid=bool(rejection_counts["auth_invalid"]),
+                )
+                if failure is not None:
+                    stop_reason, error = failure
+                    if error is None:
                         return data
-                    if not other_failures:
-                        if upscale_error is not None:
-                            raise upscale_error
-                        if rejection_counts["auth_invalid"]:
-                            raise AuthenticationUnavailable("No time remains for account reselection")
-                        if deadline_error is not None:
-                            raise deadline_error
-                        if len(result_errors) == 1:
-                            raise ImageResultError(result_errors.pop())
+                    if error is SuperResolutionError:
+                        raise upscale_error
+                    if error is AuthenticationUnavailable:
+                        raise AuthenticationUnavailable("No time remains for account reselection")
+                    if error is RequestDeadlineExceeded:
+                        raise deadline_error
+                    if error is ImageResultError:
+                        raise ImageResultError(next(iter(result_errors)))
                     raise RuntimeError("No image worker succeeded") from submit_error
                 if rejected:
                     if retry_rounds >= _MAX_RESELECTION_ROUNDS:
