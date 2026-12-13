@@ -25,28 +25,14 @@ from cgimg import http_diagnostics as diag, http_dispatch, http_management_api
 from cgimg.http_maintenance import Maintenance
 from cgimg.http_image_models import ImageModel, IMPLEMENTED_WEB_MODELS, MAX_GIF_FRAMES, MAX_GIF_PIXELS
 from cgimg.http_image_stream import completed_image_response
-from cgimg.http_image_trace import ImageResultError, REQUEST_ID_HEADER, RESULT_ERROR_CODES, request_id
+from cgimg.http_image_trace import ImageResultError, REQUEST_ID_HEADER, request_id
 from cgimg.http_image_validation import ImageOptionError, ImageQuality, ImageStream, invalid_image_fields, safe_field_name
+from cgimg.http_result_errors import GENERATION_FAILED, RESULT_ERRORS, ResultErrorSpec
 from cgimg.sizes import resolve_size
 from cgimg.super_resolution import SuperResolutionError
 
-_IMAGE_FAILURE = "Image generation failed before an image was returned. The upstream result is unknown."
 _IMAGE_ROUTES = {"/v1/images/generations": "generate", "/v1/images/edits": "edit"}
-_IMAGE_RESULT_MESSAGES = {
-    "content_policy_violation": "The image request was blocked by upstream content policy.",
-    "local_file_required": "The upstream needs a local file or project to fulfill the prompt. "
-    "Describe the image directly, upload a reference image through /v1/images/edits, "
-    "or run the local project and save its output on your device.",
-    "text_only_response": "The upstream replied with text and returned no image. "
-    "Describe the desired image directly and include any required visual references.",
-    "image_result_missing": "The upstream signaled an image result or tool activity, "
-    "but no image was available to return.",
-    "image_upstream_turn_error": "The upstream ended the image request with an error and returned no image.",
-    "result_poll_timeout": "The upstream did not return an image before result polling timed out. "
-    "The generation outcome is unknown.",
-    "upstream_quota_exhausted": "The upstream account reported insufficient image generation quota. "
-    "No image was returned.",
-}
+
 
 class ImageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -134,6 +120,10 @@ def failure(status: int, code: str, message: str, **headers: str) -> HTTPExcepti
 
 def _request_timeout() -> HTTPException:
     return failure(504, "image_request_timeout", "The image request deadline was exceeded.")
+
+
+def _result_failure(spec: ResultErrorSpec = GENERATION_FAILED) -> HTTPException:
+    return HTTPException(spec.status, {"code": spec.code, "message": spec.message, "param": spec.param})
 
 
 def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch_concurrency: int = 4,
@@ -266,17 +256,12 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         except SuperResolutionError:
             raise failure(503, "upscale_failed", "Local AI upscaling failed. Check the gateway model and runtime.") from None
         except ImageResultError as exc:
-            detail = {"code": RESULT_ERROR_CODES[exc.reason], "message": _IMAGE_RESULT_MESSAGES[exc.reason]}
-            if exc.reason == "content_policy_violation":
-                raise HTTPException(400, detail) from None
-            if exc.reason == "local_file_required":
-                raise HTTPException(422, {**detail, "param": "prompt"}) from None
-            raise HTTPException(502, detail) from None
+            raise _result_failure(RESULT_ERRORS[exc.reason]) from None
         except Exception:
             # Upstream exceptions can contain tokens, account names or prompts.
-            raise failure(502, "image_generation_failed", _IMAGE_FAILURE) from None
+            raise _result_failure() from None
         if not data:
-            raise failure(502, "image_generation_failed", _IMAGE_FAILURE)
+            raise _result_failure()
         if response is None:
             # Encode image base64 in this worker thread, keeping the event loop free.
             response = JSONResponse({"created": int(time.time()), "data": data})

@@ -2,19 +2,13 @@
 from contextlib import contextmanager
 import re
 
+from cgimg.http_result_errors import RESULT_ERRORS
+
 REQUEST_ID_HEADER = "X-KKai-Image-Request-Id"
 REQUEST_ID_ENV = "CGIMG_SUB2API_REQUEST_ID"
 WORKER_DEADLINE_ENV = "CGIMG_WORKER_DEADLINE"
 _UUID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}", re.I | re.ASCII)
-RESULT_ERROR_CODES = {
-    "content_policy_violation": "content_policy_violation",
-    "local_file_required": "image_local_file_required",
-    "text_only_response": "image_text_only",
-    "image_result_missing": "image_result_missing",
-    "image_upstream_turn_error": "image_upstream_turn_error",
-    "result_poll_timeout": "image_request_timeout",
-    "upstream_quota_exhausted": "image_upstream_quota_exhausted",
-}
+RESULT_ERROR_CODES = {reason: spec.code for reason, spec in RESULT_ERRORS.items()}
 _IMAGE_QUOTA_REPLY = re.compile(
     r"你的套餐目前额度不足，暂时无法创建图像，不过\s*"
     r"(?:今天|明天|后天)?\s*[0-9]{1,2}:[0-9]{2}\s*后\s*会有更多额度可用。"
