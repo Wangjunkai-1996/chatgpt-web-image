@@ -29,7 +29,7 @@ def branded_deck(logo_path: str, prompts: list[str], aspect: str = "16:9",
                  thinking: Thinking = DECK_THINKING, model: str | None = None,
                  upscale: bool = False) -> dict:
     """Build a branded deck and return its path, slide images, brand colors, and
-    partial-deck status (incomplete/generated/total/reset_at).
+    partial-deck status (incomplete/missing_slides/generated/total/reset_at).
 
     thinking ("auto"/"standard"/"extended"/"max") sets the image reasoning effort;
     higher renders Vietnamese text more reliably but is slower.
@@ -43,7 +43,7 @@ def branded_deck(logo_path: str, prompts: list[str], aspect: str = "16:9",
     colors = extract_brand_colors(logo_path)
     os.makedirs(out_dir, exist_ok=True)
 
-    composited: list[str] = []
+    slides: dict[int, str] = {}
     total = len(prompts)
     reset_at: str | None = None
     for i, prompt in enumerate(prompts):
@@ -65,9 +65,9 @@ def branded_deck(logo_path: str, prompts: list[str], aspect: str = "16:9",
         out_png = os.path.join(out_dir, f"branded-{i}.png")
         overlay_logo(imgs[0], logo_path, out_png,
                      position=logo_position, scale=logo_scale)
-        composited.append(out_png)
+        slides[i + 1] = out_png
 
-    return finish_deck(composited, out_pptx, aspect, total, reset_at,
+    return finish_deck(slides, out_pptx, aspect, total, reset_at,
                        extra={"brand_colors": colors})
 
 
@@ -81,7 +81,7 @@ def styled_deck(ref_image: str, prompts: list[str], aspect: str = "16:9",
     - for each prompt: enhance (style='slide' + brand_colors) then generate with the
       ref_image attached as a STYLE reference (content NOT copied)
     - assemble PPTX. Returns {path, image_paths, brand_colors, incomplete,
-      generated, total, reset_at}.
+      missing_slides, generated, total, reset_at}.
 
     A failing slide is retried up to 3 times (ChatGPT sometimes throws a transient
     content-policy/timeout error that clears on re-run), then skipped. But if the
@@ -97,7 +97,7 @@ def styled_deck(ref_image: str, prompts: list[str], aspect: str = "16:9",
     colors = extract_brand_colors(ref_image)
     os.makedirs(out_dir, exist_ok=True)
 
-    images: list[str] = []
+    slides: dict[int, str] = {}
     skipped: list[int] = []
     total = len(prompts)
     reset_at: str | None = None
@@ -125,16 +125,16 @@ def styled_deck(ref_image: str, prompts: list[str], aspect: str = "16:9",
                 print(f"[styled_deck] slide {i + 1} attempt {attempt} failed: {exc}",
                       file=sys.stderr)
         if img:
-            images.append(img)
+            slides[i + 1] = img
         elif not exhausted:
             skipped.append(i + 1)
             print(f"[styled_deck] slide {i + 1} skipped after 3 attempts", file=sys.stderr)
 
     # Genuine all-failed (not quota) keeps the old hard error; quota -> partial.
-    if not images and not exhausted:
+    if not slides and not exhausted:
         raise RuntimeError("no slides could be generated")
     if skipped:
         print(f"[styled_deck] skipped slides: {skipped}", file=sys.stderr)
 
-    return finish_deck(images, out_pptx, aspect, total, reset_at,
+    return finish_deck(slides, out_pptx, aspect, total, reset_at,
                        extra={"brand_colors": colors})

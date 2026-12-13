@@ -111,12 +111,20 @@ Seven tools are exposed by the server (`src/cgimg/server.py`):
 | `login_status` | — | `{authed, accounts, ready_count}` | List logged-in accounts (cheap, hint-based; use the CLI `cgimg accounts` for live quota). |
 | `generate_image` | `prompt`, `aspect="16:9"`, `n=1`, `out_dir="out"`, `enhance=True`, `style="auto"`, `thinking="auto"`, `brand_colors=None`, `reserve_corner=None`, `ref_image=None`, `ref_mode="style"`, `model=None`, `upscale=False` | `{paths}` | Generate `n` image(s) from a prompt, optionally with a reference image (see below). Returns saved PNG paths. |
 | `build_pptx` | `image_paths`, `out_path="deck.pptx"`, `aspect="16:9"` | `{path}` | Assemble existing images into a full-bleed PPTX. |
-| `generate_slide_deck` | `prompts`, `aspect="16:9"`, `out_pptx="deck.pptx"`, `out_dir="out"`, `enhance=True`, `style="slide"`, `thinking="max"`, `brand_colors=None`, `reserve_corner=None`, `model=None`, `upscale=False` | `{path, image_paths, incomplete, generated, total, reset_at}` | Generate one image per prompt (one slide each, named `s01.png`...), then assemble into a PPTX. Returns a partial deck (`incomplete=true`) if accounts run out of quota. |
-| `branded_deck` | `logo_path`, `prompts`, `aspect="16:9"`, `out_pptx="deck.pptx"`, `out_dir="out"`, `logo_position="top-left"`, `logo_scale=0.15`, `thinking="max"`, `model=None`, `upscale=False` | `{path, image_paths, brand_colors, incomplete, generated, total, reset_at}` | Auto-detects brand colors from the logo, generates slides in those colors, and composites the **original logo** onto each slide. |
-| `styled_deck` | `ref_image`, `prompts`, `aspect="16:9"`, `out_pptx="deck.pptx"`, `out_dir="out"`, `thinking="max"`, `model=None`, `upscale=False` | `{path, image_paths, brand_colors, incomplete, generated, total, reset_at}` | Uses your slide content and a reference image's design style and colors. |
+| `generate_slide_deck` | `prompts`, `aspect="16:9"`, `out_pptx="deck.pptx"`, `out_dir="out"`, `enhance=True`, `style="slide"`, `thinking="max"`, `brand_colors=None`, `reserve_corner=None`, `model=None`, `upscale=False` | `{path, image_paths, incomplete, missing_slides, generated, total, reset_at}` | Generate one image per prompt (one slide each, named `s01.png`...), then assemble into a PPTX. Returns a partial deck (`incomplete=true`) if accounts run out of quota. |
+| `branded_deck` | `logo_path`, `prompts`, `aspect="16:9"`, `out_pptx="deck.pptx"`, `out_dir="out"`, `logo_position="top-left"`, `logo_scale=0.15`, `thinking="max"`, `model=None`, `upscale=False` | `{path, image_paths, brand_colors, incomplete, missing_slides, generated, total, reset_at}` | Auto-detects brand colors from the logo, generates slides in those colors, and composites the **original logo** onto each slide. |
+| `styled_deck` | `ref_image`, `prompts`, `aspect="16:9"`, `out_pptx="deck.pptx"`, `out_dir="out"`, `thinking="max"`, `model=None`, `upscale=False` | `{path, image_paths, brand_colors, incomplete, missing_slides, generated, total, reset_at}` | Uses your slide content and a reference image's design style and colors. |
 | `list_models` | - | `{models, newest, default}` | Chat models the accounts may use as `model` (e.g. `gpt-6`); `newest` = highest plain `gpt-N`, `default` = `gpt-5-5`. |
 
 For `generate_slide_deck` / `branded_deck` / `styled_deck`, each prompt is the **content of one slide** — pass raw slide content and the enhancer designs it.
+
+All three tools return `missing_slides` as a sorted list of original prompt numbers starting at 1.
+For prompts A, B, C, D, a styled deck that skips B after three attempts and runs out of quota at D
+returns `missing_slides: [2, 4]`. The PPTX and `image_paths` contain A and C in that order.
+Complete decks return `[]`. If quota runs out before any slide is ready, `path` is `null`,
+`image_paths` is empty, and any existing PPTX stays untouched. `reset_at` is null when unknown.
+Strict MCP clients should accept `missing_slides` as optional before upgrading the server.
+Older servers omit it, so the exact missing positions may be unknown.
 
 ### Reference image (`ref_image` + `ref_mode`)
 

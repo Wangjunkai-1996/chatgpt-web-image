@@ -28,9 +28,9 @@ for agents that **develop** the repo, and as a human-readable mirror of the tool
 | `login_status` | - | `{authed, accounts, ready_count}` |
 | `generate_image` | `prompt`, `aspect="16:9"`, `n=1`, `out_dir="out"`, `enhance=True`, `style="auto"`, `thinking="auto"`, `brand_colors`, `reserve_corner`, `ref_image=None`, `ref_mode="style"`, `model=None`, `upscale=False` | `{paths}` |
 | `build_pptx` | `image_paths`, `out_path="deck.pptx"`, `aspect="16:9"` | `{path}` |
-| `generate_slide_deck` | `prompts`, `aspect`, `out_pptx`, `out_dir`, `enhance=True`, `style="slide"`, `thinking="max"`, `model=None`, `upscale=False` | `{path, image_paths, incomplete, generated, total, reset_at}` |
-| `branded_deck` | `logo_path`, `prompts`, ..., `logo_position`, `logo_scale`, `thinking="max"`, `model=None`, `upscale=False` | `{path, image_paths, brand_colors, incomplete, generated, total, reset_at}` |
-| `styled_deck` | `ref_image`, `prompts`, ..., `thinking="max"`, `model=None`, `upscale=False` | `{path, image_paths, brand_colors, incomplete, generated, total, reset_at}` |
+| `generate_slide_deck` | `prompts`, `aspect`, `out_pptx`, `out_dir`, `enhance=True`, `style="slide"`, `thinking="max"`, `model=None`, `upscale=False` | `{path, image_paths, incomplete, missing_slides, generated, total, reset_at}` |
+| `branded_deck` | `logo_path`, `prompts`, ..., `logo_position`, `logo_scale`, `thinking="max"`, `model=None`, `upscale=False` | `{path, image_paths, brand_colors, incomplete, missing_slides, generated, total, reset_at}` |
+| `styled_deck` | `ref_image`, `prompts`, ..., `thinking="max"`, `model=None`, `upscale=False` | `{path, image_paths, brand_colors, incomplete, missing_slides, generated, total, reset_at}` |
 | `list_models` | - | `{models, newest, default}` |
 
 Set `upscale=True` on an image-generating tool (CLI `--upscale`) to double both native dimensions using local AI super-resolution. The CLI also accepts `cgimg upscale INPUT [--out NEW.png]` for existing static photos and illustrations.
@@ -39,9 +39,11 @@ The same functions back the CLI (`uv run cgimg <gen|deck|ppt|branded|styled|logi
 
 `login_status` returns the account pool summary from cheap persisted hints
 (`{authed, accounts:[{email,type,alive,restore_at}], ready_count}`); the CLI
-`accounts` command live-probes for current quota. The deck tools may return a
-PARTIAL deck when every account is out of quota (`incomplete=True` + `generated`
-/`total`/`reset_at`).
+`accounts` command live-probes for current quota. For generated decks,
+`missing_slides` lists omitted prompt numbers in ascending order, starting at 1.
+It includes skipped styled slides and slides lost to quota exhaustion.
+Complete decks return `[]`. Zero slides on quota exhaustion means `path=null`
+and any existing PPTX remains unchanged.
 
 ### Parameter value sets (enforced as schema enums - keep in `src/cgimg/types.py`)
 - `aspect`: `16:9` `1:1` `3:4` `4:3` `9:16`, or raw `WxH` (free string, not an enum).
@@ -120,7 +122,7 @@ Rules (important):
   (`cgimg login` repeatedly - sign out of chatgpt.com or use incognito to add a
   different one); the pool auto-rotates when one runs dry. `cgimg accounts` shows
   live quota; `cgimg logout <sel>|--all` removes. A deck that outruns total quota
-  returns a PARTIAL deck (`incomplete/generated/total/reset_at`). Rotating many
+  returns a PARTIAL deck (`incomplete/missing_slides/generated/total/reset_at`). Rotating many
   accounts raises ban risk - use throwaway accounts.
 - Probing is NOT free and can get an account's SESSION REVOKED. `get_user_info`
   (used by `cgimg accounts`, login, and pool selection) makes 3 backend calls;

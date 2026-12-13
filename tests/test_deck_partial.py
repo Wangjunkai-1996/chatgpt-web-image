@@ -1,7 +1,15 @@
-"""Phase 05: partial deck on quota exhaustion (decks + branding)."""
+"""Partial decks on quota exhaustion or skipped slides."""
+import asyncio
+from io import BytesIO
+import json
+from pathlib import Path
+
+from PIL import Image
+from pptx import Presentation
 import pytest
 
 from cgimg import server
+from cgimg.branding import deck
 from cgimg.engine import decks
 
 
@@ -120,3 +128,68 @@ def test_branded_partial_keeps_brand_colors(tmp_path, monkeypatch):
     assert res["generated"] == 1 and res["total"] == 3
     assert res["brand_colors"] == ["#123456"]
     assert res["reset_at"] == "RESET"
+
+
+@pytest.mark.parametrize("tool,skip,stop,old,expected,missing", [
+    (tool, None, stop, old, expected, missing)
+    for tool in ("generate_slide_deck", "branded_deck", "styled_deck")
+    for stop, old, expected, missing in [
+        (None, False, "ABCD", []),
+        ("C", False, "AB", [3, 4]),
+        ("A", False, "", [1, 2, 3, 4]),
+        ("A", True, "", [1, 2, 3, 4]),
+    ]
+] + [
+    ("styled_deck", "B", None, False, "ACD", [2]),
+    ("styled_deck", "B", "D", False, "AC", [2, 4]),
+])
+def test_mcp_deck_reports_original_pages(tmp_path, monkeypatch, tool, skip, stop, old, expected, missing):
+    pptx = tmp_path / "deck.pptx"
+    if old:
+        pptx.write_bytes(b"old deck")
+    if not expected:
+        monkeypatch.setattr(decks, "build_pptx", lambda *a, **kw: pytest.fail("assembled an empty deck"))
+    reference = tmp_path / "ref.png"
+    Image.new("RGB", (20, 12), "#224466").save(reference)
+    calls = []
+
+    def generate(prompt, **kwargs):
+        calls.append(prompt)
+        if prompt in (skip, stop):
+            raise RuntimeError("offline failure")
+        path = tmp_path / f"raw-{len(calls)}.png"
+        Image.new("RGB", (32, 18), (ord(prompt), 0, 0)).save(path)
+        return [str(path)]
+
+    module = decks if tool == "generate_slide_deck" else deck
+    monkeypatch.setattr(module, "generate_image", generate)
+    monkeypatch.setattr(module, "pool_exhausted_reset",
+                        lambda: (True, "RESET") if calls[-1] == stop else (False, None))
+    monkeypatch.setattr(deck, "enhance_prompt", lambda prompt, **kw: prompt)
+    args = {"prompts": list("ABCD"), "out_pptx": str(pptx), "out_dir": str(tmp_path / "slides")}
+    if module is deck:
+        args["logo_path" if tool == "branded_deck" else "ref_image"] = str(reference)
+    content, = asyncio.run(server.mcp.call_tool(tool, args))
+    result = json.loads(content.text)
+    assert result["missing_slides"] == missing
+    assert result["incomplete"] is bool(missing)
+    assert result["generated"] == len(result["image_paths"]) == len(expected)
+    assert result["total"] == len(expected) + len(missing) == 4
+    assert result["reset_at"] == ("RESET" if stop else None)
+    if module is deck:
+        assert result["brand_colors"]
+    assert calls == list("ABBBCD" if skip else expected + (stop or ""))
+    if not expected:
+        assert result["path"] is None
+        if old:
+            assert pptx.read_bytes() == b"old deck"
+        else:
+            assert not pptx.exists()
+        return
+    assert result["path"] == str(pptx)
+    slides = Presentation(pptx).slides
+    for slide, path, prompt in zip(slides, result["image_paths"], expected, strict=True):
+        blob = slide.shapes[0].image.blob
+        assert blob == Path(path).read_bytes()
+        with Image.open(BytesIO(blob)) as image:
+            assert image.getpixel((31, 17)) == (ord(prompt), 0, 0)

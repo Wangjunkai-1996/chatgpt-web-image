@@ -20,19 +20,17 @@ from cgimg.super_resolution import SuperResolutionError
 from cgimg.types import DECK_THINKING, Style, Thinking
 
 
-def finish_deck(images: list[str], out_pptx: str, aspect: str, total: int,
+def finish_deck(slides: dict[int, str], out_pptx: str, aspect: str, total: int,
                 reset_at: str | None, extra: dict | None = None) -> dict:
-    """Assemble the PPTX from produced slides and build the (additive) result dict.
-
-    Writes NO file when zero slides were produced (path=None). Always returns
-    `incomplete/generated/total/reset_at` so a fully-successful deck reports
-    incomplete=False, generated==total, reset_at=None.
-    """
+    """Assemble successful images in prompt order and report missing 1-based positions."""
+    images = list(slides.values())
+    missing = [i for i in range(1, total + 1) if i not in slides]
     deck = build_pptx(images, out_pptx, aspect=aspect) if images else None
     result = {
         "path": deck,
         "image_paths": images,
-        "incomplete": len(images) < total,
+        "incomplete": bool(missing),
+        "missing_slides": missing,
         "generated": len(images),
         "total": total,
         "reset_at": reset_at,
@@ -59,7 +57,7 @@ def build_slide_deck(
 ) -> dict:
     """Generate one image per prompt, name them `<prefix>NN.png`, assemble a PPTX.
 
-    Returns {path, image_paths, incomplete, generated, total, reset_at}. Each
+    Returns {path, image_paths, incomplete, missing_slides, generated, total, reset_at}. Each
     prompt is the content of one slide. See generate_image for the meaning of
     style / brand_colors / reserve_corner / thinking / model (all forwarded per slide).
     """
@@ -68,7 +66,7 @@ def build_slide_deck(
     slide_dimensions(aspect)
     os.makedirs(out_dir, exist_ok=True)
 
-    images: list[str] = []
+    slides: dict[int, str] = {}
     total = len(prompts)
     reset_at: str | None = None
     for i, prompt in enumerate(prompts, 1):
@@ -93,6 +91,6 @@ def build_slide_deck(
         src = paths[0]
         if os.path.abspath(src) != os.path.abspath(dst):
             os.replace(src, dst)
-        images.append(dst)
+        slides[i] = dst
 
-    return finish_deck(images, out_pptx, aspect, total, reset_at)
+    return finish_deck(slides, out_pptx, aspect, total, reset_at)

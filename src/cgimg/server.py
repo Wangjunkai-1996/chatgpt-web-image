@@ -106,9 +106,9 @@ def generate_slide_deck(prompts: list[str], aspect: str = "16:9",
     reasoning effort. brand_colors and reserve_corner work as in generate_image.
     Slides are named s01.png, s02.png and so on.
 
-    If every logged-in account runs out of image quota mid-deck, generation stops
-    and a PARTIAL deck is returned: the result carries incomplete=True, generated,
-    total, and reset_at (when quota next resets). Re-run later to make the rest.
+    If quota runs out, the result includes incomplete=True, generated, total
+    and reset_at when known. missing_slides lists omitted prompt numbers
+    starting at 1, or [] for a complete deck. With zero slides, path is null.
 
     model ('gpt-6', 'gpt-5-6', ...; default None = gpt-5-5) picks the ChatGPT chat
     model that orchestrates the drawing; list valid ones with list_models."""
@@ -129,6 +129,9 @@ def branded_deck(logo_path: str, prompts: list[str], aspect: str = "16:9",
     Slide aspect ratios are 16:9, 1:1, 3:4 and 9:16.
     Set upscale=True for local 2x AI super-resolution before placing the logo.
 
+    missing_slides lists original prompt numbers omitted when quota runs out,
+    starting at 1, or [] for a complete deck. With zero slides, path is null.
+
     thinking ('auto'/'standard'/'extended'/'max', default 'max') sets image
     reasoning effort. model ('gpt-6', ...; default
     None = gpt-5-5) picks the orchestrating chat model; see list_models."""
@@ -146,6 +149,10 @@ def styled_deck(ref_image: str, prompts: list[str], aspect: str = "16:9",
     """Generate slides with your content and the reference image's style and colors.
     Slide aspect ratios are 16:9, 1:1, 3:4 and 9:16.
     Set upscale=True for local 2x AI super-resolution on the generated images.
+
+    missing_slides lists 1-based prompt numbers skipped after three attempts
+    or omitted when quota runs out. A complete deck returns []. If quota
+    runs out before any slide is ready, path is null.
 
     thinking ('auto'/'standard'/'extended'/'max', default 'max') sets image
     reasoning effort. model ('gpt-6', ...; default
