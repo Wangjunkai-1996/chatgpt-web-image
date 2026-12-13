@@ -186,8 +186,16 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
             usage.finish(work, "no_image", exit_code=0)
         if case == "already_polled":
             assert diag.result_error(parent).reason == "result_poll_timeout"
+            assert work.poll_evidence["matched_reads"] == work.poll_evidence["reads"] == 5
+            assert work.poll_evidence["task_reads"] == 4
+            assert work.poll_evidence["recovery"] == "no_output"
+            assert work.poll_evidence["accepted"] == 0
         if case == "polled_missing_file":
             assert diag.result_error(parent).reason == "image_result_missing"
+            assert work.poll_evidence["recovery"] == "no_url"
+            assert work.poll_evidence["accepted"] == work.poll_evidence["candidates"] == 1
+        if case == "poll_block":
+            assert work.poll_evidence["policy_match"] is True
     assert [call for call in calls if call[0] == "POST"] == [("POST", PREPARE), ("POST", SUBMIT)]
     if after_poll:
         assert len(reads) == 5  # The vendor window and one final GET of the same submission.

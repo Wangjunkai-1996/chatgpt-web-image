@@ -20,12 +20,13 @@ from cgimg.http_capacity import (AuthenticationUnavailable, NoAccountsConfigured
 from cgimg.http_dispatch import CapacityError, Dispatcher
 from cgimg.http_edits import MAX_REFERENCE_IMAGES, read_edit_request, validate_reference_sources
 from cgimg.http_event_log import image_event_log
+from cgimg.http_error_archive import ImageCase, bind_case
 from cgimg import http_diagnostics as diag, http_dispatch, http_management_api
 from cgimg.http_maintenance import Maintenance
 from cgimg.http_image_models import ImageModel, IMPLEMENTED_WEB_MODELS, MAX_GIF_FRAMES, MAX_GIF_PIXELS
 from cgimg.http_image_stream import completed_image_response
 from cgimg.http_image_trace import ImageResultError, REQUEST_ID_HEADER, RESULT_ERROR_CODES, request_id
-from cgimg.http_image_validation import ImageOptionError, ImageQuality, ImageStream, invalid_image_fields
+from cgimg.http_image_validation import ImageOptionError, ImageQuality, ImageStream, invalid_image_fields, safe_field_name
 from cgimg.sizes import resolve_size
 from cgimg.super_resolution import SuperResolutionError
 
@@ -164,7 +165,7 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
     app.state.accounts = read_dispatch_pool
     edit_uploads = anyio.CapacityLimiter(1)
 
-    async def authenticate(request: Request) -> None:
+    async def authenticate(request: Request):
         actual = request.headers.get("authorization", "").encode()
         expected = ("Bearer " + api_key).encode()
         if not secrets.compare_digest(actual, expected):
@@ -175,15 +176,21 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
             request.state.image_deadline = started + int(os.environ.get("CGIMG_TASK_TIMEOUT", "900"))
             request.state.image_route = route
             request.state.image_request_id = request_id(request.headers.get(REQUEST_ID_HEADER))
+            request.state.image_case = ImageCase()
+            with bind_case(request.state.image_case):
+                yield
+        else:
+            yield
 
     def image_response(request: Request, response: Response, *, images: int = 0,
-                       error_code: str | None = None) -> Response:
+                       error_code: str | None = None, param: str | None = None) -> Response:
         state = request.state
         if hasattr(state, "image_started_at"):
             transport = "sse" if response.media_type == "text/event-stream" else "json"
             diag.image_request_result(state.image_route, getattr(state, "image_requested", None),
                                       images, response.status_code, transport, error_code,
-                                      time.monotonic() - state.image_started_at, state.image_request_id)
+                                      time.monotonic() - state.image_started_at, state.image_request_id,
+                                      stage=getattr(state, "image_stage", "validate"), param=param)
         return response
 
     @app.exception_handler(HTTPException)
@@ -193,7 +200,10 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         kind = "server_error" if exc.status_code >= 500 else "invalid_request_error"
         response = JSONResponse({"error": {"param": None, **detail, "type": kind}},
                                 status_code=exc.status_code, headers=exc.headers)
-        return image_response(request, response, error_code=detail.get("code", "http_error"))
+        # Dependency cleanup can run before the exception handler prepares the response.
+        with bind_case(getattr(request.state, "image_case", None)):
+            return image_response(request, response, error_code=detail.get("code", "http_error"),
+                                  param=safe_field_name(detail.get("param"), ImageRequest.model_fields))
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, exc: RequestValidationError):
@@ -226,14 +236,17 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
 
     @app.post("/v1/images/generations", dependencies=[Depends(authenticate)])
     def generate(payload: ImageRequest, request: Request):
+        request.state.image_case.model = payload.model
         payload._sub2api_request_id = request.state.image_request_id
         payload._deadline = request.state.image_deadline
         request.state.image_requested = payload.n
+        request.state.image_stage = "dispatch"
         response = None
         try:
             if app.state.accounts is not read_dispatch_pool and not app.state.accounts():
                 raise NoAccountsConfigured()
             data = app.state.generate(payload)[:payload.n]
+            request.state.image_stage = "response"
             if payload.stream and data:
                 event = "image_edit.completed" if isinstance(payload, ImageEditRequest) else "image_generation.completed"
                 response = completed_image_response(data, event, payload.output_format)
@@ -278,6 +291,7 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
             raise failure(429, "server_busy", "Reference upload validation is busy.",
                           **{"Retry-After": "10"}) from None
         started = time.monotonic()
+        request.state.image_stage = "edit_upload"
         reference_count = 0
         try:
             deadline = request.state.image_deadline

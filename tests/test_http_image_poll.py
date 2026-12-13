@@ -29,7 +29,7 @@ POLICY_NOTICE_ZH = "非常抱歉，生成的图片可能违反了我们的内容
 @pytest.mark.parametrize("outcome", [
     "generation", "edit", "refused", "tool_error", "late_tool_error", "wrong_branch_tool",
     "unnamed_tool_error",
-    "sse_blocked", "timeout",
+    "sse_blocked", "timeout", "task_error_timeout",
     "busy", "busy_finished", "busy_timeout", "busy_and_refused", "mixed_text", "busy_error",
     "direct_refusal", "structured_block", "edit_rewritten", "intermediate_error", "busy_partial", *PROGRESS_TEXT,
     "policy_zh", "policy_zh_fallback", "policy_zh_commentary", "policy_zh_unmarked", "policy_zh_in_progress",
@@ -142,7 +142,7 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
         elif outcome == "late_tool_error":
             if len(polls) > 2:
                 append("failed", {"author": {"role": "tool", "name": "image_gen"}, "status": "cancelled"})
-        elif outcome not in {"timeout", "busy_timeout"} and len(polls) > 1:
+        elif outcome not in {"timeout", "busy_timeout", "task_error_timeout"} and len(polls) > 1:
             append("image", final)
         if outcome == "wrong_branch_tool":
             mapping["sibling"] = {"parent": user_id, "message": {
@@ -151,6 +151,9 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
 
     backend._get_conversation = poll
     backend._query_backend_tasks = lambda **_: []
+    if outcome == "task_error_timeout":
+        backend._query_backend_tasks = lambda **_: [{"conversation_id": "one-conversation", "image_gen_message": {
+            "metadata": {"is_error": True}, "content": {"content_type": "text", "parts": ["private task error"]}}}]
     backend._get_attachment_download_url = lambda *_: "https://example.test/fixture.png"
     backend.download_image_bytes = lambda _: [base64.b64decode(encoded)]
     backend._upload_image = lambda *_: dict(file_id="file-ref", mime_type="image/png",
@@ -169,6 +172,10 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
         usage.finish(work, "no_image" if typed_result else "worker_failed", exit_code=0 if typed_result else 1)
         event = managed.query("model-test", 1)["row"]["recent_usage"][-1]
         assert event["charge"] == "unknown"
+        if outcome == "direct_refusal":
+            assert work.poll_evidence["refusal_seen"] and "policy_match" not in work.poll_evidence
+        if outcome == "structured_block":
+            assert work.poll_evidence["policy_match"]
         if typed_result:
             reason = "content_policy_violation" if confirmed_policy else "image_result_missing"
             assert failure.value.reason == reason
@@ -177,8 +184,19 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
         if confirmed_policy:
             assert now[0] == poll_times[0]
             assert "image_poll_timeout" not in event
+            assert work.poll_evidence["policy_match"] is True
+            if outcome == "policy_zh_commentary":
+                assert work.poll_evidence["channel"] == "commentary"
         with pytest.raises(RuntimeError, match="unavailable"):
             managed.claim_generation(work.account_id, 30)
+    elif outcome == "task_error_timeout":
+        from cgimg.http_image_evidence import attribution
+
+        with pytest.raises(vendor.ImageContentPolicyError):
+            adapter.generate_images(payload, work)
+        assert work.poll_evidence["timeout_with_task_error"] and work.poll_evidence["task_error_seen"]
+        assert attribution({"code": "worker_failed", "poll": work.poll_evidence}) == "poll_timeout_with_task_error"
+        assert "private task error" not in json.dumps(work.poll_evidence)
     elif outcome in {"timeout", "busy_timeout"}:
         with pytest.raises(vendor.ImagePollTimeoutError):
             adapter.generate_images(payload, work)

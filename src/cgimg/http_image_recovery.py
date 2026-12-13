@@ -6,10 +6,12 @@ from cgimg import http_diagnostics as diag
 from cgimg.http_image_poll import is_policy_refusal, recovery_image_ids
 from cgimg.http_image_trace import ImageResultError, is_image_quota_reply, needs_local_file
 from cgimg.http_managed import may_have_submitted
+from cgimg.http_poll_trace import checkpoint
 
 
 def recover_image_result(work, backend, last_output, *, timed_out_conversation=None, model=None):
     from services.config import config
+    from services.openai_backend_api import ImageContentPolicyError
     from services.protocol.conversation import ImageOutput
 
     evidence = getattr(work, "upstream_evidence", {})
@@ -51,20 +53,37 @@ def recover_image_result(work, backend, last_output, *, timed_out_conversation=N
                     work.result_poll = (f"https://chatgpt.com/backend-api/conversation/{conversation_id}", deadline)
                 try:
                     diag.enter(work, "poll")
+                    checkpoint(work, recovery="reading")
                     document = backend._get_conversation(conversation_id)
                 finally:
                     work.result_poll = None
-                files, sediments = recovery_image_ids(backend, document, conversation_id, message_id)
+                try:
+                    files, sediments = recovery_image_ids(backend, document, conversation_id, message_id)
+                except ImageContentPolicyError:
+                    checkpoint(work, refusal_seen=True)
+                    raise
+                except ImageResultError as exc:
+                    if exc.reason == "content_policy_violation":
+                        checkpoint(work, policy_match=True)
+                    if exc.reason == "image_result_missing":
+                        checkpoint(work, tool_failure=True)
+                    raise
+                checkpoint(work, accepted=len(files) + len(sediments),
+                           recovery="resolving" if files or sediments else "no_output")
                 if files or sediments:
                     diag.enter(work, "download")
                     urls = backend.resolve_conversation_image_urls(conversation_id, files, sediments, poll=False)
+                    checkpoint(work, recovery="downloading" if urls else "no_url")
                     images = backend.download_image_bytes(urls[:1]) if urls else []
                     if images and images[0] and time.monotonic() < deadline:
+                        checkpoint(work, recovery="recovered")
                         return ImageOutput(kind="result", model=model if after_poll else last_output.model,
                                            index=1 if after_poll else last_output.index,
                                            total=1 if after_poll else last_output.total,
                                            conversation_id=conversation_id,
                                            data=[{"b64_json": base64.b64encode(images[0]).decode("ascii")}])
+                    if urls:
+                        checkpoint(work, recovery="late" if images and images[0] else "no_bytes")
                     if after_poll:
                         error = ImageResultError("image_result_missing")
                         diag.capture(work, error, stage="download", code="no_image", terminal_reason=error.reason)

@@ -11,6 +11,7 @@ from cgimg.auth import tokens
 from cgimg.http_account_proof import Proof, parse_proof
 from cgimg.http_image_poll import poll_policy_error, poll_turn_error
 from cgimg.http_image_recovery import recover_image_result
+from cgimg.http_poll_trace import checkpoint, observe_reads
 from cgimg.http_image_trace import ImageResultError
 from cgimg.http_quota_preflight import preflight_last_image, read_binding_proof
 from cgimg.http_upstream_transport import _safe_json, classify, install_hooks
@@ -108,6 +109,7 @@ def outputs(work, request):
     diag.enter(work, "prepare")
     backend = _new_backend(token, work)
     polled = False
+    observe_reads(backend, work)
     terminal_result = None
     polled_conversation = None
     deadline = getattr(work, "deadline", None)
@@ -119,19 +121,29 @@ def outputs(work, request):
         if terminal_result is not None:
             return [], []
         polled_conversation = conversation_id
+        checkpoint(work)
         if deadline is not None and isinstance(conversation_id, str) and re.fullmatch(r"[A-Za-z0-9_-]+", conversation_id):
             work.result_poll = (
                 f"https://chatgpt.com/backend-api/conversation/{conversation_id}",
                 min(deadline, time.monotonic() + timeout_secs),
             )
         try:
-            return poll(conversation_id, timeout_secs, *args, **kwargs)
+            files, sediments = poll(conversation_id, timeout_secs, *args, **kwargs)
+            checkpoint(work, accepted=len(files) + len(sediments))
+            return files, sediments
+        except ImagePollTimeoutError as exc:
+            # The resolver can wrap arbitrary task errors as policy exceptions.
+            checkpoint(work, accepted=0, timeout_with_task_error=bool(getattr(exc, "task_error", None)))
+            raise
         except ImageResultError as exc:
             # Preserve the terminal result even if the text fallback catches it.
             terminal_result = exc
             if exc.reason == "content_policy_violation":
+                checkpoint(work, policy_match=True)
                 # The vendor only stops retrying for its own terminal types.
                 raise ImageContentPolicyError("Image request blocked by upstream moderation.", conversation_id) from exc
+            if exc.reason == "image_result_missing":
+                checkpoint(work, tool_failure=True)
             return [], []
         finally:
             polled_conversation = None
@@ -146,8 +158,11 @@ def outputs(work, request):
                 return ""
             if "current_node" in document:
                 evidence = getattr(work, "upstream_evidence", {})
-                return poll_turn_error(document, conversation_id, message_id,
-                                       check_quota=evidence.get("saw_done") and not evidence.get("saw_image_ref"))
+                refusal = poll_turn_error(document, conversation_id, message_id,
+                                          check_quota=evidence.get("saw_done") and not evidence.get("saw_image_ref"))
+                if refusal:
+                    checkpoint(work, refusal_seen=True)
+                return refusal
         # Keep explicit moderation for older responses without a turn graph.
         return poll_policy_error(document)
 

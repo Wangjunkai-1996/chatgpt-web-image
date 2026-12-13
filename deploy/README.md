@@ -225,6 +225,72 @@ Compose 将脱敏的请求结果、等位时间、子任务阶段耗时和失败
 部署前用 `install -d -o 10030 -g 10030 -m 0700 data/image-events` 准备日志目录。
 将 `CGIMG_IMAGE_EVENT_LOG_DIR` 设置为空可关闭文件留存，保留原有容器日志。
 
+在部署目录用网关请求 UUID 筛选普通日志及轮转文件，同一个网关 UUID 可能对应多个本地请求。
+
+```sh
+jq -cs --arg rid "$REQUEST_ID" 'map(select(.sub2api_request_id == $rid)) | sort_by(.at)[]' data/image-events/events.jsonl*
+```
+
+先看 `image_request_result` 的交付张数、状态码和失败阶段。批次提前结束时，
+`image_request_admission.stop_reason` 解释部分交付的原因。再看每条
+`image_worker_failure` 的 `stage`、`code`、`attribution` 和可用的源码版本 `revision`。
+`id` 可对照管理回执中的诊断 ID。容量不足时，`excluded_rows` 按原因汇总被排除的候选记录，
+结合 `active_workers`、`max_workers` 区分槽位占满、账号占用、额度不足或冷却。
+没有合法网关 UUID 的请求仍可按本地 `case_id` 排查。
+
+`upstream` 只记录事件流布尔标记。`poll` 汇总轮询与补查的成功读取次数 `reads`、
+读取失败次数 `read_errors`、可关联原请求的次数 `matched_reads`、最后一次读取的轮次与状态、
+当前轮次图片引用数 `candidates`、结果解析采用的引用数 `accepted`、补查阶段 `recovery`。
+`task_error_seen` 和 `task_image_seen` 表示同一会话的任务列表曾出现对应信号，不能证明属于本次提交。
+`poll_timeout_with_task_error` 只说明轮询超时伴有任务错误。`poll_turn_unverified` 表示未能匹配原轮次，
+`poll_no_terminal_result` 表示没有可确认的最终结果。两者都不能推断为审核拒绝或上游排队。
+`poll.changes` 按任务列表、轮次、轮询和补查分别合并相同状态，记录首次和末次观察相对
+轮询起点的毫秒数、次数、可识别的读取异常和 HTTP 状态码。每次尝试最多保留 8 条变化，
+优先保留首次异常及最近变化。`dropped_changes` 表示被丢弃的变化数。
+缺字段表示没有采集到对应证据。日志不保留提示词、回复原文、图片地址、凭据或上游会话标识。
+
+### 定期复盘生图错误
+
+启用上述日志目录后，已鉴权的生图和编辑请求会自动分配图服本地 `case_id`。
+首次记录到失败、部分交付、补派或轮询重试时，图服立即把该请求此前最多 64 条脱敏事件和
+本次异常写入 `data/image-events/errors.jsonl`，并继续追加到请求结束。子进程先将诊断写入
+独立通道，父进程在该次尝试结束时转存。没有异常的成功请求
+只进普通日志。错误档案独立轮转，当前文件和 9 份备份各约 10 MiB，保留时长随流量变化。
+关闭 `CGIMG_IMAGE_EVENT_LOG_DIR` 同时关闭两份日志。不会回填上线前的历史请求。
+
+下面是在图服容器内只读审查最近一天、一周及单笔案例的命令。`--request` 用网关请求 UUID
+查询所有留存文件，返回去重的本地案例号列表 `case_ids`，不会合并同一 UUID 的不同请求。
+将 `CASE_ID` 设为列表或汇总中给出的 32 位本地案例号。离线副本也可以通过 `--directory` 指定目录。
+
+```sh
+docker exec kkai-chatgpt-web-image /app/.venv/bin/python -m cgimg.http_error_report --hours 24
+docker exec kkai-chatgpt-web-image /app/.venv/bin/python -m cgimg.http_error_report --hours 168
+docker exec kkai-chatgpt-web-image /app/.venv/bin/python -m cgimg.http_error_report --request "$REQUEST_ID"
+docker exec kkai-chatgpt-web-image /app/.venv/bin/python -m cgimg.http_error_report --case "$CASE_ID"
+```
+
+报告按 UTC 终态时间统计，同一案例多次报错只计一单。`failed` 表示整单失败，
+`partial` 表示部分交付，`recovered` 表示出现异常后完整交付。`no_result` 按最后记录时间计入，
+可能仍在处理或缺少终态，需单独核对。`issues` 优先按影响交付的请求数 `affected` 排序，
+每组给出一个优先选自失败或部分交付的案例。先看主要原因，再查该案例的模型、阶段耗时、
+重试、轮询证据和最终错误。原因是对现有证据的归类，上游未说明的原因仍需进一步调查。
+
+单笔报告先看 `diagnosis.conclusion`、`limits` 和 `next_check`，再检查以下证据。
+
+- `delivery` 是图服准备的响应，包含总耗时、返回状态和交付张数，不能证明客户端已收到图片。
+- `dispatch` 含首次、后续等位耗时、补派计数及停止原因。两段等位均为零只排除图服这两类等待。
+- `poll_retries` 记录轮询读取重试，`failures` 逐次列出失败阶段、异常类型、源码位置和轮询摘要。
+  `pre_submission_rejected` 标记提交前拒绝，`rejected_at_submission` 标记提交时确认的上游额度拒绝。
+  补派也失败时，报告保留具体认证或额度错误及调度停止原因。只通过同一个 `attempt_id` 关联各阶段耗时，
+  不按行序配对并行子任务。各阶段计时可能重叠，不要相加推算请求总时长。
+- `events` 包含完整的留存证据。优先按异常或重试的观察时刻 `observed_at` 排序，
+  其他事件按父进程记录时刻 `at` 排序。两种时间均为 UTC。未找到案例时 `diagnosis` 为 null。
+
+检查 `archive.first_at`、`last_at` 和 `skipped_lines`，留意轮转或损坏造成的证据缺失。
+档案不包含鉴权前失败或全部正常请求，不能据此计算全站失败率。
+
+### 并发与超时
+
 调整并发时，在 `.env` 设置 `CGIMG_MAX_CONCURRENCY=128`（允许 1–128），
 然后只重建本服务，同时把 Sub2API 上游账号并发调成相同值。
 HTTP 阻塞线程池覆盖执行槽和首次派发等待位，并预留额外 8 个线程，鉴权、模型列表和健康检查不占阻塞线程；

@@ -3,6 +3,7 @@ import json
 import signal
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 from cgimg import http_diagnostics as diag, http_managed_usage as usage
@@ -26,6 +27,10 @@ from types import SimpleNamespace
 from cgimg import http_diagnostics as diag
 work = SimpleNamespace(purpose="generate")
 diag.attach(work)
+work.poll_evidence = {"reads": 1, "turn": "unmatched"}
+diag.checkpoint_poll(work)
+work.poll_evidence = {"reads": 2, "prompt": "private"}
+diag.checkpoint_poll(work)
 diag.enter(work, "download")
 os.kill(os.getpid(), signal.SIGKILL)
 """
@@ -37,6 +42,7 @@ os.kill(os.getpid(), signal.SIGKILL)
     assert event["charge"] == "unknown" and record["exit_code"] == -signal.SIGKILL
     assert record["id"] == event["diagnostic"]["id"]
     assert (record["stage"], record["code"]) == ("download", "worker_interrupted")
+    assert record["poll"] == {"reads": 2} and record["attribution"]
 
 
 def test_early_settlement_reaches_parent_log_once(caplog, monkeypatch):
@@ -58,11 +64,12 @@ def test_early_settlement_reaches_parent_log_once(caplog, monkeypatch):
     assert record["code"] == "account_deactivated" and record["http_status"] == 401
 
 
-def test_worker_timings_and_retry_share_diagnostic_channel(caplog, monkeypatch):
+def test_worker_timings_and_retry_share_diagnostic_channel(caplog, monkeypatch, tmp_path):
     parent = SimpleNamespace(purpose="generate", image_route="edit", image_format="png",
                              image_upscale="auto", image_outcome="success", image_lease="released",
                              sub2api_request_id="70f719c3-f06d-4f60-b06d-4f69c9c670fc")
-    with caplog.at_level("INFO", logger="uvicorn.error"), diag.channel(parent) as args:
+    with image_event_log(str(tmp_path)), caplog.at_level("INFO", logger="uvicorn.error"), diag.channel(parent) as args:
+        diag.edit_upload_timing(parent.sub2api_request_id, time.monotonic(), 1, 200)
         child = SimpleNamespace(purpose="generate")
         monkeypatch.setenv(diag._FD_ENV, args["env"][diag._FD_ENV])
         monkeypatch.setenv(diag.REQUEST_ID_ENV, parent.sub2api_request_id)
@@ -73,11 +80,43 @@ def test_worker_timings_and_retry_share_diagnostic_channel(caplog, monkeypatch):
         diag.timing(child, "upscale", 0.05)
         diag.timing(parent, "worker", 2)
 
-    retry, timing = [json.loads(record.getMessage()) for record in caplog.records]
+    upload, retry, timing = [json.loads(record.getMessage()) for record in caplog.records]
+    persisted = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+    assert [row["event"] for row in persisted] == ["image_edit_upload_timing", "image_poll_retry", "image_worker_timing"]
+    assert persisted[0]["bytes_read"] == upload["bytes_read"] == 200 and persisted[1]["http_status"] == 502
     assert retry["event"] == "image_poll_retry" and retry["http_status"] == 502
     assert timing["event"] == "image_worker_timing" and timing["outcome"] == "success"
     assert timing["sub2api_request_id"] == retry["sub2api_request_id"] == parent.sub2api_request_id
     assert timing["timing_ms"] == {"upscale_wait": 25, "upscale": 150, "worker": 2000}
+
+
+def test_poll_summary_survives_parent_settlement_without_exposing_text(tmp_path, caplog):
+    parent = SimpleNamespace(purpose="generate")
+    with image_event_log(str(tmp_path)), diag.channel(parent):
+        child = SimpleNamespace(purpose="generate", diagnostic_fd=parent.diagnostic_fd,
+                                poll_evidence={"reads": 2, "turn": "unmatched", "reply": "private"},
+                                upstream_evidence={"saw_done": True, "tool_invoked": True, "id": "private"})
+        diag.checkpoint_poll(child)
+        diag.capture(child, None, stage="poll", code="upstream_timeout", terminal_reason="result_poll_timeout")
+        diagnostic, _ = diag.failure({}, "worker_failed", parent)
+        assert diag.poll_timeout_after_tool(parent, diagnostic)
+        assert diag.result_error(parent).reason == "result_poll_timeout"
+    record = json.loads((tmp_path / "events.jsonl").read_text())
+    assert record["poll"] == {"reads": 2, "turn": "unmatched"}
+    assert record["upstream"] == {"saw_done": True, "tool_invoked": True}
+    assert record["attribution"] and "private" not in json.dumps(record) + caplog.text
+
+
+def test_oversized_failure_keeps_adjacent_slots_intact():
+    with diag.channel(SimpleNamespace(purpose="generate")) as channel:
+        fd, = channel["pass_fds"]
+        record = {"frames": ["x" * diag._MAX_FAULT], "terminal_reason": "result_poll_timeout"}
+        diag._write(fd, b"preserved", diag._RETRY_OFFSET)
+        for offset in (diag._STAGE_BYTES + diag._MAX_FAULT, diag._STAGE_BYTES):
+            diag._write_fault(fd, record, offset)
+        for offset in (diag._STAGE_BYTES, diag._STAGE_BYTES + diag._MAX_FAULT):
+            assert diag._read_record(fd, diag._MAX_FAULT, offset) == {"terminal_reason": "result_poll_timeout"}
+        assert diag._read(fd, 9, diag._RETRY_OFFSET) == b"preserved"
 
 
 def test_worker_failure_and_timing_persist_after_diagnostic_channel_closes(tmp_path):

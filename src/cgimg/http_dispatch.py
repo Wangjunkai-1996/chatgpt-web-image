@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from dataclasses import dataclass
+from functools import partial
 from hashlib import sha256
 import json
 import os
@@ -17,7 +19,8 @@ from cgimg.http_accounts import account_aliases, cooldown_account, load_dispatch
 from cgimg.http_capacity import (AuthenticationUnavailable, CapacityError, NoAccountsConfigured,
                                  PreSubmissionRejection, RequestDeadlineExceeded,
                                  candidate_exclusion, log_admission, positive_quota_hint)
-from cgimg.http_image_trace import ImageResultError, WORKER_DEADLINE_ENV, request_id
+from cgimg.http_capacity_evidence import safe_capacity
+from cgimg.http_image_trace import ImageResultError, RESULT_ERROR_CODES, WORKER_DEADLINE_ENV, request_id
 from cgimg.http_leases import LeaseBusy, busy_aliases, claim_account, release_account
 from cgimg import http_diagnostics as diag, http_managed, http_managed_usage, http_upscale_slots
 from cgimg.super_resolution import SuperResolutionError, inference_threads
@@ -39,6 +42,18 @@ def _quota_reselection_exhausted(rejections, capacity_error=None):
     return (isinstance(capacity_error, CapacityError)
             and capacity_error.snapshot["reason"] == "no_eligible_accounts"
             and not (_BUSY_ALTERNATIVES & capacity_error.snapshot.get("excluded_rows", {}).keys()))
+
+
+def _reservation_stop_reason(exc):
+    if isinstance(exc, RequestDeadlineExceeded):
+        return "request_deadline"
+    if isinstance(exc, NoAccountsConfigured):
+        return "no_accounts_configured"
+    if isinstance(exc, CapacityError):
+        reason = exc.snapshot.get("reason")
+        if reason in ("worker_limit", "no_eligible_accounts"):
+            return reason
+    return "reservation_failed"
 
 
 def remaining_time(payload):
@@ -382,7 +397,9 @@ class Dispatcher:
         with self._lock:
             try:
                 for reservation in reservations:
-                    future = self._executor.submit(self._execute, reservation, payload.model_copy(update={"n": 1}))
+                    # Executor threads do not inherit the request's error archive context.
+                    run = partial(copy_context().run, self._execute)
+                    future = self._executor.submit(run, reservation, payload.model_copy(update={"n": 1}))
                     futures[future] = reservation
                     reservation.approved = True
             except Exception as exc:
@@ -419,6 +436,8 @@ class Dispatcher:
         initial_attempts = initial_conflicts = 0
         retry_limit = 0
         retry_rounds = 0
+        stop_reason = None
+        capacity = {}
         with self._lock:
             self._active_requests += 1
         try:
@@ -434,6 +453,9 @@ class Dispatcher:
                     else:
                         reservations = self._reserve_initial(limit, excluded_aliases, payload, timings, wait_phase)
                 except Exception as exc:
+                    stop_reason = _reservation_stop_reason(exc)
+                    if isinstance(exc, CapacityError):
+                        capacity = safe_capacity(exc.snapshot)
                     if retry_limit and isinstance(exc, (CapacityError, NoAccountsConfigured)):
                         retry_unavailable += retry_limit
                     if data:
@@ -443,10 +465,12 @@ class Dispatcher:
                         raise AuthenticationUnavailable("No replacement for an unauthenticated account") from None
                     if _quota_reselection_exhausted(rejection_counts, exc):
                         raise ImageResultError("upstream_quota_exhausted") from None
+                    # Propagated capacity errors have their own HTTP rejection event.
+                    capacity = {}
                     raise
                 futures, submit_error = self._submit_batch(reservations, payload)
                 max_wave_size = max(max_wave_size, len(futures))
-                other_failure = submit_error is not None
+                other_failures = {"submit_failed"} if submit_error is not None else set()
                 result_errors = set()
                 upscale_error = None
                 deadline_error = None
@@ -460,7 +484,7 @@ class Dispatcher:
                     try:
                         images = future.result()
                         if not images:
-                            other_failure = True
+                            other_failures.add("worker_failed")
                         data.extend(images[:1])
                         if retry_limit and images:
                             retry_success += 1
@@ -477,11 +501,19 @@ class Dispatcher:
                     except ImageResultError as exc:
                         result_errors.add(exc.reason)
                     except Exception:
-                        other_failure = True
-                if other_failure or upscale_error is not None or deadline_error is not None or result_errors:
+                        other_failures.add("worker_failed")
+                if other_failures or upscale_error is not None or deadline_error is not None or result_errors:
+                    # Preserve why a partial batch stopped, independent of future completion order.
+                    reasons = {reason if reason in RESULT_ERROR_CODES else "worker_failed" for reason in result_errors}
+                    reasons.update(other_failures)
+                    if upscale_error is not None:
+                        reasons.add("upscale_failed")
+                    if deadline_error is not None:
+                        reasons.add("request_deadline")
+                    stop_reason = reasons.pop() if len(reasons) == 1 else "mixed_worker_errors"
                     if data:
                         return data
-                    if not other_failure:
+                    if not other_failures:
                         if upscale_error is not None:
                             raise upscale_error
                         if rejection_counts["auth_invalid"]:
@@ -493,6 +525,7 @@ class Dispatcher:
                     raise RuntimeError("No image worker succeeded") from submit_error
                 if rejected:
                     if retry_rounds >= _MAX_RESELECTION_ROUNDS:
+                        stop_reason = "reselection_exhausted"
                         if data:
                             return data
                         if rejection_counts["auth_invalid"]:
@@ -504,22 +537,28 @@ class Dispatcher:
                     retry_limit = rejected
                     continue
                 if retry_limit and len(reservations) < retry_limit:
+                    stop_reason = "replacement_shortfall"
                     return data
                 retry_limit = 0
             return data
+        except RequestDeadlineExceeded:
+            stop_reason = stop_reason or "request_deadline"
+            raise
         finally:
             with self._lock:
                 self._active_requests -= 1
-            timings = {name: round(value, 3) for name, value in timings.items()}
+            admission = {name: round(value, 3) for name, value in timings.items()}
+            if stop_reason:
+                admission["stop_reason"] = stop_reason
             log_admission({"event": "image_request_admission", "cohort": cohort,
                            "requested_images": payload.n, "batch_concurrency": batch_concurrency,
-                           "max_wave_size": max_wave_size, **timings},
+                           "max_wave_size": max_wave_size, **admission, **capacity},
                           payload._sub2api_request_id, routine=True)
             if initial_attempts:
                 event = "image_admission_reselection" if rejection_counts else "image_admission_attempts"
                 log_admission({"event": event, "rejected": dict(rejection_counts),
                                "initial_attempts": initial_attempts, "initial_conflicts": initial_conflicts,
-                               "pool_lock_wait_ms": timings["pool_lock_wait_ms"],
+                               "pool_lock_wait_ms": admission["pool_lock_wait_ms"],
                                "retry_attempts": retry_count, "retry_successes": retry_success,
                                "retry_unavailable": retry_unavailable},
                               payload._sub2api_request_id, routine=not rejection_counts)

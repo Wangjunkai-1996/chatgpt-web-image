@@ -66,7 +66,19 @@ def test_only_authenticated_image_responses_log_and_use_public_errors(api, caplo
     ]
     assert all(event["outcome"] == "failed" and event["transport"] == "json"
                and event["response_images"] == 0 and "sub2api_request_id" not in event for event in events)
+    assert [event["request_stage"] for event in events] == ["validate", "edit_upload", "response", "dispatch"]
     assert "private worker response" not in caplog.text and "private id" not in caplog.text
+
+
+def test_invalid_fields_never_log_arbitrary_names_or_data(api, caplog):
+    _, client = api
+    caplog.set_level("INFO", logger="uvicorn.error")
+    for fields in ({"size": "private value"}, {"private field": "private value"}):
+        response = client.post(GENERATE, headers=HEADERS, json={"prompt": "private", **fields})
+        assert response.status_code == 400
+    first, second = results(caplog)
+    assert first["error_param"] == "size" and "error_param" not in second
+    assert "private" not in json.dumps([first, second])
 
 
 def test_concurrent_generate_and_edit_keep_independent_request_ids(api, caplog):

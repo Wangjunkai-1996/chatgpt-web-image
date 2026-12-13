@@ -1,5 +1,6 @@
 """Private, bounded failure evidence shared by one managed worker and its parent."""
 from contextlib import contextmanager, suppress
+from datetime import UTC, datetime
 import json
 import logging
 import os
@@ -14,35 +15,42 @@ from uuid import uuid4
 
 from cgimg import __version__
 from cgimg.http_event_log import retain_image_event
+from cgimg.http_image_evidence import (CODES, LOCAL_CODES, PUBLIC_IMAGE_ERRORS, STAGES, TIMING_PHASES,
+                                      attribution, safe_poll, safe_stream)
 from cgimg.http_image_trace import ImageResultError, REQUEST_ID_ENV, RESULT_ERROR_CODES, request_id
-from cgimg.http_managed_schema import OBSERVATION_CODES, OBSERVATION_STAGES
 
-LOCAL_CODES = {"worker_timeout", "worker_failed", "lease_revoked", "invalid_image",
-               "no_image", "worker_interrupted", "upscale_failed"}
-CODES = LOCAL_CODES | OBSERVATION_CODES | {
-    "upstream_connection_error", "upstream_stream_error", "upstream_response_invalid",
-    "upstream_transport_error", "upstream_http_error", "local_processing_error",
-    "worker_start_failed", "worker_protocol_error", *RESULT_ERROR_CODES.values(),
-}
-STAGES = OBSERVATION_STAGES | {"unknown", "prepare", "upload", "stream", "process"}
 _FD_ENV = "CGIMG_DIAGNOSTIC_FD"
 _STAGE_BYTES = 16
-_MAX_FAULT = 4096
+_MAX_FAULT = 12288
 _RETRY_OFFSET = _STAGE_BYTES + 2 * _MAX_FAULT
 _TIMING_OFFSET = _RETRY_OFFSET + 512
 _TIMING_BYTES = 2048
-_TIMING_PHASES = {"formatter", "validate", "upscale_wait", "upscale", "encode", "worker_io", "result_recovery"}
-_PUBLIC_IMAGE_ERRORS = {"http_error", "invalid_request", "image_upload_too_large",
-                        "upload_storage_unavailable", "upstream_not_configured", "server_busy",
-                        "image_auth_unavailable", "image_generation_failed", "upscale_failed",
-                        *RESULT_ERROR_CODES.values()}
+_POLL_OFFSET = _TIMING_OFFSET + _TIMING_BYTES
+_POLL_BYTES = 8192
 _log = logging.getLogger(__name__)
 _timing_log = logging.getLogger("uvicorn.error")
 
 
+def _observed_at():
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+def _retain_attempt(work, entry):
+    if isinstance(entry, dict):
+        row = {**entry, "attempt_id": getattr(work, "attempt_id", None)}
+        lease = getattr(work, "image_lease", None)
+        outcome = getattr(work, "image_outcome", None)
+        if lease == "quota_rejected":
+            # A confirmed quota 429 is an explicit rejection of a submitted request.
+            row["rejected_at_submission"] = True
+        elif lease == "auth_rejected" or (lease == "released" and outcome in ("quota_zero", "quota_stale")):
+            row["pre_submission_rejected"] = True
+        retain_image_event(row)
+
+
 def _retain_parent_failure(work):
     if entry := getattr(work, "image_failure_event", None):
-        retain_image_event(entry)
+        _retain_attempt(work, entry)
         work.image_failure_event = None
 
 
@@ -51,6 +59,7 @@ def channel(work):
     if work.purpose != "generate":
         yield {}
         return
+    work.attempt_id = uuid4().hex
     # Anonymous and private to the attempt. SIGKILL leaves the last checkpoint
     # readable by the parent without one credential-store rewrite per phase.
     try:
@@ -76,10 +85,12 @@ def channel(work):
             if len(early) == 2:
                 _log.warning("%s", early[0].decode("ascii", "replace"))
                 with suppress(ValueError):
-                    retain_image_event(json.loads(early[0]))
+                    _retain_attempt(work, json.loads(early[0]))
             retry = _read(fd, 512, _RETRY_OFFSET).split(b"\n", 1)
             if len(retry) == 2:
                 _timing_log.info("%s", retry[0].decode("ascii", "replace"))
+                with suppress(ValueError):
+                    _retain_attempt(work, json.loads(retry[0]))
             _retain_parent_failure(work)
             _log_timing(work, fd)
             work.diagnostic_fd = None
@@ -105,10 +116,31 @@ def _write(fd, data, offset):
         os.pwrite(fd, data, offset)
 
 
+def _write_fault(fd, entry, offset):
+    # Never let optional details overwrite the adjacent settlement or retry slot.
+    record = entry.copy()
+    for field in ("frames", "poll", "upstream", None):
+        data = json.dumps(record, separators=(",", ":")).encode("ascii") + b"\n"
+        if len(data) <= _MAX_FAULT:
+            _write(fd, data, offset)
+            return
+        record.pop(field, None)
+
+
+def checkpoint_poll(work):
+    """Keep the latest safe snapshot even if the worker exits without capture()."""
+    fd = getattr(work, "diagnostic_fd", None)
+    if fd is not None:
+        poll = safe_poll(getattr(work, "poll_evidence", None))
+        data = json.dumps(poll, separators=(",", ":")).encode("ascii") + b"\n"
+        if len(data) <= _POLL_BYTES:
+            _write(fd, data, _POLL_OFFSET)
+
+
 def poll_retry(work, code, status):
     if code not in CODES:
         return
-    entry = {"event": "image_poll_retry", "stage": "poll", "code": code}
+    entry = {"event": "image_poll_retry", "stage": "poll", "code": code, "observed_at": _observed_at()}
     if type(status) is int:
         entry["http_status"] = status
     if correlation := request_id(getattr(work, "sub2api_request_id", None)):
@@ -119,6 +151,7 @@ def poll_retry(work, code, status):
         _write(fd, message.encode("ascii") + b"\n", _RETRY_OFFSET)
     else:
         _log.info("%s", message)
+        _retain_attempt(work, entry)
 
 
 def timing(work, phase, seconds):
@@ -149,10 +182,10 @@ def _log_timing(work, fd):
     if outcome is None or not hasattr(work, "image_route"):
         return
     with suppress(ValueError, UnicodeError):
-        durations = json.loads(_read(fd, _TIMING_BYTES, _TIMING_OFFSET).strip() or b"{}")
+        durations = json.loads(_read(fd, _TIMING_BYTES, _TIMING_OFFSET).strip(b" \x00") or b"{}")
         if not isinstance(durations, dict):
             return
-        phases = _TIMING_PHASES | {"stage_" + stage for stage in STAGES}
+        phases = TIMING_PHASES | {"stage_" + stage for stage in STAGES}
         entry = {"event": "image_worker_timing", "outcome": outcome,
                  "route": work.image_route, "output_format": work.image_format,
                  "lease": getattr(work, "image_lease", None),
@@ -166,7 +199,7 @@ def _log_timing(work, fd):
         if sizes := getattr(work, "image_ipc_bytes", None):
             entry["ipc_bytes"] = sizes
         _timing_log.info("%s", json.dumps(entry, separators=(",", ":")))
-        retain_image_event(entry)
+        _retain_attempt(work, entry)
 
 
 def edit_upload_timing(correlation, started, reference_count, bytes_read):
@@ -177,18 +210,25 @@ def edit_upload_timing(correlation, started, reference_count, bytes_read):
     if correlation := request_id(correlation):
         entry["sub2api_request_id"] = correlation
     _timing_log.info("%s", json.dumps(entry, separators=(",", ":")))
+    retain_image_event(entry)
 
 
-def image_request_result(route, requested, images, status, transport, code, elapsed, correlation):
+def image_request_result(route, requested, images, status, transport, code, elapsed, correlation, *,
+                         stage=None, param=None):
     if status >= 400:
         outcome = "failed"
-        code = code if isinstance(code, str) and code in _PUBLIC_IMAGE_ERRORS else "http_error"
+        code = code if isinstance(code, str) and code in PUBLIC_IMAGE_ERRORS else "http_error"
     else:
         outcome = "complete" if images == requested else "partial"
     entry = {"event": "image_request_result", "route": route, "requested_images": requested,
              "response_images": images, "outcome": outcome, "http_status": status,
              "error_code": code, "transport": transport, "duration_ms": round(elapsed * 1000, 2)}
-    if correlation:
+    if status >= 400 and stage in ("edit_upload", "dispatch", "response", "validate"):
+        if code != "server_busy":  # Capacity diagnostics supply the precise admission reason.
+            entry["request_stage"] = stage
+        if param:
+            entry["error_param"] = param
+    if correlation := request_id(correlation):
         entry["sub2api_request_id"] = correlation
     _timing_log.info("%s", json.dumps(entry, separators=(",", ":")))
     retain_image_event(entry)
@@ -218,16 +258,20 @@ def enter(work, stage):
         _write(fd, stage.encode("ascii").ljust(_STAGE_BYTES), 0)
 
 
+def _read_record(fd, size, offset):
+    raw = _read(fd, size, offset).partition(b"\n")[0]
+    try:
+        value = json.loads(raw) if raw else {}
+        return value if isinstance(value, dict) else {}
+    except (UnicodeError, ValueError, RecursionError):
+        return {}
+
+
 def _fault(work):
     fd = getattr(work, "diagnostic_fd", None)
     if fd is None:
         return getattr(work, "diagnostic_fault", {})
-    raw = _read(fd, _MAX_FAULT, _STAGE_BYTES).partition(b"\n")[0]
-    try:
-        value = json.loads(raw) if raw else {}
-        return value if isinstance(value, dict) else {}
-    except (UnicodeError, ValueError):
-        return {}
+    return _read_record(fd, _MAX_FAULT, _STAGE_BYTES)
 
 
 def result_error(work):
@@ -251,8 +295,11 @@ def capture(work, exc, *, stage=None, code=None, status=None, terminal_reason=No
     if getattr(work, "purpose", None) != "generate" or _fault(work):
         return
     stage = stage if stage in STAGES else current_stage(work)
-    record = {"stage": stage, "code": code if code in CODES else "worker_failed"}
-    if upstream := getattr(work, "upstream_evidence", None):
+    if (started := getattr(work, "diagnostic_stage_started", None)) is not None:
+        timing(work, "stage_" + work.diagnostic_stage, time.monotonic() - started)
+        work.diagnostic_stage_started = None
+    record = {"stage": stage, "code": code if code in CODES else "worker_failed", "observed_at": _observed_at()}
+    if upstream := safe_stream(getattr(work, "upstream_evidence", None)):
         record["upstream"] = upstream
     if terminal_reason is not None:
         record["terminal_reason"] = terminal_reason
@@ -286,7 +333,7 @@ def capture(work, exc, *, stage=None, code=None, status=None, terminal_reason=No
     if fd is None:
         work.diagnostic_fault = record
     else:
-        _write(fd, json.dumps(record).encode("ascii") + b"\n", _STAGE_BYTES)
+        _write_fault(fd, record, _STAGE_BYTES)
 
 
 def valid(value):
@@ -321,14 +368,22 @@ def failure(lease, code, work=None, exit_code=None):
         entry["exit_code"] = exit_code
     if status is not None:
         entry["http_status"] = status
-    for key in ("exception", "cause", "frames", "terminal_reason", "upstream"):
+    for key in ("exception", "cause", "frames", "terminal_reason", "observed_at"):
         if key in fault:
             entry[key] = fault[key]
-    message = json.dumps(entry, separators=(",", ":"))
+    if upstream := safe_stream(fault.get("upstream")):
+        entry["upstream"] = upstream
+    poll = safe_poll(getattr(work, "poll_evidence", None))
+    fd = getattr(work, "diagnostic_fd", None)
+    if not poll and fd is not None:
+        poll = safe_poll(_read_record(fd, _POLL_BYTES, _POLL_OFFSET))
+    if poll:
+        entry["poll"] = poll
+    entry["attribution"] = attribution(entry)
     if getattr(work, "diagnostic_child", False):
-        _write(work.diagnostic_fd, message.encode("ascii") + b"\n", _STAGE_BYTES + _MAX_FAULT)
+        _write_fault(work.diagnostic_fd, entry, _STAGE_BYTES + _MAX_FAULT)
     else:
-        _log.warning("%s", message)
+        _log.warning("%s", json.dumps(entry, separators=(",", ":")))
         # The parent can settle while holding the account store lock. Write
         # to the rotating log only when its diagnostic channel closes.
         if getattr(work, "purpose", None) == "generate":

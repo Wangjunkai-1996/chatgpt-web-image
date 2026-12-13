@@ -56,6 +56,15 @@ def _image_tool(message):
             or (isinstance(metadata, dict) and metadata.get("async_task_type") == "image_gen"))
 
 
+def explicit_policy_block(envelope):
+    if not isinstance(envelope, dict):
+        return False
+    moderation = envelope.get("moderation_response")
+    error = envelope.get("error")
+    return ((isinstance(moderation, dict) and moderation.get("blocked") is True)
+            or (isinstance(error, dict) and "content_policy_violation" in (error.get("code"), error.get("type"))))
+
+
 def poll_policy_error(document, *, exact_turn=False):
     failed = False
     types = (None, "text", "multimodal_text") if exact_turn else (None, "text")
@@ -71,10 +80,8 @@ def poll_policy_error(document, *, exact_turn=False):
         for envelope in (message, metadata):
             if not isinstance(envelope, dict):
                 continue
-            moderation = envelope.get("moderation_response")
             error = envelope.get("error")
-            if ((isinstance(moderation, dict) and moderation.get("blocked") is True)
-                    or (isinstance(error, dict) and "content_policy_violation" in (error.get("code"), error.get("type")))):
+            if explicit_policy_block(envelope):
                 return "Image request blocked by upstream moderation."
             if image_tool and status != "in_progress" and (error or envelope.get("is_error") is True):
                 failed = True
