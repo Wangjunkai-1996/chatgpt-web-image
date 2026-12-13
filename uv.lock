@@ -128,6 +128,7 @@ dependencies = [
     { name = "python-multipart" },
     { name = "python-pptx" },
     { name = "tiktoken" },
+    { name = "uvicorn", marker = "sys_platform != 'emscripten'" },
 ]
 
 [package.dev-dependencies]
@@ -148,6 +149,7 @@ requires-dist = [
     { name = "python-multipart", specifier = ">=0.0.32" },
     { name = "python-pptx", specifier = ">=1.0.0" },
     { name = "tiktoken", specifier = ">=0.7.0" },
+    { name = "uvicorn", marker = "sys_platform != 'emscripten'", specifier = ">=0.49.0" },
 ]
 
 [package.metadata.requires-dev]
