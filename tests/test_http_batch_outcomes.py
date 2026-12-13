@@ -57,6 +57,8 @@ def controlled_futures(monkeypatch, dispatcher, reverse, submit_error=None):
     (["red", "blue", "green", "empty"], 2, ["red", "blue", "green"], ["blue", "red", "green"],
      "worker_failed", None),
     (["red", "failure"], 1, ["red"], ["red"], "worker_failed", None),
+    (["red", "submit_failed"], 2, ["red"], ["red"], "submit_failed", None),
+    (["rejected", "blue"], 1, ["blue"], ["blue"], None, None),
     (["empty"], 1, [], [], "worker_failed", GENERIC),
     (["upscale"], 1, [], [], "upscale_failed", UPSCALE),
     (["upscale", "failure"], 2, [], [], MIXED, GENERIC),
@@ -67,6 +69,7 @@ def controlled_futures(monkeypatch, dispatcher, reverse, submit_error=None):
     (["upscale", "deadline"], 2, [], [], MIXED, UPSCALE),
     (["upscale", "deadline", "red"], 3, ["red"], ["red"], MIXED, None),
     (["deadline"], 1, [], [], "request_deadline", DEADLINE),
+    (["deadline", "image_result_missing"], 2, [], [], MIXED, DEADLINE),
     (["deadline", "red"], 2, ["red"], ["red"], "request_deadline", None),
     (["result_poll_timeout"], 1, [], [], "result_poll_timeout", POLL),
     (["result_poll_timeout", "red"], 2, ["red"], ["red"], "result_poll_timeout", None),
@@ -85,15 +88,18 @@ def test_batch_outcome(api, make_dispatcher, monkeypatch, caplog, route, stream,
         finished.append((int(identifier), request.n))
         if job == "empty":
             return []
+        if job == "rejected":
+            raise dispatch.PreSubmissionRejection("lease_conflict")
         if job in failures:
             raise failures[job]
         if job in ("red", "blue", "green"):
             return [image(job, request.stream)]
         raise dispatch.ImageResultError(job)
 
-    count = len(jobs)
-    dispatcher = make_dispatcher(accounts(count), run, batch_concurrency=width)
-    queued = controlled_futures(monkeypatch, dispatcher, reverse)
+    count = len(jobs) - jobs.count("rejected")
+    dispatcher = make_dispatcher(accounts(len(jobs)), run, batch_concurrency=width)
+    submit_error = RuntimeError("private submit error") if "submit_failed" in jobs else None
+    queued = controlled_futures(monkeypatch, dispatcher, reverse, submit_error)
 
     def record(request):
         try:
@@ -111,8 +117,8 @@ def test_batch_outcome(api, make_dispatcher, monkeypatch, caplog, route, stream,
         response = post(client, n=count, stream=stream)
 
     expected = [image(color, stream) for color in (backward if reverse else forward)]
-    assert len(queued) == count
-    assert sorted(finished) == [(i, 1) for i in range(count)]
+    assert len(queued) == len(jobs)
+    assert sorted(finished) == [(i, 1) for i, job in enumerate(jobs) if job != "submit_failed"]
     assert dispatcher.active_count == dispatcher.activity()["active_image_requests"] == 0
     actual, = observed
     if error:
@@ -135,10 +141,13 @@ def test_batch_outcome(api, make_dispatcher, monkeypatch, caplog, route, stream,
             event = "image_edit.completed" if route == "edit" else "image_generation.completed"
             assert_completed(response, event, expected)
         else:
-            assert response.status_code == 200 and type(response.json()["created"]) is int
-            assert response.json()["data"] == expected
+            body = response.json()
+            assert response.status_code == 200 and type(body["created"]) is int
+            assert body == {"created": body["created"], "data": expected}
 
-    assert admission(caplog).get("stop_reason") == stop
+    summary = admission(caplog)
+    assert ("stop_reason" in summary) == (stop is not None)
+    assert summary.get("stop_reason") == stop
     event, = results(caplog)
     assert event["route"] == route
     assert (event["requested_images"], event["response_images"]) == (count, len(expected))
