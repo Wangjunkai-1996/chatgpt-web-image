@@ -19,6 +19,7 @@ _POLL = {
 }
 _FINDINGS = {
     "worker_limit": ("图服执行槽已满", "对照占用数、上限和等位耗时。"),
+    "pool_lock_busy": ("调度存储锁繁忙", "核对文件锁等待耗时和同期拒绝数。"),
     "no_eligible_accounts": ("调度时没有可用账号", "检查 excluded_rows 中的占用、额度和冷却计数。"),
     "no_accounts_configured": ("账号池未配置可用记录", "核对图服的账号池配置。"),
     "edit_upload_busy": ("参考图校验槽已占用", "检查并发上传数和校验耗时。"),

@@ -25,6 +25,10 @@ class StoreUnavailable(RuntimeError):
     """The canonical HTTP account file could not be used safely."""
 
 
+class PoolLockBusy(Exception):
+    """Only raised when a nonblocking dispatch lock attempt would wait."""
+
+
 def _path():
     directory = os.environ.get("CGIMG_HTTP_ACCOUNT_DIR")
     return Path(directory) / "auth.json" if directory else store._auth_path()
@@ -40,13 +44,18 @@ def _unique_object(pairs):
 
 
 @contextmanager
-def _locked():
+def _locked(*, blocking=True):
     path = _path().with_suffix(".lock")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     with os.fdopen(fd, "a") as handle:
         started = time.monotonic_ns()
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if blocking:
+                raise
+            raise PoolLockBusy from None
         try:
             yield (time.monotonic_ns() - started) / 1_000_000
         finally:
@@ -108,13 +117,13 @@ class DispatchPool:
     lock_wait_ms: float
 
 
-def load_dispatch_pool(*, assign_ids=True):
+def load_dispatch_pool(*, assign_ids=True, blocking=True):
     """Read configured and eligible accounts from the same local snapshot."""
     from cgimg.http_image_cooldown import BLOCK_REASON, managed_trial_aliases
     from cgimg.http_managed_usage import quota_block_reason
 
     # The read-only probe can use the atomic file snapshot without touching the lock file.
-    with (_locked() if assign_ids else nullcontext(0.0)) as lock_wait_ms:
+    with (_locked(blocking=blocking) if assign_ids else nullcontext(0.0)) as lock_wait_ms:
         accounts = _read_all(migrate=False)
         now = time.time()
         trial_aliases = managed_trial_aliases(accounts)

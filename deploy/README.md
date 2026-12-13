@@ -324,6 +324,9 @@ AI 超分使用独立的跨进程处理槽，显式与自动超分共用限额�
 不会探测上游。该接口也提供本进程的调度计数，其中 `active_image_requests` 包含正在等待
 首次或后续派发的请求，`active_images` 统计已占用的执行槽。排空前先停发新流量，确认
 `active_image_requests` 降到 0。账号为空时 503 属于待配置状态。不要循环探测上游账号。
+容器停止后还要确认日志包含 `Application shutdown complete` 和 `Finished server process`，
+且没有 `image_worker_shutdown_incomplete`。该告警表示本进程内仍有子进程或待收尾任务，
+此时停止发布并按保留的精确镜像 ID 回退。仅看就绪探针或请求计数不足以判断旧进程已完整退出。
 
 ```sh
 sudo docker compose ps

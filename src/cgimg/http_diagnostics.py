@@ -72,28 +72,36 @@ def channel(work):
         finally:
             _retain_parent_failure(work)
         return
-    with temporary as file:
-        fd = file.fileno()
-        work.diagnostic_fd = fd
+    fd = temporary.fileno()
+    work.diagnostic_fd = fd
+    try:
+        yield {"env": {**os.environ, _FD_ENV: str(fd),
+                       REQUEST_ID_ENV: getattr(work, "sub2api_request_id", None) or ""}, "pass_fds": (fd,)}
+    finally:
+        # Diagnostic I/O must never replace a result, a worker fault or a pending exit.
+        work.diagnostic_fd = None
         try:
-            yield {"env": {**os.environ, _FD_ENV: str(fd),
-                           REQUEST_ID_ENV: getattr(work, "sub2api_request_id", None) or ""}, "pass_fds": (fd,)}
-        finally:
-            # Terminal account evidence can settle inside the child, whose
-            # stderr is discarded. Forward its one sanitized event to the log.
-            early = _read(fd, _MAX_FAULT, _STAGE_BYTES + _MAX_FAULT).split(b"\n", 1)
-            if len(early) == 2:
-                _log.warning("%s", early[0].decode("ascii", "replace"))
-                with suppress(ValueError):
-                    _retain_attempt(work, json.loads(early[0]))
-            retry = _read(fd, 512, _RETRY_OFFSET).split(b"\n", 1)
-            if len(retry) == 2:
-                _timing_log.info("%s", retry[0].decode("ascii", "replace"))
-                with suppress(ValueError):
-                    _retain_attempt(work, json.loads(retry[0]))
-            _retain_parent_failure(work)
-            _log_timing(work, fd)
-            work.diagnostic_fd = None
+            with temporary:
+                _flush_channel(work, fd)
+        except Exception:
+            _log.warning("image_worker_diagnostic_cleanup_failed")
+
+
+def _flush_channel(work, fd):
+    # Terminal account evidence can settle inside the child, whose
+    # stderr is discarded. Forward its one sanitized event to the log.
+    early = _read(fd, _MAX_FAULT, _STAGE_BYTES + _MAX_FAULT).split(b"\n", 1)
+    if len(early) == 2:
+        _log.warning("%s", early[0].decode("ascii", "replace"))
+        with suppress(ValueError):
+            _retain_attempt(work, json.loads(early[0]))
+    retry = _read(fd, 512, _RETRY_OFFSET).split(b"\n", 1)
+    if len(retry) == 2:
+        _timing_log.info("%s", retry[0].decode("ascii", "replace"))
+        with suppress(ValueError):
+            _retain_attempt(work, json.loads(retry[0]))
+    _retain_parent_failure(work)
+    _log_timing(work, fd)
 
 
 def attach(work):

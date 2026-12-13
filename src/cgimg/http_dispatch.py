@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from functools import partial
 from hashlib import sha256
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -15,21 +16,25 @@ import threading
 import time
 from types import SimpleNamespace
 
-from cgimg.http_accounts import account_aliases, cooldown_account, load_dispatch_pool
+from cgimg.http_accounts import PoolLockBusy, account_aliases, cooldown_account, load_dispatch_pool
 from cgimg.http_capacity import (AuthenticationUnavailable, CapacityError, NoAccountsConfigured,
                                  PreSubmissionRejection, RequestDeadlineExceeded,
                                  candidate_exclusion, log_admission, positive_quota_hint)
 from cgimg.http_capacity_evidence import safe_capacity
 from cgimg.http_image_trace import ImageResultError, RESULT_ERROR_CODES, WORKER_DEADLINE_ENV, request_id
 from cgimg.http_leases import LeaseBusy, busy_aliases, claim_account, release_account
+from cgimg.http_worker_cleanup import (
+    Child, PendingExit, cancel_managed, drain_pending, process_lock as _process_lock,
+    processes as _processes, stop_child, unregister,
+)
 from cgimg import http_diagnostics as diag, http_managed, http_managed_usage, http_upscale_slots
 from cgimg.super_resolution import SuperResolutionError, inference_threads
 
-_processes = {}
-_process_lock = threading.Lock()
 _QUOTA_REJECTIONS = {"quota_zero", "quota_stale"}
 _CONFIRMED_QUOTA_REJECTIONS = {"quota_zero", "quota_exhausted"}
 _MAX_RESELECTION_ROUNDS = 3
+_LOCK_WAIT_SECS = 0.1
+_LOCK_RECHECK_SECS = 0.01
 _BUSY_ALTERNATIVES = {"active_worker", "alias_conflict", "generation_lease", "other_lease",
                       "maintenance_lease", "pending_generation_lease", "retained_generation_lease"}
 
@@ -51,7 +56,7 @@ def _reservation_stop_reason(exc):
         return "no_accounts_configured"
     if isinstance(exc, CapacityError):
         reason = exc.snapshot.get("reason")
-        if reason in ("worker_limit", "no_eligible_accounts"):
+        if reason in ("worker_limit", "no_eligible_accounts", "pool_lock_busy"):
             return reason
     return "reservation_failed"
 
@@ -65,20 +70,41 @@ def remaining_time(payload):
     return remaining
 
 
-def cancel_managed(account_id, lease_id):
-    with _process_lock:
-        process = _processes.get((account_id, lease_id))
-        if process is not None and process.poll() is None:
-            try:
-                process.terminate()
-            except ProcessLookupError:
-                pass
-
-
 def run_managed(work, payload=None, timeout=240):
-    with diag.channel(work) as channel_args:
-        with diag.measure(work, "worker"):
-            return _run_managed(work, payload, timeout, channel_args)
+    pending = None
+    try:
+        with diag.channel(work) as channel_args, diag.measure(work, "worker"):
+            try:
+                return _run_managed(work, payload, timeout, channel_args)
+            except PendingExit as exc:
+                # Save ownership before either diagnostic context can fail on exit.
+                pending = exc
+    except Exception:
+        if pending is None:
+            raise
+        logging.getLogger(__name__).warning("image_worker_diagnostic_cleanup_failed")
+    work.diagnostic_fd = None
+    pending.start()
+    raise pending
+
+
+def _finish_managed(work, failure, exit_code):
+    if work.purpose == "generate":
+        work.image_outcome = failure or "success"
+        try:
+            settlement = {"require_unsubmitted": True} if failure in _QUOTA_REJECTIONS else {}
+            work.image_lease = http_managed_usage.finish(work, failure, exit_code=exit_code, **settlement)
+        except Exception:
+            work.image_outcome = "settlement_failed"
+            raise
+        if failure in _QUOTA_REJECTIONS and work.image_lease == "released":
+            raise PreSubmissionRejection(failure) from None
+        if work.image_lease == "auth_rejected":
+            raise PreSubmissionRejection("auth_invalid") from None
+        if work.image_lease == "quota_rejected":
+            raise PreSubmissionRejection("quota_exhausted") from None
+    elif failure not in {"worker_timeout", "worker_interrupted"} and (exit_code is None or exit_code >= 0):
+        http_managed.release(work)
 
 
 def _run_managed(work, payload, timeout, channel_args):
@@ -92,32 +118,43 @@ def _run_managed(work, payload, timeout, channel_args):
         channel_args = {**channel_args, "env": env}
     failure = "worker_start_failed"
     exit_code = None
+    key = work.account_id, work.lease_id
+    child = None
     try:
+        stdin = payload.model_dump_json(ensure_ascii=True) if payload else ""
         # Registration and cancellation are ordered. Check after registration so a
         # pause racing with process creation still stops the just-started worker.
         with _process_lock:
             if deadline is not None and time.monotonic() >= deadline:
                 raise RequestDeadlineExceeded("Image request deadline exceeded before worker start")
+            if getattr(work, "stop_event", None) and work.stop_event.is_set():
+                raise RuntimeError("Maintenance stopped before worker start")
             process = subprocess.Popen(args, stdin=subprocess.PIPE, text=True,
                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **channel_args)
-            _processes[(work.account_id, work.lease_id)] = process
+            child = _processes[key] = Child(process)
         failure = "worker_failed"
-        if not http_managed.can_finish(work):
-            process.terminate()
+        allowed = http_managed.can_finish(work)
         try:
-            stdin = payload.model_dump_json(ensure_ascii=True) if payload else ""
-            remaining = timeout if deadline is None else max(0.0, deadline - time.monotonic())
+            with _process_lock:
+                remaining = timeout if deadline is None else deadline - time.monotonic()
+                if not allowed or child.cancelled:
+                    failure = "worker_interrupted"
+                    raise RuntimeError("Managed worker cancelled before communication")
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(args, timeout)
+                # From this point, cancellation treats input as possibly sent.
             stdout, _ = process.communicate(stdin, timeout=remaining)
             if deadline is not None:
                 work.image_ipc_bytes = {"request": len(stdin), "response": len(stdout)}
         except subprocess.TimeoutExpired as exc:
             failure = "worker_timeout"
-            process.kill()
-            process.communicate()
-            exit_code = process.returncode
             diag.capture(work, exc, code=failure)
             raise RuntimeError("Managed worker deadline exceeded") from None
         exit_code = process.returncode
+        child.exited.set()
+        if child.cancelled:
+            failure = "worker_interrupted"
+            raise RuntimeError("Managed worker cancelled")
         if exit_code:
             if exit_code < 0:
                 failure = "worker_interrupted"
@@ -154,24 +191,20 @@ def _run_managed(work, payload, timeout, channel_args):
             diag.capture(work, exc, code=failure)
         raise
     finally:
-        with _process_lock:
-            _processes.pop((work.account_id, work.lease_id), None)
-        if work.purpose == "generate":
-            work.image_outcome = failure or "success"
-            try:
-                settlement = {"require_unsubmitted": True} if failure in _QUOTA_REJECTIONS else {}
-                work.image_lease = http_managed_usage.finish(work, failure, exit_code=exit_code, **settlement)
-            except Exception:
-                work.image_outcome = "settlement_failed"
-                raise
-            if failure in _QUOTA_REJECTIONS and work.image_lease == "released":
-                raise PreSubmissionRejection(failure) from None
-            if work.image_lease == "auth_rejected":
-                raise PreSubmissionRejection("auth_invalid") from None
-            if work.image_lease == "quota_rejected":
-                raise PreSubmissionRejection("quota_exhausted") from None
-        elif failure not in {"worker_timeout", "worker_interrupted"}:
-            http_managed.release(work)
+        if child is not None:
+            if exit_code is None:
+                if not stop_child(process, force=failure == "worker_timeout"):
+                    work.image_outcome = failure
+                    raise PendingExit(key, child, partial(_finish_managed, work, failure))
+                exit_code = process.returncode
+            with _process_lock:
+                child.exited.set()
+                child.finalizing = True
+        try:
+            _finish_managed(work, failure, exit_code)
+        finally:
+            if child is not None:
+                unregister(key, child)
 
 
 def run_image(account_id, payload):
@@ -271,6 +304,7 @@ class Dispatcher:
         self.admission_wait_secs = admission_wait_secs
         self.admission_waiters = min(max_concurrency, 8) if admission_wait_secs else 0
         self._waiting_for_admission = 0
+        self._storage_waiters = 0
         self._active_requests = 0
         self._run = run_image
         self._load = load_accounts
@@ -292,7 +326,7 @@ class Dispatcher:
                 "waiting_image_requests": self._waiting_for_admission,
             }
 
-    def _reserve(self, count, rejected_aliases, timings):
+    def _reserve(self, count, rejected_aliases, timings, check_deadline=None):
         with self._lock:
             slots = min(count, self.max_concurrency - len(self._active))
             if slots <= 0:
@@ -300,12 +334,14 @@ class Dispatcher:
                                     active_workers=len(self._active), max_workers=self.max_concurrency)
             counts = {}
             if self._load is None:
-                pool = load_dispatch_pool()
+                pool = load_dispatch_pool(blocking=False)
                 timings["pool_lock_wait_ms"] += pool.lock_wait_ms
+                if check_deadline:
+                    check_deadline()
                 if not pool.configured:
                     raise NoAccountsConfigured()
                 counts["configured_rows"] = pool.configured
-                counts["pool_lock_wait_ms"] = round(pool.lock_wait_ms, 3)
+                counts["pool_lock_wait_ms"] = round(timings["pool_lock_wait_ms"], 3)
                 rows, candidates, excluded = pool.rows, pool.candidates, pool.excluded
             else:
                 rows = candidates = self._load()
@@ -328,6 +364,8 @@ class Dispatcher:
                 used.update(aliases)
                 if len(chosen) == slots:
                     break
+            if check_deadline:
+                check_deadline()
             if not chosen:
                 raise CapacityError("No idle account with available quota hints.", reason="no_eligible_accounts",
                                     sampled_at=now, active_workers=len(self._active), max_workers=self.max_concurrency,
@@ -340,55 +378,95 @@ class Dispatcher:
                 self._active[reservation.identifier] = reservation
             return chosen
 
-    def _reserve_continuation(self, count, rejected_aliases, payload, timings, wait_phase, *, admission_wait=None):
-        admission_deadline = None if admission_wait is None else time.monotonic() + admission_wait
+    def _wait_for_storage(self, started, timings, check_deadline):
+        # Count the failed lock attempt and the actual sleep against one request budget.
+        storage_deadline = started + (_LOCK_WAIT_SECS - timings["pool_lock_wait_ms"] / 1000)
+        try:
+            remaining = check_deadline(storage_deadline)
+            if (self._storage_waiters >= min(self.max_concurrency, 4)
+                    or self._active_requests > self.max_concurrency + self.admission_waiters + 4):
+                raise CapacityError("Dispatch storage busy.", reason="pool_lock_busy") from None
+            self._storage_waiters += 1
+            try:
+                # Other processes cannot notify this condition when they unlock.
+                self._lock.wait(min(remaining, _LOCK_RECHECK_SECS))
+            finally:
+                self._storage_waiters -= 1
+            check_deadline(storage_deadline)
+        finally:
+            timings["pool_lock_wait_ms"] += (time.monotonic() - started) * 1000
+
+    def _reserve_with_wait(self, count, rejected_aliases, payload, timings, wait_phase, continuation):
+        deadline = payload._deadline
+        capacity_error = None
+
+        def check_deadline(storage_deadline=float("inf")):
+            # Reacquiring the condition can carry us past more than one limit.
+            now = time.monotonic()
+            if storage_deadline < deadline and now >= storage_deadline:
+                raise CapacityError("Dispatch storage busy.", reason="pool_lock_busy") from None
+            if now >= deadline:
+                if deadline < payload._deadline:
+                    raise capacity_error
+                raise RequestDeadlineExceeded("Image request deadline exceeded")
+            return min(deadline, storage_deadline) - now
+
         with self._lock:
-            while True:
-                remaining_time(payload)
-                try:
-                    return self._reserve(count, rejected_aliases, timings)
-                except CapacityError as exc:
-                    blocked_accounts = _BUSY_ALTERNATIVES & exc.snapshot.get("excluded_rows", {}).keys()
-                    busy_workers = exc.snapshot["reason"] == "worker_limit"
-                    remaining = remaining_time(payload)
-                    if admission_deadline is not None:
-                        remaining = min(remaining, admission_deadline - time.monotonic())
-                        if remaining <= 0 or not (busy_workers or blocked_accounts):
-                            raise
-                        # Account maintenance may release a lease without a local worker notification.
-                        if blocked_accounts:
-                            remaining = min(remaining, 1)
-                    elif not self._active or not (busy_workers or blocked_accounts):
-                        raise
+            try:
+                while True:
+                    check_deadline()
                     started = time.monotonic()
                     try:
-                        self._lock.wait(remaining)
-                    finally:
-                        timings[wait_phase] += (time.monotonic() - started) * 1000
-
-    def _reserve_initial(self, count, rejected_aliases, payload, timings, wait_phase):
-        with self._lock:
-            try:
-                return self._reserve(count, rejected_aliases, timings)
-            except CapacityError:
-                if self._waiting_for_admission >= self.admission_waiters:
-                    raise
-                self._waiting_for_admission += 1
-            try:
-                return self._reserve_continuation(count, rejected_aliases, payload, timings, wait_phase,
-                                                  admission_wait=self.admission_wait_secs)
+                        return self._reserve(count, rejected_aliases, timings, check_deadline)
+                    except PoolLockBusy:
+                        self._wait_for_storage(started, timings, check_deadline)
+                    except CapacityError as exc:
+                        if exc is capacity_error:
+                            raise
+                        blocked = _BUSY_ALTERNATIVES & exc.snapshot.get("excluded_rows", {}).keys()
+                        if exc.snapshot["reason"] != "worker_limit" and not blocked:
+                            raise
+                        if continuation:
+                            if not self._active:
+                                raise
+                        else:
+                            if capacity_error is None:
+                                if self._waiting_for_admission >= self.admission_waiters:
+                                    raise
+                                self._waiting_for_admission += 1
+                                deadline = min(deadline, time.monotonic() + self.admission_wait_secs)
+                            capacity_error = exc
+                        remaining = check_deadline()
+                        if blocked and not continuation:
+                            remaining = min(remaining, 1)
+                        started = time.monotonic()
+                        try:
+                            self._lock.wait(remaining)
+                        finally:
+                            timings[wait_phase] += (time.monotonic() - started) * 1000
             finally:
-                self._waiting_for_admission -= 1
+                if capacity_error is not None:
+                    self._waiting_for_admission -= 1
 
     def _execute(self, reservation, payload):
         with self._lock:
             if (self._active.get(reservation.identifier) is not reservation or not reservation.approved):
                 return []
+        deferred = False
         try:
             remaining_time(payload)
             return self._run(reservation.identifier, payload)
+        except PendingExit as pending:
+            deferred = True
+            pending.done.add_done_callback(lambda _: self._release(reservation))
+            raise
         finally:
-            with self._lock:
+            if not deferred:
+                self._release(reservation)
+
+    def _release(self, reservation):
+        with self._lock:
+            if self._active.get(reservation.identifier) is reservation:
                 self._active.pop(reservation.identifier)
                 self._lock.notify_all()
 
@@ -448,10 +526,9 @@ class Dispatcher:
                 wait_phase = "continuation_wait_ms" if continuing else "initial_wait_ms"
                 try:
                     remaining_time(payload)
-                    if self.batch_concurrency == 1 and continuing:
-                        reservations = self._reserve_continuation(limit, excluded_aliases, payload, timings, wait_phase)
-                    else:
-                        reservations = self._reserve_initial(limit, excluded_aliases, payload, timings, wait_phase)
+                    reservations = self._reserve_with_wait(
+                        limit, excluded_aliases, payload, timings, wait_phase,
+                        continuation=self.batch_concurrency == 1 and continuing)
                 except Exception as exc:
                     stop_reason = _reservation_stop_reason(exc)
                     if isinstance(exc, CapacityError):
@@ -565,3 +642,4 @@ class Dispatcher:
 
     def close(self):
         self._executor.shutdown(wait=True)
+        return drain_pending()

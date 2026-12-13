@@ -228,10 +228,10 @@ def test_final_reselection_rejection_preserves_existing_images(api, request, mon
     request.addfinalizer(dispatcher.close)
     reserve = dispatcher._reserve
 
-    def reserve_until_retry(count, excluded, timings):
+    def reserve_until_retry(count, excluded, timings, check_deadline):
         if excluded:
             raise failure
-        return reserve(count, excluded, timings)
+        return reserve(count, excluded, timings, check_deadline)
 
     monkeypatch.setattr(dispatcher, "_reserve", reserve_until_retry)
     app.state.generate = dispatcher.generate
