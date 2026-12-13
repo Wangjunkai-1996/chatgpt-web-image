@@ -5,10 +5,10 @@ on this repo. `CLAUDE.md` just points here. Read this before editing.
 
 ## What this is
 
-`chatgpt-web-image` (CLI `cgimg`, MCP server `cgimg-mcp`) generates images through the **ChatGPT
-web backend** (no API key - it drives a logged-in ChatGPT account over OAuth) and
-assembles them into full-bleed PowerPoint decks (plain, brand-aware, or
-reference-styled).
+`chatgpt-web-image` generates images through the **ChatGPT web backend**. The
+`cgimg` CLI and `cgimg-mcp` stdio server also assemble full-bleed PowerPoint decks.
+The private HTTP service exposes OpenAI-compatible Images v1 routes. See the
+[engineering entry points](#engineering-entry-points) for each surface.
 
 > Disclaimer: this reverse-engineers ChatGPT's web backend and violates OpenAI's
 > ToS. Use a throwaway/secondary account. Details in `README.md`.
@@ -65,10 +65,10 @@ and any existing PPTX remains unchanged.
 ## Quick start (dev)
 
 ```bash
-uv sync
-uv run cgimg login                              # then: cgimg login --callback "<url>"
-uv run pytest                                   # all tests must pass
-uv run cgimg gen "test" --aspect 4:3 --thinking max --no-enhance
+uv sync --frozen
+uv run --frozen --no-sync cgimg --help
+uv run --frozen --no-sync pytest -q tests/test_cli.py tests/test_server.py
+# For HTTP and vendor work, select the relevant checks below.
 ```
 
 ## Architecture & the vendoring model (READ before editing engine code)
@@ -78,7 +78,7 @@ Layout:
   `engine/` (`generate.py`, `enhance.py`, `image_thinking.py`, `ref_modes.py`, `upstream_model.py`), `ppt/`, `branding/`,
   `auth/`.
 - `src/cgimg/_vendor/` - chatgpt2api, vendored. Two classes of file:
-  - **VERBATIM** - byte-identical to upstream, auto-re-pulled. Everything except:
+  - **VERBATIM** files come from matching paths in the pinned upstream tree.
   - **LOCAL shims** - ours, never auto-overwritten: `services/account_service.py`
     (account-pool shim - delegates token selection/result/refresh to our
     `AccountPool` via the injected `set_pool_provider`; imports nothing from
@@ -95,9 +95,9 @@ Rules (important):
 - `VENDOR_REV` pins the synced upstream commit. Re-sync with
   `scripts/update-vendor.sh` (or `update-vendor.ps1`): it overwrites VERBATIM files,
   leaves shims untouched, warns if upstream changed a shimmed file, and re-pins SHA.
-- `tests/test_vendor_contract.py` fails if upstream starts calling an
-  `account_service` method our shim does not handle explicitly. Keep it green after
-  every vendor update.
+- Run the targeted vendor checks in [Offline development checks](#offline-development-checks)
+  after syncing. They cover imports and the explicit `account_service` contract.
+  See [NOTICE](NOTICE) for attribution and the LOCAL file list.
 
 ## Conventions
 - Python 3.12, `uv`. Files < 200 lines, kebab-case names, descriptive comments.
@@ -110,6 +110,30 @@ Rules (important):
   `generate.py`; never import `cgimg.*` from `_vendor/`.
 - Plain ASCII punctuation in generated text; **preserve Vietnamese diacritics**.
 - Don't commit `auth.json` or any secret.
+
+## Engineering entry points
+
+| Surface | Entry point and code path | Related tests |
+|---|---|---|
+| `cgimg` CLI | `cgimg.cli:main` for commands and exit codes. [cli.py](src/cgimg/cli.py#L111) | [CLI](tests/test_cli.py) |
+| `cgimg-mcp` stdio server | `cgimg.server:main` for tool schemas and deck results. [server.py](src/cgimg/server.py#L177) | [MCP](tests/test_server.py), [partial decks](tests/test_deck_partial.py) |
+| HTTP request and response | `cgimg.http_api:application` starts the service. `ImageRequest` and `ImageEditRequest` define inputs. The edit route validates multipart uploads and calls the shared generation handler. [Factory](src/cgimg/http_api.py#L306), [request models](src/cgimg/http_api.py#L37), [edit route](src/cgimg/http_api.py#L274), [uploads](src/cgimg/http_edits.py#L127), [SSE output](src/cgimg/http_image_stream.py#L16) | [HTTP API](tests/test_http_api.py), [edits](tests/test_http_edits.py), [upload deadline](tests/test_http_edit_deadline.py), [SSE](tests/test_http_image_sse.py) |
+| HTTP dispatch and child processes | `Dispatcher.generate` owns admission, batch collection, and request counters. Child generation runs in `http_worker.py`. Cleanup tracks unconfirmed exits. [Dispatcher](src/cgimg/http_dispatch.py#L538), [worker](src/cgimg/http_worker.py#L11), [cleanup](src/cgimg/http_worker_cleanup.py#L97) | [dispatch](tests/test_http_dispatch.py), [batch outcomes](tests/test_http_batch_outcomes.py), [worker cleanup](tests/test_http_worker_cleanup.py) |
+| HTTP request results | The shared response handler records `image_request_result`. Diagnostics calculate the result and the event log filters and retains it. [Response handler](src/cgimg/http_api.py#L176), [diagnostics](src/cgimg/http_diagnostics.py#L224), [event log](src/cgimg/http_event_log.py) | [request logging](tests/test_http_request_logging.py), [result errors](tests/test_http_result_errors.py) |
+
+Tests can construct `create_app(...)` directly and replace generation with local fixtures. Both `create_app(...)` and `Dispatcher(...)` default to four slots and four-way batch concurrency. Uvicorn calls `application()`, which defaults to four slots and serial batches when the environment does not override them. The image starts one Uvicorn worker. Dispatch slots and the HTTP blocking-thread limiter are process-local. Keep the worker count at one and check the deployed Compose settings for effective limits. [Console scripts](pyproject.toml) · [Dockerfile](Dockerfile) · [Compose](deploy/compose.yml) · [Deployment checks](deploy/README.md#定向验证)
+
+The current HTTP image contract uses `/v1/models`, `/v1/images/generations`, and `/v1/images/edits`. Generation and edits share JSON and SSE response handling. The v2 proposal is a design document. [HTTP usage](deploy/README.md#sub2api-配置) · [v2 proposal](docs/specs/2026-12-13-image-refactor/api-migration.md)
+
+### Offline development checks
+
+Use a prepared local environment and select only the test modules affected by a change. For a vendor sync, run the import and contract checks together.
+
+```bash
+uv run --frozen --no-sync pytest -q tests/test_vendor_import.py tests/test_vendor_contract.py
+```
+
+CLI and MCP tests exercise local behavior. Offline HTTP tests use an in-process app and local worker fixtures. Container startup checks cover the runtime image and shutdown. Live integration covers the gateway, upstream, and delivered image. [Deployment guide](deploy/README.md#定向验证)
 
 ## Gotchas
 - Vietnamese text garbled in an image -> use `thinking="max"`, often with
@@ -138,5 +162,5 @@ Rules (important):
 
 ## Pointers
 - `README.md` - user-facing install + usage.
-- `docs/specs/`, `docs/plans/` - historical design/plan snapshot (2026-06-06).
+- [Image service engineering plan](docs/specs/2026-12-13-image-refactor/README.md) - current status and scoped checks. Other entries in `docs/specs/` and `docs/plans/` include historical snapshots.
 - `NOTICE` - vendoring attribution + the LOCAL-file list.

@@ -2,7 +2,7 @@
 
 上游来源：`vuhai2002/chatgpt-web-image`，原始提交
 `966aa87f3cf9d6263a25b963fed48f2a78683bd3`。
-本地增加薄 HTTP 适配器，保留原 CLI/MCP。无需网页、域名或公网端口。
+内网 HTTP 入口独立于 CLI 和 stdio MCP。默认部署通过共享 Docker 网络访问。参见[工程入口](#工程入口)。
 
 ## Sub2API 配置
 
@@ -340,9 +340,36 @@ sudo docker compose exec -T chatgpt-web-image /app/.venv/bin/python -c 'import j
 
 ## 定向验证
 
+### 离线协议回归
+
+从仓库根目录运行。在已准备好的开发环境中，按改动选相关模块。
+
 ```sh
-uv run --frozen pytest -q tests/test_http_api.py tests/test_http_dispatch.py tests/test_http_accounts.py tests/test_http_generate.py
+uv run --frozen --no-sync pytest -q tests/test_http_api.py tests/test_http_dispatch.py tests/test_http_accounts.py tests/test_http_generate.py
+uv run --frozen --no-sync pytest -q tests/test_http_edits.py tests/test_http_edit_deadline.py tests/test_http_image_sse.py tests/test_http_request_logging.py
 git diff --check
 ```
 
-验证只使用模拟上游，不消耗 ChatGPT 配额。首次真实生图由用户导入账号后验收。
+测试替身覆盖请求参数、调度、响应和日志。批次优先级与错误映射的定向命令见[批次验证记录](../docs/specs/2026-12-13-image-refactor/batch.md#离线验证记录)。
+
+### 容器启动检查
+
+用待验证的镜像、临时网关密钥和隔离的空数据目录启动单 worker 容器。检查 `/healthz` 返回 200，携带测试密钥访问 `/readyz` 返回 503，随后优雅停机并确认退出和清理日志。这一组检查覆盖生产依赖、容器入口、空配置和关闭流程。
+
+### 真实联调
+
+导入账号后，按实际目标版本在授权环境中分别验证图服直连与网关转发。核对生成和编辑使用到的返回码、图像数量、文件内容及所选传输的结果，记录发布版本。真实生成会消耗上游配额。
+
+## 工程入口
+
+`cgimg` 和 `cgimg-mcp` 是本地命令。HTTP 容器通过 `uvicorn cgimg.http_api:application --factory` 启动。`application()` 从文件加载网关访问密钥并读取环境配置，`create_app(...)` 可以用显式参数在进程内构造测试应用。[命令注册](../pyproject.toml) · [工程导航](../AGENTS.md#engineering-entry-points) · [容器命令](../Dockerfile#L16)
+
+| 初始化入口 | 总执行槽默认值 | 每单批次并发默认值 |
+|---|---:|---:|
+| `application()` 未设置环境变量时的默认值 | 4 | 1 |
+| 直接调用 `create_app(...)` 或 `Dispatcher(...)` | 4 | 4 |
+| `deploy/compose.yml` 默认环境配置 | 128 | 1 |
+
+实际限制以部署配置为准。执行槽与 HTTP 阻塞线程限额按进程计数，由部署启动一个 Uvicorn worker。[HTTP 工厂](../src/cgimg/http_api.py) · [调度器](../src/cgimg/http_dispatch.py) · [Compose 配置](compose.yml)
+
+Compose 将宿主 `./data` 挂到 `/data`，将网关密钥文件挂到 `/run/secrets/cgimg_api_key`。HTTP 的账号文件为 `/data/config/cgimg/auth.json`，诊断日志默认写到 `/data/image-events/`。本地 CLI/MCP 在 `APPDATA` 下使用 `cgimg` 目录，未配置时使用 `~/.config/cgimg`。当前 HTTP 图片接口以本页的 v1 路由为准。[Compose 路径](compose.yml) · [配置目录](../src/cgimg/auth/tokens.py) · [v2 候选设计](../docs/specs/2026-12-13-image-refactor/api-migration.md)
