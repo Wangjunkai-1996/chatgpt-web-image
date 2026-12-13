@@ -46,8 +46,10 @@ def generate_images(payload, work=None, *, trace=None) -> list[dict[str, str]]:
     # configured driver. Each HTTP job owns its process and restores these hooks.
     model = None if payload.model == "gpt-image-2" else payload.model
     references = getattr(payload, "reference_images", ())
-    with (use_upstream_model(model), (use_edit_uploads() if references else nullcontext()),
+    # Edit filtering must wrap the active record parser, including the GIF parser.
+    with (use_upstream_model(model),
           (use_gif_results() if payload.output_format == "gif" else nullcontext()),
+          (use_edit_uploads() if references else nullcontext()),
           observe_conversation(conversation, trace)):
         return _generate_images(payload, work, trace)
 
@@ -101,6 +103,8 @@ def _generate_images(payload, work, trace):
         if work is not None:
             from cgimg import http_managed
             from cgimg.http_upstream import outputs
+            # The vendor request carries only the transport format (b64_json).
+            work.image_format = payload.output_format
             stream = outputs(work, request)
         else:
             stream = stream_image_outputs_with_pool(request)

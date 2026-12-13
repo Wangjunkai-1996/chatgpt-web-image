@@ -20,6 +20,50 @@ from tests.test_http_web_models import PREPARE, SUBMIT, Response, backend, gener
 RESULT_PATH = "/backend-api/conversation/this-submission"
 
 
+@pytest.mark.parametrize("after_poll", [False, True])
+def test_gif_recovery_only_downloads_nested_original(tmp_path, monkeypatch, backend, after_poll):
+    from tests.test_http_image_output import image_bytes
+    from tests.test_http_web_gif import message
+
+    work = generation_work(tmp_path, monkeypatch)
+    work.deadline = time.monotonic() + 3
+    monkeypatch.setitem(config.data, "image_poll_initial_wait_secs", 0)
+    monkeypatch.setitem(config.data, "image_remove_conversation_after_result", False)
+    monkeypatch.setattr(upstream, "_new_backend", lambda *_: backend)
+    original = message(nested=True, scheme="sediment")
+    original["content"]["parts"].insert(0, {"content_type": "image_asset_pointer",
+                                            "asset_pointer": "file-service://preview", "mime_type": "image/png"})
+    doc = {"id": "local", "current_node": "output", "mapping": {
+        "user": {"message": {"author": {"role": "user"}}},
+        "output": {"parent": "user", "message": original}}}
+    raw = image_bytes("GIF", frames=2, duration=110)
+
+    def stream(_backend, request):
+        managed.mark_submit(work)
+        work.submitted_message_id = "user"
+        work.stream_conversation_id = "local"
+        work.upstream_evidence = {"tool_invoked": True, "saw_done": True}
+        if after_poll:
+            raise vendor.ImagePollTimeoutError("timeout", "local")
+        yield adapter.conversation.ImageOutput(kind="message", model=request.model, index=1, total=1,
+                                                conversation_id="local", text="Working on it.")
+
+    def resolve(identifier, files, sediments, *, poll):
+        assert (identifier, files, sediments, poll) == ("local", [], ["gif-original"], False)
+        return ["fixture"]
+
+    monkeypatch.setattr(adapter.conversation, "stream_image_outputs", stream)
+    backend._get_conversation = lambda identifier: doc if identifier == "local" else pytest.fail("unrelated read")
+    backend.resolve_conversation_image_urls = resolve
+    backend.download_image_bytes = lambda urls: [raw] if urls == ["fixture"] else pytest.fail("wrong image")
+    payload = ImageRequest(prompt="Animate", model="gpt-image-2.6-flare", output_format="gif", frame_count=2)
+    assert adapter.generate_images(payload, work) == [{"b64_json": base64.b64encode(raw).decode()}]
+    assert work.poll_evidence["reads"] == work.poll_evidence["accepted"] == 1
+    assert work.poll_evidence["candidates"] == 2
+    assert work.poll_evidence["recovery"] == "recovered"
+    usage.finish(work)
+
+
 @pytest.mark.parametrize("case", [
     "late_image", "late_download", "never_ready", "already_polled", "polled_late_image", "polled_missing_file",
     "no_id", "nested_untrusted_id", "conflicting_ids",

@@ -126,7 +126,9 @@ def _active_turn(document, conversation_id, message_id):
     return {}
 
 
-def _asset_pointers(message):
+def _asset_pointers(message, output_format="png"):
+    """Include input and incomplete references for exclusions and turn diagnostics."""
+    nested = output_format == "gif"
     content = message.get("content")
     if not isinstance(content, dict) or content.get("content_type") != "multimodal_text":
         return
@@ -136,14 +138,29 @@ def _asset_pointers(message):
     for part in parts:
         if not isinstance(part, dict) or part.get("content_type") != "image_asset_pointer":
             continue
-        pointer = part.get("asset_pointer")
-        if isinstance(pointer, str):
-            match = re.fullmatch(r"(file-service|sediment)://([A-Za-z0-9_-]+)", pointer)
-            if match:
-                yield match.groups()
+        inner = part.get("image_asset_pointer")
+        assets = (part, inner) if nested and isinstance(inner, dict) else (part,)
+        for asset in assets:
+            pointer = asset.get("asset_pointer")
+            if isinstance(pointer, str):
+                value = pointer.strip() if nested else pointer
+                match = re.fullmatch(r"(file-service|sediment)://([A-Za-z0-9_-]+)", value)
+                if match:
+                    yield match.groups()
 
 
-def _image_quota_denied(document, nodes, message_id):
+def _output_pointers(message, output_format):
+    if output_format != "gif":
+        yield from _asset_pointers(message)
+        return
+    from cgimg.http_web_gif import gif_asset_ids
+
+    files, sediments = gif_asset_ids(message)
+    yield from (("file-service", identifier) for identifier in files)
+    yield from (("sediment", identifier) for identifier in sediments)
+
+
+def _image_quota_denied(document, nodes, message_id, output_format):
     from services.protocol.conversation import is_visible_assistant_message
 
     reply = nodes[document["current_node"]]["message"]
@@ -159,16 +176,16 @@ def _image_quota_denied(document, nodes, message_id):
         return False
     # A same-turn tool or image reference can still produce a result.
     replies = (node["message"] for key, node in nodes.items() if key != message_id)
-    return not any(_image_tool(message) or any(_asset_pointers(message)) for message in replies)
+    return not any(_image_tool(message) or any(_asset_pointers(message, output_format)) for message in replies)
 
 
-def poll_turn_error(document, conversation_id, message_id, *, check_quota=True):
+def poll_turn_error(document, conversation_id, message_id, *, check_quota=True, output_format="png"):
     """Interpret terminal evidence only on the original submission's active turn."""
     nodes = _active_turn(document, conversation_id, message_id)
-    return _turn_error(document, nodes, message_id, check_quota=check_quota) if nodes else ""
+    return _turn_error(document, nodes, message_id, output_format, check_quota=check_quota) if nodes else ""
 
 
-def _turn_error(document, nodes, message_id, *, check_quota=True):
+def _turn_error(document, nodes, message_id, output_format, *, check_quota=True):
     from services.protocol.conversation import is_visible_assistant_message
 
     # This upstream notice has no moderation code. Require the terminal assistant
@@ -187,19 +204,19 @@ def _turn_error(document, nodes, message_id, *, check_quota=True):
                 raise ImageResultError("content_policy_violation")
 
     refusal = poll_policy_error({"mapping": nodes}, exact_turn=True)
-    if not refusal and check_quota and _image_quota_denied(document, nodes, message_id):
+    if not refusal and check_quota and _image_quota_denied(document, nodes, message_id, output_format):
         raise ImageResultError("upstream_quota_exhausted")
     return refusal
 
 
-def recovery_image_ids(backend, document, conversation_id, message_id):
+def recovery_image_ids(backend, document, conversation_id, message_id, *, output_format="png"):
     """Find a final output on this submission's active turn during bounded recovery."""
     from services.openai_backend_api import ImageContentPolicyError
 
     nodes = _active_turn(document, conversation_id, message_id)
     if not nodes:
         return [], []
-    refusal = _turn_error(document, nodes, message_id)
+    refusal = _turn_error(document, nodes, message_id, output_format)
     if refusal:
         raise ImageContentPolicyError(refusal, conversation_id)
 
@@ -209,7 +226,7 @@ def recovery_image_ids(backend, document, conversation_id, message_id):
         if key == message_id or key not in nodes:
             message = node.get("message") if isinstance(node, dict) else None
             if isinstance(message, dict):
-                excluded.update(identifier for _, identifier in _asset_pointers(message))
+                excluded.update(identifier for _, identifier in _asset_pointers(message, output_format))
     files, sediments = [], []
     for node in nodes.values():
         message = node["message"]
@@ -223,7 +240,7 @@ def recovery_image_ids(backend, document, conversation_id, message_id):
         # An assistant describing a reference or invoking a tool is not an output.
         if role == "assistant" and not (isinstance(metadata, dict) and metadata.get("async_task_type") == "image_gen"):
             continue
-        for scheme, identifier in _asset_pointers(message):
+        for scheme, identifier in _output_pointers(message, output_format):
             target = files if scheme == "file-service" else sediments
             if identifier not in excluded and identifier not in target:
                 target.append(identifier)

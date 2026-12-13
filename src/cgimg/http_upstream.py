@@ -165,6 +165,7 @@ def outputs(work, request):
             if "current_node" in document:
                 evidence = getattr(work, "upstream_evidence", {})
                 refusal = poll_turn_error(document, conversation_id, message_id,
+                                          output_format=getattr(work, "image_format", "png"),
                                           check_quota=evidence.get("saw_done") and not evidence.get("saw_image_ref"))
                 if refusal:
                     checkpoint(work, refusal_seen=True)

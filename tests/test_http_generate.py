@@ -165,7 +165,7 @@ def test_corrupt_images_are_rejected(monkeypatch, encoded):
                                        (RuntimeError(), "local_processing_error")])
 def test_managed_image_validation_keeps_original_exception(monkeypatch, fault, code):
     from cgimg import http_diagnostics as diag, http_upstream
-    work = object()
+    work = SimpleNamespace()
     captured = []
     monkeypatch.setattr(diag, "enter", lambda *args: None)
     monkeypatch.setattr(diag, "capture", lambda lease, exc, **kw: captured.append((lease, exc, kw["code"])))
@@ -366,7 +366,7 @@ def test_gif_uses_web_route_and_keeps_hooks_until_stream_closes(monkeypatch, man
     frames[0].save(image, format="GIF", save_all=True, append_images=frames[1:], duration=100, loop=0)
     encoded = base64.b64encode(image.getvalue()).decode("ascii")
     closed, generated = [], []
-    work = object() if managed else None
+    work = SimpleNamespace() if managed else None
     def outputs(request):
         assert request.model == "gpt-image-2"
         assert config.default_upstream_model_name == "gpt-image-2.6-flare"
@@ -397,6 +397,74 @@ def test_gif_uses_web_route_and_keeps_hooks_until_stream_closes(monkeypatch, man
     assert config.default_upstream_model_name == "gpt-5-5"
     assert OpenAIBackendAPI._extract_image_tool_records is initial
     assert adapter.conversation.format_image_result is original_formatter
+
+
+@pytest.mark.parametrize("case", ["empty", "early", "cleanup", "truncated", "single", "parse_error"])
+def test_gif_edit_filters_reference_before_completion_and_restores_hooks(monkeypatch, case):
+    from services.openai_backend_api import OpenAIBackendAPI
+    from tests.test_http_image_output import image_bytes
+    from tests.test_http_web_gif import message
+
+    def hooks():
+        return (adapter.conversation.update_conversation_state,
+                OpenAIBackendAPI._extract_image_tool_records, OpenAIBackendAPI.download_image_bytes,
+                OpenAIBackendAPI._upload_image, OpenAIBackendAPI._start_image_generation,
+                OpenAIBackendAPI._resolve_image_urls, OpenAIBackendAPI.resolve_conversation_image_urls,
+                OpenAIBackendAPI._poll_image_results)
+
+    initial = hooks()
+    formatter = adapter.conversation.format_image_result
+    backend = OpenAIBackendAPI.__new__(OpenAIBackendAPI)
+    backend._cgimg_reference_ids = {"gif-original"}
+    echo = message(nested=True)
+    final = message(nested=True)
+    final["content"]["parts"][0]["asset_pointer"] = "sediment://new-animation"
+    raw = image_bytes("GIF", frames=1 if case == "single" else 2, duration=110)
+    encoded = base64.b64encode(raw[:-1] if case == "truncated" else raw).decode()
+    closed = []
+
+    def outputs(request):
+        assert request.images == list(payload.reference_images)
+        assert backend._extract_image_tool_records({"messages": [echo]}) == []
+        records = backend._extract_image_tool_records({"messages": [echo, final]})
+        assert records == [{"message_id": "1", "create_time": 1, "file_ids": [], "sediment_ids": ["new-animation"]}]
+        try:
+            if case == "empty":
+                return
+            if case == "parse_error":
+                raise ValueError("fixture parse error")
+            yield result(encoded)
+            pytest.fail("unnecessary stream read")
+        finally:
+            closed.append(hooks())
+            if case in {"cleanup", "truncated"}:
+                raise RuntimeError("fixture cleanup error")
+
+    monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", outputs)
+    payload = ImageEditRequest(prompt="Animate", model="gpt-image-2.6-flare", output_format="gif", stream=True,
+                               frame_count=2, frame_duration_ms=110,
+                               reference_images=("data:image/png;base64," + encoded_image(),))
+    if case in {"truncated", "single"}:
+        with pytest.raises(adapter.InvalidImageOutput):
+            adapter.generate_images(payload)
+    elif case == "parse_error":
+        with pytest.raises(ValueError, match="fixture parse error"):
+            adapter.generate_images(payload)
+    elif case == "empty":
+        assert adapter.generate_images(payload) == []
+    else:
+        assert adapter.generate_images(payload) == [{"b64_json": encoded, "size": "8x6", "output_format": "gif"}]
+        with Image.open(io.BytesIO(raw)) as image:
+            assert (image.n_frames, image.info["loop"]) == (2, 3)
+            for index in range(2):
+                image.seek(index)
+                assert image.info["duration"] == 110
+    during_close, = closed
+    assert all(active is not old for active, old in zip(during_close, initial))
+    assert hooks() == initial
+    assert adapter.conversation.format_image_result is formatter
+    monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", lambda _: iter([result(encoded_image())]))
+    assert_png(adapter.generate_images(ImageRequest(prompt="Static"))[0])
 
 
 def test_invalid_second_image_cannot_turn_into_partial_success(monkeypatch):

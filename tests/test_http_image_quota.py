@@ -22,6 +22,29 @@ QUOTA_NOTICE = "你的套餐目前额度不足，暂时无法创建图像，不�
 RESULT = "/backend-api/conversation/this-submission"
 
 
+@pytest.mark.parametrize("output_format", ["png", "gif"])
+def test_nested_reference_only_defers_gif_quota_notice(output_format):
+    from cgimg.http_image_poll import poll_turn_error, recovery_image_ids
+
+    reference = {"author": {"role": "assistant"}, "content": {"content_type": "multimodal_text", "parts": [
+        {"content_type": "image_asset_pointer", "image_asset_pointer": {"asset_pointer": "sediment://private-file"}}]}}
+    notice = {"author": {"role": "assistant"}, "recipient": "all", "channel": "final",
+              "status": "finished_successfully", "content": {"content_type": "text", "parts": [QUOTA_NOTICE]}}
+    doc = {"current_node": "reply", "mapping": {"user": {"message": {"author": {"role": "user"}}},
+                                                "image": {"parent": "user", "message": reference},
+                                                "reply": {"parent": "image", "message": notice}}}
+    if output_format == "gif":
+        assert poll_turn_error(doc, "c", "user", output_format=output_format) == ""
+        assert recovery_image_ids(None, doc, "c", "user", output_format=output_format) == ([], [])
+    else:
+        with pytest.raises(ImageResultError) as error:
+            poll_turn_error(doc, "c", "user", output_format=output_format)
+        assert error.value.reason == "upstream_quota_exhausted"
+        with pytest.raises(ImageResultError) as error:
+            recovery_image_ids(None, doc, "c", "user", output_format=output_format)
+        assert error.value.reason == "upstream_quota_exhausted"
+
+
 @pytest.mark.parametrize("case", [
     "denied_edit", "denied_generation", "pending", "quoted", "echo", "unrelated", "unfinished", "hidden",
 ])

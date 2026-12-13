@@ -53,6 +53,24 @@ def test_task_hints_survive_later_reads_and_never_prove_moderation(tmp_path, cap
     assert record["attribution"] == "poll_no_terminal_result"
 
 
+@pytest.mark.parametrize("output_format", ["png", "gif"])
+def test_nested_reference_only_contributes_to_gif_evidence(output_format):
+    work = SimpleNamespace(submitted_message_id="u", stream_conversation_id="c", image_format=output_format)
+    message = {"author": {"role": "tool"}, "content": {"content_type": "multimodal_text", "parts": [
+        {"content_type": "image_asset_pointer", "image_asset_pointer": {"asset_pointer": "sediment://private-file"}}]}}
+    tasks = [{"conversation_id": "c", "image_gen_message": message}]
+    doc = {"current_node": "r", "mapping": {"u": {"message": {"author": {"role": "user"}}},
+                                            "r": {"parent": "u", "message": message}}}
+    backend = SimpleNamespace(_query_backend_tasks=lambda _: tasks, _get_conversation=lambda _: doc)
+    observe_reads(backend, work)
+    backend._query_backend_tasks("c")
+    backend._get_conversation("c")
+    seen = output_format == "gif"
+    assert work.poll_evidence.get("task_image_seen", False) is seen
+    assert work.poll_evidence.get("turn_image_seen", False) is seen
+    assert work.poll_evidence["candidates"] == int(seen)
+
+
 def test_failed_reads_keep_original_exception_and_count_separately(monkeypatch):
     work = SimpleNamespace()
     error = TimeoutError("private")

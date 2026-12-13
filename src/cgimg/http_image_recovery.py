@@ -59,7 +59,9 @@ def recover_image_result(work, backend, last_output, *, timed_out_conversation=N
                 finally:
                     work.result_poll = None
                 try:
-                    files, sediments = recovery_image_ids(backend, document, conversation_id, message_id)
+                    files, sediments = recovery_image_ids(
+                        backend, document, conversation_id, message_id, output_format=getattr(work, "image_format", "png"),
+                    )
                 except ImageContentPolicyError:
                     checkpoint(work, refusal_seen=True)
                     raise

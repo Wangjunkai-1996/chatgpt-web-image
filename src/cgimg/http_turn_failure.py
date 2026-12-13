@@ -31,7 +31,7 @@ def _keep_polling(work, reply, nodes):
         message = node["message"]
         if message["author"].get("role") not in ("assistant", "tool"):
             continue
-        if any(_asset_pointers(message)):
+        if any(_asset_pointers(message, getattr(work, "image_format", "png"))):
             return "image_seen"
         if message.get("status") in ("pending", "queued", "running", "in_progress"):
             return "pending_work"

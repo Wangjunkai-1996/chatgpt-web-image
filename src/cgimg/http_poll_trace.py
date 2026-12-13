@@ -91,7 +91,7 @@ def _task_summary(work, tasks, conversation_id):
         if (status in ("failed", "error", "cancelled")
                 or isinstance(metadata, dict) and metadata.get("is_error") is True):
             result["task_error_seen"] = True
-        if any(_asset_pointers(message)):
+        if any(_asset_pointers(message, getattr(work, "image_format", "png"))):
             result["task_image_seen"] = True
     return result
 
@@ -122,7 +122,7 @@ def _document_summary(work, document, conversation_id):
         message = node["message"]
         if message["author"].get("role") not in ("assistant", "tool"):
             continue
-        candidates += sum(1 for _ in _asset_pointers(message))
+        candidates += sum(1 for _ in _asset_pointers(message, getattr(work, "image_format", "png")))
         meta = message.get("metadata")
         if explicit_policy_block(message) or explicit_policy_block(meta):
             result["policy_match"] = True

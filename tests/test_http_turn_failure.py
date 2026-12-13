@@ -45,6 +45,23 @@ def test_ambiguous_snapshot_breaks_confirmation(change):
         assert work.pending_turn_error is None
 
 
+@pytest.mark.parametrize("output_format", ["png", "gif"])
+def test_nested_reference_only_defers_gif_terminal_error(output_format):
+    work, reply, doc = _submission()
+    work.image_format = output_format
+    reply["content"] = {"content_type": "multimodal_text", "parts": [
+        {"content_type": "image_asset_pointer", "image_asset_pointer": {"asset_pointer": "sediment://private-file"}}]}
+    check_empty_turn(work, doc, "private-id")
+    if output_format == "gif":
+        check_empty_turn(work, doc, "private-id")
+        assert work.poll_evidence["turn_check"] == "image_seen"
+        assert work.pending_turn_error is None
+    else:
+        with pytest.raises(ImageResultError) as error:
+            check_empty_turn(work, doc, "private-id")
+        assert error.value.reason == "image_upstream_turn_error"
+
+
 @pytest.mark.parametrize("barrier", ["wrong_conversation", "wrong_turn", "read_failure", "stream", "image"])
 def test_reconfirmation_requires_consecutive_matching_reads(barrier):
     work, reply, doc = _submission()
