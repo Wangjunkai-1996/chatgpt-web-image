@@ -129,6 +129,7 @@ def test_competing_waiters_recheck_the_last_slot(service, tmp_path, monkeypatch)
 def test_file_lock_budget_without_capacity_queue(service, tmp_path, monkeypatch, caplog, scenario):
     client, pool, dispatcher, runner = service
     monkeypatch.setattr(http_dispatch, "_LOCK_WAIT_SECS", 2 if scenario == "deadline" else 0.06, raising=False)
+    monkeypatch.setattr(http_dispatch, "_PARTIAL_LOCK_WAIT_SECS", 0.06)
     if scenario == "deadline":
         def shorten(payload):
             payload._deadline = time.monotonic() + 0.06
