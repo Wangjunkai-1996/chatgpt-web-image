@@ -97,7 +97,10 @@ def test_mixed_upscale_failure_uses_request_outcome(api, request, monkeypatch, o
     assert dispatcher.active_count == 0
 
 
-def test_partial_executor_submission_keeps_completed_image_and_releases_slots(monkeypatch):
+def test_partial_executor_submission_keeps_completed_image_and_releases_slots(monkeypatch, caplog):
+    from tests.test_http_admission_stop import admission
+
+    caplog.set_level("INFO", logger="uvicorn.error")
     rows = accounts(3)
     calls = []
 
@@ -121,6 +124,7 @@ def test_partial_executor_submission_keeps_completed_image_and_releases_slots(mo
         assert result == [{"b64_json": "0"}]
         assert calls == ["0"]
         assert dispatcher.active_count == 0
+        assert admission(caplog)["stop_reason"] == "submit_failed"
         monkeypatch.setattr(dispatcher._executor, "submit", original_submit)
         assert len(dispatcher.generate(ImageRequest(prompt="Draw a tree", n=3))) == 3
         assert dispatcher.active_count == 0
@@ -132,6 +136,7 @@ def test_partial_executor_submission_keeps_completed_image_and_releases_slots(mo
 def test_failed_enqueue_cannot_run_when_already_in_executor_queue(monkeypatch, fail_on):
     first_finished = Event()
     calls, adjustments = [], 0
+    submit_error = RuntimeError("thread start failed after enqueue")
 
     def run(identifier, _payload):
         assert first_finished.wait(2)
@@ -146,15 +151,16 @@ def test_failed_enqueue_cannot_run_when_already_in_executor_queue(monkeypatch, f
         adjustments += 1
         if adjustments == fail_on:
             first_finished.set()
-            raise RuntimeError("thread start failed after enqueue")
+            raise submit_error
         adjust()
 
     monkeypatch.setattr(dispatcher._executor, "_adjust_thread_count", adjust_or_fail)
     try:
         payload = ImageRequest(prompt="tree", n=2)
         if fail_on == 1:
-            with pytest.raises(RuntimeError, match="No image worker succeeded"):
+            with pytest.raises(RuntimeError, match="No image worker succeeded") as caught:
                 dispatcher.generate(payload)
+            assert caught.value.__cause__ is submit_error
             assert not calls and dispatcher.active_count == 0
             # A new submission starts a thread that also drains the failed wrapper.
             assert len(dispatcher.generate(payload)) == 2

@@ -3,11 +3,17 @@ import json
 
 import pytest
 
+from cgimg import http_dispatch
 from cgimg.http_capacity import CapacityError, PreSubmissionRejection, RequestDeadlineExceeded
 from cgimg.http_error_archive import ImageCase, bind_case
 from cgimg.http_event_log import image_event_log, safe_record
 from cgimg.http_image_trace import ImageResultError
+from cgimg.super_resolution import SuperResolutionError
+from tests.test_http_api import HEADERS, api, post
 from tests.test_http_dispatch import accounts, image, make_dispatcher, payload
+from tests.test_http_edits import post as edit
+from tests.test_http_image_sse import assert_completed, completed_image
+from tests.test_http_request_logging import results
 
 
 def admission(caplog):
@@ -37,6 +43,35 @@ def test_batch_reports_only_known_reasons(make_dispatcher, caplog, failures, exp
     assert "private" not in caplog.text
 
 
+@pytest.mark.parametrize("error", [RequestDeadlineExceeded, SuperResolutionError])
+@pytest.mark.parametrize("order", [1, -1])
+def test_last_collected_exception_is_preserved(make_dispatcher, monkeypatch, error, order):
+    failures = [error("first"), error("second")]
+
+    def run(identifier, _):
+        raise failures[int(identifier)]
+
+    monkeypatch.setattr(http_dispatch, "as_completed", lambda futures: list(futures)[::order])
+    dispatcher = make_dispatcher(accounts(2), run)
+    with pytest.raises(error) as caught:
+        dispatcher.generate(payload(2))
+    assert caught.value is failures[::order][-1]
+    assert not any(dispatcher.activity().values())
+
+
+def test_single_unknown_reason_stays_typed_until_http_boundary(make_dispatcher, caplog):
+    def run(_identifier, _):
+        raise ImageResultError("private reason")
+
+    caplog.set_level("INFO", logger="uvicorn.error")
+    dispatcher = make_dispatcher(accounts(2), run)
+    with pytest.raises(ImageResultError) as caught:
+        dispatcher.generate(payload(2))
+    assert caught.value.reason == "private reason"
+    assert admission(caplog)["stop_reason"] == "worker_failed"
+    assert "private reason" not in caplog.text
+
+
 def test_continuation_without_capacity_preserves_first_image(make_dispatcher, caplog):
     rows = accounts(1)
 
@@ -48,6 +83,47 @@ def test_continuation_without_capacity_preserves_first_image(make_dispatcher, ca
     dispatcher = make_dispatcher(rows, run, batch_concurrency=1)
     assert dispatcher.generate(payload(2)) == image("0")
     assert admission(caplog)["stop_reason"] == "no_eligible_accounts"
+
+
+@pytest.mark.parametrize("route", ["edit", "generate"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("partial", [False, True])
+def test_capacity_before_or_after_an_image(api, make_dispatcher, monkeypatch, caplog, route, stream, partial):
+    app, client = api
+    caplog.set_level("INFO", logger="uvicorn.error")
+    item = completed_image()
+    if not stream:
+        item = {"b64_json": item["b64_json"]}
+    dispatcher = make_dispatcher(accounts(1), lambda *_: [item], batch_concurrency=1)
+    reserve = dispatcher._reserve_with_wait
+
+    def limited(*args, **kwargs):
+        if partial and not kwargs["continuation"]:
+            return reserve(*args, **kwargs)
+        raise CapacityError("private limit", reason="worker_limit", max_workers=1)
+
+    monkeypatch.setattr(dispatcher, "_reserve_with_wait", limited)
+    app.state.generate = dispatcher.generate
+    if route == "edit":
+        response = edit(client, headers=HEADERS, fields={"n": 2, "stream": str(stream).lower()})
+    else:
+        response = post(client, n=2, stream=stream)
+    event, = results(caplog)
+    assert admission(caplog)["stop_reason"] == "worker_limit"
+    assert not any(dispatcher.activity().values())
+    assert "private limit" not in response.text
+    if not partial:
+        assert response.status_code == 429 and response.headers["retry-after"] == "10"
+        assert response.json()["error"]["code"] == "server_busy"
+        assert event["transport"] == "json" and event["response_images"] == 0
+    else:
+        assert response.status_code == 200 and "retry-after" not in response.headers
+        assert event["outcome"] == "partial" and event["response_images"] == 1
+        if stream:
+            name = "image_edit.completed" if route == "edit" else "image_generation.completed"
+            assert_completed(response, name, [item])
+        else:
+            assert response.json()["data"] == [item]
 
 
 @pytest.mark.parametrize("scenario", ["rejected", "partial", "quota_rejected"])
