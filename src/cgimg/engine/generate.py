@@ -4,15 +4,11 @@ Entry: generate_image(prompt, aspect, n, out_dir) -> list of saved PNG paths.
 """
 from __future__ import annotations
 
-import base64
 import os
 import sys
 import time
-from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-
-from PIL import Image
 
 # Make the vendored `services.*` / `utils.*` importable; this also sets the
 # vendored config's required auth-key env var (single source: see _vendor_path).
@@ -37,6 +33,7 @@ from services.protocol.conversation import (  # noqa: E402
 
 from cgimg.engine.enhance import enhance_prompt, template_enhance  # noqa: E402
 from cgimg.engine import image_thinking  # noqa: E402  (installs the thinking-effort patch)
+from cgimg.engine.image_output import local_image_results, save_png  # noqa: E402
 from cgimg.engine.ref_modes import is_render_mode, ref_suffix  # noqa: E402
 from cgimg.engine.upstream_model import use_upstream_model  # noqa: E402
 
@@ -62,16 +59,8 @@ def _collect_saved(outputs, n: int, out_dir: str) -> tuple[list[str], str]:
                 b64 = str(item.get("b64_json") or "").strip()
                 if not b64:
                     continue
-                data = base64.b64decode(b64)
-                if not data.startswith(b"\x89PNG\r\n\x1a\n"):
-                    with Image.open(BytesIO(data)) as image, BytesIO() as png:
-                        if image.mode == "CMYK":
-                            image = image.convert("RGB")
-                        image.save(png, format="PNG")
-                        data = png.getvalue()
                 path = os.path.join(out_dir, f"img-{time.time_ns()}-{len(saved)}.png")
-                with open(path, "xb") as f:
-                    f.write(data)
+                save_png(b64, path)
                 saved.append(path)
         if len(saved) >= n:
             break
@@ -174,7 +163,7 @@ def generate_image(
     try:
         # The pool wrapper calls account_service.get_available_access_token()
         # internally (our shim -> our token), so no manual backend construction.
-        with use_upstream_model(model):
+        with use_upstream_model(model), local_image_results():
             saved, message = _collect_saved(
                 stream_image_outputs_with_pool(request), n, out_dir
             )

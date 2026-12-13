@@ -1,9 +1,10 @@
 """Offline tests for the per-call upstream chat model (`model` / `--model`)."""
 import asyncio
-import base64
 import inspect
 
 import pytest
+
+from tests.image_samples import png_result
 
 from cgimg import cli, server
 from cgimg.engine import generate
@@ -52,19 +53,12 @@ def test_newest_model_picks_highest_plain_gpt():
     assert newest_model(["auto", "research", "gpt-6-mini"]) is None
 
 
-class _Out:
-    def __init__(self):
-        self.kind = "result"
-        self.data = [{"b64_json": base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode()}]
-        self.text = None
-
-
 def test_generate_image_uses_model_only_during_the_request(monkeypatch, tmp_path):
     seen = {}
 
     def stream(request):
         seen["model"] = config.default_upstream_model_name
-        return [_Out()]
+        return [png_result()]
 
     monkeypatch.setattr(generate, "stream_image_outputs_with_pool", stream)
     config.data.pop(KEY, None)

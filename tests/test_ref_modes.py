@@ -3,6 +3,8 @@ import base64
 
 import pytest
 
+from tests.image_samples import png_result
+
 from cgimg.engine import generate
 from cgimg.engine.ref_modes import is_render_mode, ref_suffix
 
@@ -35,15 +37,6 @@ def test_is_render_mode():
     assert not any(is_render_mode(m) for m in ("style", "logo", "asset"))
 
 
-class _Out:
-    """Minimal stand-in for the vendored ImageOutput."""
-
-    def __init__(self):
-        self.kind = "result"
-        self.data = [{"b64_json": base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode()}]
-        self.text = None
-
-
 @pytest.fixture
 def engine(monkeypatch, tmp_path):
     """Stub the network: capture the final request and record any prompt rewrite."""
@@ -51,7 +44,7 @@ def engine(monkeypatch, tmp_path):
 
     def _stream(request):
         calls["request"] = request
-        return [_Out()]
+        return [png_result()]
 
     monkeypatch.setattr(generate, "stream_image_outputs_with_pool", _stream)
     monkeypatch.setattr(generate, "enhance_prompt",

@@ -14,6 +14,7 @@ import os
 import sys
 
 from cgimg.engine.generate import generate_image, pool_exhausted_reset
+from cgimg.engine.image_output import LocalImageError
 from cgimg.ppt.builder import build_pptx, slide_dimensions
 from cgimg.super_resolution import SuperResolutionError
 from cgimg.types import DECK_THINKING, Style, Thinking
@@ -78,7 +79,7 @@ def build_slide_deck(
                 brand_colors=brand_colors, reserve_corner=reserve_corner, thinking=thinking,
                 model=model, upscale=upscale,
             )
-        except SuperResolutionError:
+        except (SuperResolutionError, LocalImageError):
             raise
         except Exception:
             exhausted, reset_at = pool_exhausted_reset()

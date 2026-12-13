@@ -17,6 +17,7 @@ from cgimg.branding.composite import overlay_logo
 from cgimg.engine.decks import finish_deck
 from cgimg.engine.enhance import enhance_prompt
 from cgimg.engine.generate import generate_image, pool_exhausted_reset
+from cgimg.engine.image_output import LocalImageError
 from cgimg.ppt.builder import slide_dimensions
 from cgimg.super_resolution import SuperResolutionError, ensure_upscale_ready
 from cgimg.types import DECK_THINKING, Thinking
@@ -52,7 +53,7 @@ def branded_deck(logo_path: str, prompts: list[str], aspect: str = "16:9",
         try:
             imgs = generate_image(enhanced, aspect=aspect, n=1, out_dir=out_dir,
                                   enhance=False, thinking=thinking, model=model, upscale=upscale)
-        except SuperResolutionError:
+        except (SuperResolutionError, LocalImageError):
             raise
         except Exception:
             exhausted, reset_at = pool_exhausted_reset()
@@ -113,7 +114,7 @@ def styled_deck(ref_image: str, prompts: list[str], aspect: str = "16:9",
                                       model=model, upscale=upscale, slide_reference=True)
                 img = imgs[0]
                 break
-            except SuperResolutionError:
+            except (SuperResolutionError, LocalImageError):
                 raise
             except Exception as exc:
                 exhausted, reset_at = pool_exhausted_reset()
