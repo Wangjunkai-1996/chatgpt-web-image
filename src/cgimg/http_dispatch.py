@@ -321,6 +321,13 @@ class Reservation:
     approved: bool = False
 
 
+@dataclass
+class DispatchOutcome:
+    """Optional request state shared by the dispatcher and HTTP adapter."""
+
+    stop_reason: str | None = None
+
+
 class Dispatcher:
     def __init__(self, max_concurrency=4, run_image=run_image, load_accounts=None, *,
                  batch_concurrency=4, admission_wait_secs=0, batch_two_canary_percent=0):
@@ -656,6 +663,8 @@ class Dispatcher:
             stop_reason = stop_reason or "request_deadline"
             raise
         finally:
+            if (outcome := getattr(payload, "_dispatch_outcome", None)) is not None:
+                outcome.stop_reason = stop_reason
             with self._lock:
                 self._active_requests -= 1
             admission = {name: round(value, 3) for name, value in timings.items()}

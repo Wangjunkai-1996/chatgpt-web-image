@@ -2,7 +2,7 @@
 
 [返回开发目录](README.md) · 前置工作见[步骤 4 批次判定](batch.md)
 
-**默认保留改进后的 v1。** 本文是图服与 Sub2API 之间的候选契约。先验证调用方收益，再决定是否开发 v2。最终只维护一个图服版本。网关面向 NewAPI 和既有客户端的公开协议始终保持兼容。
+**默认走 v1，v2 可在本地联调时显式启用。** 本文约定图服与 Sub2API 之间的接口。内部灰度按账号切换，网关对外继续使用现有公开接口。迁移验收通过后再收敛到一个图服版本。
 
 ## 步骤 6 · 先验证收益
 
@@ -30,7 +30,7 @@
 
 Sub2API 的接收点位于该基线的 `backend/internal/service/openai_images.go`。`ForwardImages` 从第 829 行将多图流式请求转为上游 JSON，第 1470 行的 `webImageResponseOutputs` 按 `data[]` 中非空字符串类型的 `b64_json` 计数。成功体允许附加字段。`openai_images_failure.go` 第 331 行的 `webImageResultError` 要求顶层仅含 `error`，且只映射它能识别的私有结果错误。网关验证使用临时 Go overlay 和内存 HTTP 替身，覆盖接收、转发与返回张数。生产链路、实际账单、网关 SSE 接收及外部直连调用方未做动态验证。
 
-**决策 · 保留 v1。** 现有网关的交付和计数逻辑无需区分这两种停止原因，事后排查可以查留存诊断。缺失图片的上游结果仍未确认，停止原因不能单独作为补发或调整计量的依据。若有具名调用方需要在当次响应中区分原因，并能提供可复现的处理差异及现有契约无法满足的证据，再复评 v2。双版试用和退役仍按原规格执行。
+**当时的决定是继续运行 v1。** 两种停止原因使用相同的交付和计数逻辑，事后排查可以查留存诊断。缺失图片的上游结果仍未确认，停止原因不能单独作为补发或调整计量的依据。
 
 ```sh
 CGIMG_TASK_TIMEOUT=0 .venv/bin/python -B -m pytest -q -p no:cacheprovider --tb=short tests/test_http_api_migration.py
@@ -40,9 +40,36 @@ env GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOVCS='*:off' GOFLAGS='' GOWORK=of
 
 上述三组分别通过 4、3、2 例。第三条在 Sub2API 的 `backend/` 下使用本机缓存的 Go 1.27.5。临时 overlay 复用 `openai_images_apikey_error_test.go` 的测试辅助函数，从图服用例取固定 PNG 和时间戳，给私有图服的 4 张请求注入两张 PNG 的 JSON 响应。分别设置 `stream=false` 和 `stream=true`，检查一次替身调用、HTTP 200、JSON 等值、`ImageCount=2` 和 `result.Stream == false`。该临时用例未写入网关仓库。Python 两组均有 Starlette TestClient 的既有弃用提醒。全量测试未运行。
 
+### 双版适配与离线联调
+
+2026-12-13 · 图服 `codex/phase5-api-assessment`，基线 `0d9112e` · Sub2API `codex/private-image-v2`，基线 `87a125fd2321`。
+
+1. 图服继续提供三条 v1 路由。设置 `CGIMG_ENABLE_IMAGE_API_V2=1` 后，也提供 v2 模型、生成和编辑。
+2. 在同一私有网络内，待联调的 Sub2API OpenAI API Key 账号使用 `http://kkai-chatgpt-web-image:8080/v2` 作为基础地址。原账号继续使用 `/v1`。要回切时，为后续新请求恢复该入口的 `/v1` 配置。
+3. Sub2API 校验后消费私有摘要，并写一条 `openai.images.private_v2_summary` 诊断。网关按有效图片计数，公开 JSON 和逐图 SSE 使用原有格式。断流保留已验证图片，缺少完整尾部时不发送 `[DONE]`。模型目录复用原请求和缓存，管理侧图片自测验证并移除摘要。
+
+[离线夹具](../../../tests/export_image_http_fixtures.py)由图服真实 HTTP 路由和本地调度器生成，图片来自合成 worker。一次请求 4 张且交付 2 张时，网关即可区分 `capacity` 和 `result_timeout`，无需按请求 ID 到图服查询。两种场景的公开正文相同，实收张数均为 2。JSON 和完整 SSE 均验证了这一点。网关继续将多图流式请求转为上游 JSON，离线多图 SSE 夹具直接验证解析器。
+
+结果未确认、v2 路由未开启而返回 404、429 摘要矛盾时，双版账号均可见的网关回归确认只向 v2 发出一次请求。成功摘要声称的张数与实收矛盾时，仍按已校验张数交付。
+
+#### NewAPI、Sub2API 和图服的本地 HTTP 验收
+
+2026-12-13 · NewAPI 基线 `d23e44190`。通过回环 HTTP 请求实际鉴权、图片路由和标准计费逻辑。图服运行合成 worker。Sub2API 使用内存账本捕获扣费命令与用量记录，NewAPI 使用临时 SQLite。两个网关的测试单价分别为每张 0.01 和 500 单位。
+
+| 场景 | 客户端收到 | Sub2API 与 NewAPI 的用量记录 |
+|---|---|---|
+| 容量不足、结果轮询超时，各请求 4 张 | v1、v2 均为 HTTP 200、2 张图 | 每次各写 1 笔，金额分别为 0.02 和 1,000 单位 |
+| multipart 编辑 | v1、v2 均为 HTTP 200、1 张图 | 每次各写 1 笔，金额分别为 0.01 和 500 单位 |
+| v2 完整 SSE | 1 张图和一次 `[DONE]` | 各写 1 笔、计 1 张，NewAPI 记 `end_reason=done` |
+| v2 首图后截断 | 1 张图后结束，缺少 `[DONE]` | 各写 1 笔、计 1 张，NewAPI 记 `end_reason=eof` |
+
+8 个样本各只访问一次图服，公开响应无私有摘要。NewAPI 未鉴权请求返回 401。NewAPI 用量日志可把 EOF 标为 `status=ok`，判断 SSE 完成时应核对 `end_reason=done` 或公开流中的 `[DONE]`。
+
+本次跳过全量测试。真实上游、Sub2API PostgreSQL 事务、生产账单、延迟和峰值内存仍待验证。v2 试用和旧版退役继续按下文门槛推进。
+
 ### 同一执行结果，三个入口
 
-以下为通过收益验证后的候选实现。
+以下为双版试用的接口与约束。
 
 | 用途 | 来自 v1 的请求 | v2 候选入口 | 共享行为 |
 |---|---|---|---|
@@ -51,7 +78,7 @@ env GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOVCS='*:off' GOFLAGS='' GOWORK=of
 | 查模型 | `GET /v1/models` | `GET /v2/models` | [同一查询函数](../../../src/cgimg/http_api.py#L233)、同一目录，不附加摘要 |
 
 1. [路径表](../../../src/cgimg/http_api.py#L34)登记两版生成和编辑。按匹配的路由确定版本，保持 [请求初始化](../../../src/cgimg/http_api.py#L175) 和错误处理一致。编辑复用生成流程，只创建一个上下文和一个截止时间。解析请求体之前的异常也要能根据匹配路由选择响应格式。
-2. 步骤 4 保持 `Dispatcher.generate` 返回列表及原异常。仅在通过收益验证后，将[全部返回点](../../../src/cgimg/http_dispatch.py#L424)统一为含 `images` 和 `stop_reason` 的结果。成功保留既有次序，零图沿用原异常处理。[消费端](../../../src/cgimg/http_api.py#L249)改为读取结果对象，再按请求数取图。同步更新 `app.state.generate` 的离线替身和直接调用测试。
+2. `Dispatcher.generate` 保持列表返回和原异常。v2 通过请求私有的 `DispatchOutcome` 读同一次调度写入的停止原因。该对象不进入输入模式或公开响应。成功保留既有次序并按请求数取图，零图沿用原异常处理。
 3. HTTP 层负责选格式。调度、图片处理、诊断和计量共用原流程，不传版本参数，不从日志推断原因。v1 冻结状态码、响应头、JSON、错误字段、SSE 事件与顺序。只在私有 v2 图片响应中暴露摘要。CLI/MCP 的 `paths`、`image_paths` 及拟新增的 `missing_slides` 保持独立。
 
 **事件数量**　[已建立上下文并构造响应](../../../tests/test_http_request_logging.py#L43)时记录一次请求结果，含参数错误、受控上传超时、发头前的失败和已经构造的 SSE。401、早于初始化的坏 JSON、模型查询及[客户端在上传期间断开](../../../tests/test_http_edit_deadline.py#L54)均为零条。流在发头后中断不能补记第二条。
@@ -169,12 +196,14 @@ data: [DONE]
 | 冷缓存查模型、后台同步和预览、备用配置 | 最终请求路径正确，目录及原公开列表兼容 |
 | 退役后用原方法请求三个已移除路径 | 404，无重定向、无调度和业务执行。保留版三条路径与网关外部 v1 仍通过 |
 
-以下命令供实施后按项选择。先用首行核对受影响的直接调用方，将遗漏的替身模块纳入对应定向验证。图服 v1 对照已落在 `test_http_api_migration.py`，试用时再补 v2 样本与最后一条命令对应的网关用例。Go 命令从 Sub2API 的 `backend/` 执行。确认已收集预期用例，退役后改跑保留版和旧路径负例。
+以下为本次定向验收命令。前两条从图服执行。两条 Go 命令从 Sub2API 的 `backend/` 执行，使用本机缓存的 Go 1.27.5 并关闭依赖下载。退役后改跑保留版和旧路径负例。
 
 ```sh
-rg -l 'app\.state\.generate|dispatcher\.generate' tests
-.venv/bin/python -B -m pytest -q -p no:cacheprovider tests/test_http_api.py tests/test_http_image_sse.py tests/test_http_request_logging.py tests/test_http_edits.py tests/test_http_edit_deadline.py
-.venv/bin/python -B -m pytest -q -p no:cacheprovider tests/test_http_dispatch.py tests/test_http_dispatch_failures.py tests/test_http_admission_stop.py
-.venv/bin/python -B -m pytest -q -p no:cacheprovider tests/test_http_api_migration.py
-go test ./internal/service ./internal/handler ./internal/server/routes -run '^TestPrivateImageProtocol' -count=1 -timeout=90s
+.venv/bin/python -B -m pytest -q -p no:cacheprovider --tb=short tests/test_http_image_v2.py tests/test_http_api_migration.py tests/test_http_api.py tests/test_http_image_sse.py tests/test_http_edits.py tests/test_http_edit_deadline.py tests/test_http_request_logging.py tests/test_http_result_errors.py tests/test_http_batch_outcomes.py tests/test_http_admission_stop.py tests/test_http_dispatch.py tests/test_http_dispatch_failures.py tests/test_http_request_deadline.py
+.venv/bin/python -B -m tests.export_image_http_fixtures > /tmp/cgimg-http-fixtures.json
+
+env GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOVCS='*:off' GOFLAGS='' GOWORK=off CGIMG_HTTP_FIXTURES=/tmp/cgimg-http-fixtures.json go test -mod=readonly ./internal/service -run '^(TestPrivateImageProtocol.*|TestAccountTestService_OpenAIImageAPIKey(UsesConfiguredV1BaseURL|OmitsUnsupportedResponseFormat))$' -count=1 -timeout=30s -v
+env GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOVCS='*:off' GOFLAGS='' GOWORK=off go test -mod=readonly -tags unit ./internal/handler -run '^(TestPrivateImageProtocolNoReplayAcrossVersions|TestOpenAIGatewayHandlerImages_WebImageReplayBoundary)$' -count=1 -timeout=35s -v
 ```
+
+图服 496 例通过，Starlette TestClient 有一条既有弃用提醒。随后调整测试环境隔离，工厂用例以同一 pytest 选项加 `tests/test_http_image_v2.py -k default_factory` 单独复测通过。夹具导出 32 条响应，两次导出内容一致。服务及网关定向 Go 测试、两个仓库的 `git diff --check` 均通过。全量测试未运行。

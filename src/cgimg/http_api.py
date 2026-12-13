@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator,
 from cgimg.http_accounts import read_dispatch_pool
 from cgimg.http_capacity import (AuthenticationUnavailable, NoAccountsConfigured,
                                  RequestDeadlineExceeded, eligible_account_count)
-from cgimg.http_dispatch import CapacityError, Dispatcher
+from cgimg.http_dispatch import CapacityError, Dispatcher, DispatchOutcome
 from cgimg.http_edits import MAX_REFERENCE_IMAGES, read_edit_request, validate_reference_sources
 from cgimg.http_event_log import image_event_log
 from cgimg.http_error_archive import ImageCase, bind_case
@@ -25,19 +25,30 @@ from cgimg import http_diagnostics as diag, http_dispatch, http_management_api
 from cgimg.http_maintenance import Maintenance
 from cgimg.http_image_models import ImageModel, IMPLEMENTED_WEB_MODELS, MAX_GIF_FRAMES, MAX_GIF_PIXELS
 from cgimg.http_image_stream import completed_image_response
+from cgimg.http_image_summary import completed_summary, failed_summary
 from cgimg.http_image_trace import ImageResultError, REQUEST_ID_HEADER, request_id
 from cgimg.http_image_validation import ImageOptionError, ImageQuality, ImageStream, invalid_image_fields, safe_field_name
 from cgimg.http_result_errors import GENERATION_FAILED, RESULT_ERRORS, ResultErrorSpec
 from cgimg.sizes import resolve_size
 from cgimg.super_resolution import SuperResolutionError
 
-_IMAGE_ROUTES = {"/v1/images/generations": "generate", "/v1/images/edits": "edit"}
+_IMAGE_ROUTES = {
+    "/v1/images/generations": ("generate", 1),
+    "/v1/images/edits": ("edit", 1),
+    "/v2/images/generations": ("generate", 2),
+    "/v2/images/edits": ("edit", 2),
+}
+
+
+def _image_route(request: Request) -> tuple[str, int] | None:
+    return _IMAGE_ROUTES.get(getattr(request.scope.get("route"), "path", None))
 
 
 class ImageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     _sub2api_request_id: str | None = PrivateAttr(default=None)
     _deadline: float | None = PrivateAttr(default=None)
+    _dispatch_outcome: DispatchOutcome | None = PrivateAttr(default=None)
     model: ImageModel = "gpt-image-2"
     prompt: str = Field(min_length=1, max_length=32000)
     n: int = Field(default=1, ge=1, le=4, strict=True)
@@ -127,7 +138,8 @@ def _result_failure(spec: ResultErrorSpec = GENERATION_FAILED) -> HTTPException:
 
 
 def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch_concurrency: int = 4,
-               admission_wait_secs: int = 0, batch_two_canary_percent: int = 0) -> FastAPI:
+               admission_wait_secs: int = 0, batch_two_canary_percent: int = 0,
+               enable_v2: bool = False) -> FastAPI:
     if len(api_key) < 24:
         raise RuntimeError("CGIMG_API_KEY_FILE must contain a key of at least 24 characters")
     dispatcher = Dispatcher(max_concurrency=max_concurrency, batch_concurrency=batch_concurrency,
@@ -162,10 +174,12 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         if not secrets.compare_digest(actual, expected):
             raise failure(401, "invalid_api_key", "Invalid API key.",
                           **{"WWW-Authenticate": "Bearer"})
-        if route := _IMAGE_ROUTES.get(request.url.path):
+        if image_route := _image_route(request):
+            route, version = image_route
             started = request.state.image_started_at = time.monotonic()
             request.state.image_deadline = started + int(os.environ.get("CGIMG_TASK_TIMEOUT", "900"))
             request.state.image_route = route
+            request.state.image_version = version
             request.state.image_request_id = request_id(request.headers.get(REQUEST_ID_HEADER))
             request.state.image_case = ImageCase()
             with bind_case(request.state.image_case):
@@ -189,11 +203,14 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         detail = exc.detail if isinstance(exc.detail, dict) else {
             "code": "http_error", "message": str(exc.detail)}
         kind = "server_error" if exc.status_code >= 500 else "invalid_request_error"
-        response = JSONResponse({"error": {"param": None, **detail, "type": kind}},
-                                status_code=exc.status_code, headers=exc.headers)
+        error_code = detail.get("code", "http_error")
+        body = {"error": {"param": None, **detail, "type": kind}}
+        if (route := _image_route(request)) is not None and route[1] == 2:
+            body["summary"] = failed_summary(getattr(request.state, "image_requested", None), error_code)
+        response = JSONResponse(body, status_code=exc.status_code, headers=exc.headers)
         # Dependency cleanup can run before the exception handler prepares the response.
         with bind_case(getattr(request.state, "image_case", None)):
-            return image_response(request, response, error_code=detail.get("code", "http_error"),
+            return image_response(request, response, error_code=error_code,
                                   param=safe_field_name(detail.get("param"), ImageRequest.model_fields))
 
     @app.exception_handler(RequestValidationError)
@@ -225,7 +242,6 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         return {"object": "list", "data": [{"id": model, "object": "model",
                 "created": 0, "owned_by": "chatgpt-web-image"} for model in IMPLEMENTED_WEB_MODELS]}
 
-    @app.post("/v1/images/generations", dependencies=[Depends(authenticate)])
     def generate(payload: ImageRequest, request: Request):
         request.state.image_case.model = payload.model
         payload._sub2api_request_id = request.state.image_request_id
@@ -233,14 +249,19 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         request.state.image_requested = payload.n
         request.state.image_stage = "dispatch"
         response = None
+        summary = None
+        if request.state.image_version == 2:
+            payload._dispatch_outcome = DispatchOutcome()
         try:
             if app.state.accounts is not read_dispatch_pool and not app.state.accounts():
                 raise NoAccountsConfigured()
             data = app.state.generate(payload)[:payload.n]
             request.state.image_stage = "response"
+            if data and payload._dispatch_outcome is not None:
+                summary = completed_summary(payload.n, len(data), payload._dispatch_outcome.stop_reason)
             if payload.stream and data:
                 event = "image_edit.completed" if isinstance(payload, ImageEditRequest) else "image_generation.completed"
-                response = completed_image_response(data, event, payload.output_format)
+                response = completed_image_response(data, event, payload.output_format, summary=summary)
         except NoAccountsConfigured:
             raise failure(503, "upstream_not_configured", "Import a ChatGPT account first.") from None
         except CapacityError as exc:
@@ -267,10 +288,12 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
             raise _result_failure()
         if response is None:
             # Encode image base64 in this worker thread, keeping the event loop free.
-            response = JSONResponse({"created": int(time.time()), "data": data})
+            body = {"created": int(time.time()), "data": data}
+            if summary is not None:
+                body["summary"] = summary
+            response = JSONResponse(body)
         return image_response(request, response, images=len(data))
 
-    @app.post("/v1/images/edits", dependencies=[Depends(authenticate)])
     async def edit(request: Request):
         try:
             edit_uploads.acquire_nowait()
@@ -298,6 +321,13 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
                                     getattr(request.state, "image_upload_bytes", 0))
         return await anyio.to_thread.run_sync(generate, payload, request)
 
+    for path, (route, version) in _IMAGE_ROUTES.items():
+        if version == 1 or enable_v2:
+            handler = edit if route == "edit" else generate
+            app.add_api_route(path, handler, methods=["POST"], dependencies=[Depends(authenticate)])
+    if enable_v2:
+        app.add_api_route("/v2/models", models, methods=["GET"], dependencies=[Depends(authenticate)])
+
     if management:
         http_management_api.mount(app, management, api_key, http_dispatch.cancel_managed)
     return app
@@ -311,4 +341,5 @@ def application() -> FastAPI:
                       batch_concurrency=int(os.environ.get("CGIMG_BATCH_CONCURRENCY", "1")),
                       batch_two_canary_percent=int(os.environ.get("CGIMG_BATCH_TWO_CANARY_PERCENT", "0")),
                       admission_wait_secs=int(os.environ.get("CGIMG_ADMISSION_WAIT_SECS", "0")),
+                      enable_v2=os.environ.get("CGIMG_ENABLE_IMAGE_API_V2") == "1",
                       management=http_management_api.Settings.from_env())
