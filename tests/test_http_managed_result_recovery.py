@@ -23,7 +23,7 @@ RESULT_PATH = "/backend-api/conversation/this-submission"
 @pytest.mark.parametrize("case", [
     "late_image", "late_download", "never_ready", "already_polled", "polled_late_image", "polled_missing_file",
     "no_id", "nested_untrusted_id", "conflicting_ids",
-    "plain_chat", "missing_done", "reset", "stream_block", "poll_block", "revoked", "expired",
+    "plain_chat", "missing_done", "reset", "stream_block", "poll_block", "terminal_error", "revoked", "expired",
     "explicit_refusal", "error_envelope", "wrapped_error",
     "local_desktop", "local_project", "local_script", "local_tool_late", "local_tool_missing", "local_tool_no_id",
 ])
@@ -126,6 +126,11 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
         user_id = submitted_user["id"]
         mapping = {user_id: {"id": user_id, "parent": None, "message": submitted_user}}
         document = {"conversation_id": "this-submission", "current_node": user_id, "mapping": mapping}
+        if case == "terminal_error":
+            document["current_node"] = "reply"
+            mapping["reply"] = {"parent": user_id, "message": {
+                "author": {"role": "assistant"}, "metadata": {"is_error": True},
+                "status": "finished_successfully", "channel": "final", "end_turn": True}}
         if case == "poll_block":
             document["current_node"] = "reply"
             mapping["reply"] = {"id": "reply", "parent": user_id, "message": {
@@ -159,7 +164,7 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
     backend.download_image_bytes = download
     errors = {"stream_block": vendor.ImageContentPolicyError, "poll_block": vendor.ImageContentPolicyError,
               "revoked": managed.UpstreamIssue, "reset": IncompleteRead, "already_polled": vendor.ImagePollTimeoutError,
-              "polled_missing_file": ImageResultError}
+              "polled_missing_file": ImageResultError, "terminal_error": ImageResultError}
     payload = ImageRequest(prompt="Draw a red square")
     parent = SimpleNamespace(purpose="generate", image_route="generation", image_format="png",
                              image_upscale="auto", image_outcome="success" if succeeds else "failure")
@@ -196,11 +201,15 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
             assert work.poll_evidence["accepted"] == work.poll_evidence["candidates"] == 1
         if case == "poll_block":
             assert work.poll_evidence["policy_match"] is True
+        if case == "terminal_error":
+            assert diag.result_error(parent).reason == "image_upstream_turn_error"
+            assert work.poll_evidence["turn_check"] == "confirmed"
+            assert work.poll_evidence["notice_hint"] == "empty"
     assert [call for call in calls if call[0] == "POST"] == [("POST", PREPARE), ("POST", SUBMIT)]
     if after_poll:
         assert len(reads) == 5  # The vendor window and one final GET of the same submission.
-    elif succeeds or case == "poll_block":
-        assert len(reads) == (2 if succeeds else 1)
+    elif succeeds or case in {"poll_block", "terminal_error"}:
+        assert len(reads) == (1 if case == "poll_block" else 2)
     elif case == "local_tool_missing":
         assert reads
         assert all(started < work.deadline for started in reads)
@@ -211,7 +220,7 @@ def test_completed_tool_result_is_recovered_on_the_same_submission(tmp_path, mon
     timings = timing["timing_ms"]
     if after_poll:
         assert 0 <= timings["result_recovery"] <= 3000
-    elif succeeds:
+    elif succeeds or case == "terminal_error":
         assert timings["result_recovery"] == 1000
     elif case in {"never_ready", "local_tool_missing"}:
         assert 0 < timings["result_recovery"] <= 3000

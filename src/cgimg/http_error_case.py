@@ -28,6 +28,8 @@ _FINDINGS = {
     "text_only_response": ("上游只返回文字", "核对事件流中的工具调用和图片引用标志。"),
     "image_request_timeout": ("图服报告请求超时", "对照调度和工作进程记录定位超时阶段。"),
     "image_result_missing": ("未获得可交付的图片", "检查流结束标志、图片引用、轮询与补查结果。"),
+    "image_upstream_turn_error": ("连续两次确认上游本轮已出错结束，未返回图片",
+                                  "先查 poll.turn_code 和 turn_type，再按 notice_hint 和 notice_fingerprint 比对同类错误。"),
     "request_deadline": ("请求共享时间预算耗尽", "按批次对照等位、已完成的尝试及剩余时间。"),
     "worker_timeout": ("图服工作进程超过时限", "检查进程最后阶段和未完成的读取或处理。"),
     "mixed_worker_errors": ("同批出现多种错误", "按 attempt_id 分别核对失败阶段和终止原因。"),
@@ -101,6 +103,23 @@ def _failure(row, timings):
     return detail
 
 
+def _turn_details(failures):
+    hints = {"policy": "文案含审核相关字样，未匹配已知拒绝规则", "quota": "文案提到额度",
+             "busy": "文案提到服务繁忙", "rate_limit": "文案提到限流", "timeout": "文案提到超时",
+             "empty": "没有可识别的错误文案", "unknown": "文案未命中已知类别", "echo": "疑似回显输入"}
+    polls = [f["poll"] for f in failures if f.get("poll", {}).get("turn_check") == "confirmed"]
+    if len(polls) != 1:
+        return ""
+    poll = polls[0]
+    details = []
+    for key, label in (("turn_code", "子码"), ("turn_type", "类型")):
+        if value := poll.get(key):
+            details.append(f"上游{label}为 {value}" if value != "other" else f"上游{label}未列入白名单")
+    if hint := hints.get(poll.get("notice_hint")):
+        details.append(hint)
+    return "".join("，" + detail for detail in details)
+
+
 def explain_case(rows, reason, outcome):
     """Rows are revalidated and sorted by observation time by the archive reader."""
     timings = {r["attempt_id"]: r for r in rows if r["event"] == "image_worker_timing" and "attempt_id" in r}
@@ -131,6 +150,9 @@ def explain_case(rows, reason, outcome):
         limits.append("会话级任务信号可能来自其他轮次。")
     if reason in ("content_policy_violation", "upstream_refusal") and not policy_match:
         limits.append("拒绝回复本身不能证明触发了内容审核。")
+    if reason == "image_upstream_turn_error":
+        finding += _turn_details(failures)
+        limits.append("未命中明确的拒绝或额度规则。文案线索和指纹只用于排查，不能单独确定上游原因。")
     if any("attempt_id" not in f for f in failures):
         limits.append("部分失败缺少尝试标识，无法关联对应的阶段耗时。")
     first = next((r for r in rows if is_incident(r)), {})

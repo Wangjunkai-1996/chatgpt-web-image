@@ -95,6 +95,8 @@ def test_managed_worker_copies_correlation(monkeypatch):
     ("stream", "text_only_response", 502, "image_text_only", None),
     ("generate", "image_result_missing", 502, "image_result_missing", None),
     ("edit", "image_result_missing", 502, "image_result_missing", None),
+    ("edit", "image_upstream_turn_error", 502, "image_upstream_turn_error", None),
+    ("generate", "image_upstream_turn_error", 502, "image_upstream_turn_error", None),
     ("edit", "upstream_quota_exhausted", 502, "image_upstream_quota_exhausted", None),
     ("generate", "content_policy_violation", 400, "content_policy_violation", None),
     ("stream", "content_policy_violation", 400, "content_policy_violation", None),

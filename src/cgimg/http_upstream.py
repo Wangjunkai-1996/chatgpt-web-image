@@ -14,6 +14,7 @@ from cgimg.http_image_recovery import recover_image_result
 from cgimg.http_poll_trace import checkpoint, observe_reads
 from cgimg.http_image_trace import ImageResultError
 from cgimg.http_quota_preflight import preflight_last_image, read_binding_proof
+from cgimg.http_turn_failure import check_empty_turn
 from cgimg.http_upstream_transport import _safe_json, classify, install_hooks
 from cgimg.http_upstream_errors import UpstreamHTTPError, transport_code
 
@@ -144,6 +145,10 @@ def outputs(work, request):
                 raise ImageContentPolicyError("Image request blocked by upstream moderation.", conversation_id) from exc
             if exc.reason == "image_result_missing":
                 checkpoint(work, tool_failure=True)
+            if exc.reason == "image_upstream_turn_error":
+                # The vendor retries arbitrary exceptions even after a terminal
+                # result. Unwrap its stop signal before timeout handling below.
+                raise ImagePollTimeoutError("Image turn ended.", conversation_id) from exc
             return [], []
         finally:
             polled_conversation = None
@@ -155,6 +160,7 @@ def outputs(work, request):
         if conversation_id and message_id and isinstance(document, dict):
             if (conversation_id != polled_conversation
                     or any(document[key] != conversation_id for key in ("id", "conversation_id") if key in document)):
+                work.pending_turn_error = None
                 return ""
             if "current_node" in document:
                 evidence = getattr(work, "upstream_evidence", {})
@@ -162,8 +168,11 @@ def outputs(work, request):
                                           check_quota=evidence.get("saw_done") and not evidence.get("saw_image_ref"))
                 if refusal:
                     checkpoint(work, refusal_seen=True)
+                else:
+                    check_empty_turn(work, document, conversation_id)
                 return refusal
         # Keep explicit moderation for older responses without a turn graph.
+        work.pending_turn_error = None
         return poll_policy_error(document)
 
     backend._poll_image_results = poll_result
@@ -206,6 +215,8 @@ def outputs(work, request):
             raise terminal_result from None
         except ImagePollTimeoutError as exc:
             last_id = last_id or exc.conversation_id
+            if terminal_result is not None:
+                raise terminal_result from None
             if not success and deadline is not None and not getattr(exc, "task_error", None) and exc.conversation_id:
                 recovered = recover_image_result(work, backend, last_output,
                                                  timed_out_conversation=exc.conversation_id, model=request.model)

@@ -11,6 +11,7 @@ RESULT_ERROR_CODES = {
     "local_file_required": "image_local_file_required",
     "text_only_response": "image_text_only",
     "image_result_missing": "image_result_missing",
+    "image_upstream_turn_error": "image_upstream_turn_error",
     "result_poll_timeout": "image_request_timeout",
     "upstream_quota_exhausted": "image_upstream_quota_exhausted",
 }

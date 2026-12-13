@@ -1,6 +1,7 @@
 """Closed vocabulary for private image diagnostics. Never keep response text or identifiers."""
 from cgimg.http_image_trace import RESULT_ERROR_CODES
 from cgimg.http_managed_schema import OBSERVATION_CODES, OBSERVATION_STAGES
+from cgimg.http_turn_evidence import TURN_VALUES, valid_notice_fingerprint
 
 LOCAL_CODES = {"worker_timeout", "worker_failed", "lease_revoked", "invalid_image",
                "no_image", "worker_interrupted", "upscale_failed"}
@@ -26,6 +27,9 @@ _COUNTS = ("reads", "read_errors", "matched_reads", "task_reads", "task_read_err
 _STATUS = ("pending", "queued", "running", "in_progress", "finished_successfully", "completed",
            "failed", "error", "cancelled", "other")
 _VALUES = {
+    **TURN_VALUES,
+    "turn_check": ("nonterminal", "not_visible", "tool_input", "image_seen", "pending_work",
+                   "stream_unverified", "confirming", "confirmed"),
     "turn": ("matched", "unmatched", "missing_ids", "missing_graph", "wrong_conversation"),
     "role": ("user", "assistant", "tool", "other"),
     "channel": ("commentary", "final", "other"),
@@ -38,9 +42,9 @@ CHANGE_LIMIT = 8
 _CHANGE_KEYS = {
     "task": ("task", "task_error_seen", "task_image_seen"),
     "turn": ("turn", "role", "channel", "status", "is_error", "hidden", "end_turn", "candidates",
-             "turn_error_seen", "turn_image_seen", "policy_match"),
+             "turn_error_seen", "turn_image_seen", "policy_match", *TURN_VALUES, "notice_fingerprint"),
     "recovery": ("recovery", "accepted"),
-    "poll": ("accepted", "policy_match", "refusal_seen", "tool_failure", "timeout_with_task_error"),
+    "poll": ("accepted", "policy_match", "refusal_seen", "tool_failure", "timeout_with_task_error", "turn_check"),
 }
 _READ_ERRORS = {"upstream_timeout", "upstream_connection_error", "upstream_http_error",
                 "upstream_response_invalid", "upstream_stream_error", "upstream_transport_error", "unknown"}
@@ -56,6 +60,8 @@ def _poll_fields(value):
     if not isinstance(value, dict):
         return {}
     result = {key: value[key] for key in _FLAGS if type(value.get(key)) is bool}
+    if valid_notice_fingerprint(value.get("notice_fingerprint")):
+        result["notice_fingerprint"] = value["notice_fingerprint"]
     for key in _COUNTS:
         if type(count := value.get(key)) is int and count >= 0:
             result[key] = min(count, 99_999_999)

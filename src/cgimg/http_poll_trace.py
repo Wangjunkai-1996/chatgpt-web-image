@@ -5,6 +5,7 @@ import time
 from cgimg import http_diagnostics as diag
 from cgimg.http_image_evidence import CHANGE_LIMIT, safe_change, safe_poll
 from cgimg.http_image_poll import _active_turn, _asset_pointers, explicit_policy_block
+from cgimg.http_turn_evidence import TURN_VALUES, turn_evidence
 from cgimg.http_upstream_errors import transport_code
 
 
@@ -114,6 +115,8 @@ def _document_summary(work, document, conversation_id):
     metadata = reply.get("metadata")
     if isinstance(metadata, dict):
         result.update(is_error=metadata.get("is_error"), hidden=metadata.get("is_visually_hidden_from_conversation"))
+        if result["role"] == "assistant" and result["is_error"] is True and not result["hidden"]:
+            result.update(turn_evidence(reply, nodes[message_id]["message"]))
     candidates = 0
     for node in nodes.values():
         message = node["message"]
@@ -153,11 +156,13 @@ def observe_reads(backend, work):
         try:
             value = get_document(conversation_id)
         except Exception as exc:
+            work.pending_turn_error = None
             _read_error(work, "turn", exc)
             raise
         with suppress(Exception):
             # Last-read attributes must not leak into a later, unrelated or incomplete document.
-            for key in ("role", "channel", "status", "is_error", "hidden", "end_turn", "candidates"):
+            for key in ("role", "channel", "status", "is_error", "hidden", "end_turn", "candidates",
+                        *TURN_VALUES, "notice_fingerprint", "turn_check"):
                 getattr(work, "poll_evidence", {}).pop(key, None)
             checkpoint(work, source="turn", reads=_increment(work, "reads"),
                        **_document_summary(work, value, conversation_id))

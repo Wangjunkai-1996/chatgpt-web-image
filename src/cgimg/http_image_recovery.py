@@ -7,6 +7,7 @@ from cgimg.http_image_poll import is_policy_refusal, recovery_image_ids
 from cgimg.http_image_trace import ImageResultError, is_image_quota_reply, needs_local_file
 from cgimg.http_managed import may_have_submitted
 from cgimg.http_poll_trace import checkpoint
+from cgimg.http_turn_failure import check_empty_turn
 
 
 def recover_image_result(work, backend, last_output, *, timed_out_conversation=None, model=None):
@@ -71,6 +72,7 @@ def recover_image_result(work, backend, last_output, *, timed_out_conversation=N
                 checkpoint(work, accepted=len(files) + len(sediments),
                            recovery="resolving" if files or sediments else "no_output")
                 if files or sediments:
+                    work.pending_turn_error = None
                     diag.enter(work, "download")
                     urls = backend.resolve_conversation_image_urls(conversation_id, files, sediments, poll=False)
                     checkpoint(work, recovery="downloading" if urls else "no_url")
@@ -88,6 +90,8 @@ def recover_image_result(work, backend, last_output, *, timed_out_conversation=N
                         error = ImageResultError("image_result_missing")
                         diag.capture(work, error, stage="download", code="no_image", terminal_reason=error.reason)
                         raise error
+                else:
+                    check_empty_turn(work, document, conversation_id)
                 if after_poll or not evidence.get("tool_invoked"):
                     break
                 delay = config.image_poll_interval_secs

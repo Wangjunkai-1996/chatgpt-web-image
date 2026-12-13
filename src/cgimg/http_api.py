@@ -41,6 +41,7 @@ _IMAGE_RESULT_MESSAGES = {
     "Describe the desired image directly and include any required visual references.",
     "image_result_missing": "The upstream signaled an image result or tool activity, "
     "but no image was available to return.",
+    "image_upstream_turn_error": "The upstream ended the image request with an error and returned no image.",
     "result_poll_timeout": "The upstream did not return an image before result polling timed out. "
     "The generation outcome is unknown.",
     "upstream_quota_exhausted": "The upstream account reported insufficient image generation quota. "

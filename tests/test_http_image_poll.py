@@ -34,11 +34,13 @@ POLICY_NOTICE_ZH = "非常抱歉，生成的图片可能违反了我们的内容
     "direct_refusal", "structured_block", "edit_rewritten", "intermediate_error", "busy_partial", *PROGRESS_TEXT,
     "policy_zh", "policy_zh_fallback", "policy_zh_commentary", "policy_zh_unmarked", "policy_zh_in_progress",
     "policy_zh_quoted", "policy_zh_other_branch", "policy_zh_commentary_hidden", "policy_zh_commentary_open",
+    "terminal", "terminal_fallback", "terminal_late_image", "terminal_changed", "terminal_active_task",
 ])
 def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_path, backend, outcome):
     from services import openai_backend_api as vendor
 
     confirmed_policy = outcome in {"policy_zh", "policy_zh_fallback", "policy_zh_commentary"}
+    confirmed_error = outcome in {"terminal", "terminal_fallback", "terminal_changed"}
     prompt = "Draw an insurance policy booklet"
     if outcome == "policy_zh_quoted":
         prompt += f' with the text "{POLICY_NOTICE_ZH}"'
@@ -62,10 +64,11 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
 
     clock = SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[0], sleep=advance)
     monkeypatch.setattr(vendor, "time", clock)
-    if confirmed_policy:
+    if confirmed_policy or outcome.startswith("terminal"):
         monkeypatch.setattr(adapter.conversation, "time", clock)
         monkeypatch.setitem(config.data, "image_poll_initial_wait_secs", 10)
-    if outcome == "policy_zh_fallback":
+        monkeypatch.setitem(config.data, "image_poll_interval_secs", 10)
+    if outcome in {"policy_zh_fallback", "terminal_fallback"}:
         backend.resolve_conversation_image_urls = lambda *_a, **_kw: []
     if outcome == "late_tool_error":
         work.deadline = 10.0
@@ -128,6 +131,12 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
             parent = node
 
         append("args", args)
+        if outcome.startswith("terminal") and (confirmed_error or len(polls) == 1 or outcome == "terminal_active_task"):
+            leaf = "superseded" if outcome == "terminal_changed" and len(polls) == 1 else "error"
+            append(leaf, {"author": {"role": "assistant"}, "recipient": "all", "channel": "commentary",
+                          "status": "finished_successfully", "end_turn": True,
+                          "metadata": {"is_error": True, "error": {"code": "private-code", "type": "server_error"}},
+                          "content": {"content_type": "text", "parts": ["private-notice 可能涉及内容政策"]}})
         if outcome.startswith("busy") or outcome == "mixed_text" or outcome in PROGRESS_TEXT:
             append("service", busy)
         if outcome == "unnamed_tool_error":
@@ -142,7 +151,8 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
         elif outcome == "late_tool_error":
             if len(polls) > 2:
                 append("failed", {"author": {"role": "tool", "name": "image_gen"}, "status": "cancelled"})
-        elif outcome not in {"timeout", "busy_timeout", "task_error_timeout"} and len(polls) > 1:
+        elif not confirmed_error and outcome not in {"timeout", "busy_timeout", "task_error_timeout"} and len(polls) > (
+                2 if outcome == "terminal_active_task" else 1):
             append("image", final)
         if outcome == "wrong_branch_tool":
             mapping["sibling"] = {"parent": user_id, "message": {
@@ -151,6 +161,8 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
 
     backend._get_conversation = poll
     backend._query_backend_tasks = lambda **_: []
+    if outcome == "terminal_active_task":
+        backend._query_backend_tasks = lambda **_: [{"conversation_id": "one-conversation", "status": "running"}]
     if outcome == "task_error_timeout":
         backend._query_backend_tasks = lambda **_: [{"conversation_id": "one-conversation", "image_gen_message": {
             "metadata": {"is_error": True}, "content": {"content_type": "text", "parts": ["private task error"]}}}]
@@ -160,7 +172,23 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
                                             file_name="ref.png", width=4, height=4, file_size=100)
     payload = (ImageRequest(prompt=prompt) if outcome in {"generation", "policy_zh", "policy_zh_fallback"} else
                ImageEditRequest(prompt=prompt, reference_images=("data:image/png;base64," + encoded,)))
-    if confirmed_policy or outcome in {"refused", "tool_error", "late_tool_error", "sse_blocked",
+    if confirmed_error:
+        with pytest.raises(ImageResultError) as failure:
+            adapter.generate_images(payload, work)
+        assert failure.value.reason == "image_upstream_turn_error"
+        assert len(polls) == (3 if outcome == "terminal_changed" else 2)
+        assert now[0] == poll_times[-1]
+        assert now[0] - poll_times[0] == pytest.approx(10 * (len(polls) - 1))
+        evidence = work.poll_evidence
+        assert evidence["turn_check"] == "confirmed" and evidence["accepted"] == 0
+        assert evidence["turn_code"] == "other" and evidence["turn_type"] == "server_error"
+        assert evidence["notice_hint"] == "policy" and "policy_match" not in evidence
+        assert "private-" not in json.dumps(evidence)
+        usage.finish(work, "no_image", exit_code=0)
+        event, = managed.query("model-test", 1)["row"]["recent_usage"]
+        assert event["charge"] == "unknown" and event["diagnostic"]["code"] == failure.value.reason
+        assert event["diagnostic"]["stage"] == "poll" and "image_poll_timeout" not in event
+    elif confirmed_policy or outcome in {"refused", "tool_error", "late_tool_error", "sse_blocked",
                                        "busy_and_refused", "mixed_text", "direct_refusal", "structured_block"}:
         typed_result = confirmed_policy or outcome in {"tool_error", "late_tool_error"}
         error = ImageResultError if typed_result else vendor.ImageContentPolicyError
@@ -203,7 +231,7 @@ def test_managed_poll_distinguishes_tool_input_from_refusal(monkeypatch, tmp_pat
         assert now[0] == config.image_poll_timeout_secs
     else:
         assert adapter.generate_images(payload, work)[0]["b64_json"]
-        assert len(polls) == 2
+        assert len(polls) == (3 if outcome == "terminal_active_task" else 2)
     assert all(value == "one-conversation" for value in polls)
     assert [urlsplit(url).path for _, url, _ in backend.session.calls] == [PREPARE, SUBMIT]
 
