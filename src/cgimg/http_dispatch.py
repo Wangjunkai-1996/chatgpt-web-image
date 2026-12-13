@@ -34,6 +34,8 @@ _QUOTA_REJECTIONS = {"quota_zero", "quota_stale"}
 _CONFIRMED_QUOTA_REJECTIONS = {"quota_zero", "quota_exhausted"}
 _MAX_RESELECTION_ROUNDS = 3
 _LOCK_WAIT_SECS = 0.1
+# Once we have a result, allow brief contention across all remaining waves.
+_PARTIAL_LOCK_WAIT_SECS = 0.5
 _LOCK_RECHECK_SECS = 0.01
 _BUSY_ALTERNATIVES = {"active_worker", "alias_conflict", "generation_lease", "other_lease",
                       "maintenance_lease", "pending_generation_lease", "retained_generation_lease"}
@@ -378,9 +380,9 @@ class Dispatcher:
                 self._active[reservation.identifier] = reservation
             return chosen
 
-    def _wait_for_storage(self, started, timings, check_deadline):
+    def _wait_for_storage(self, started, timings, check_deadline, lock_budget):
         # Count the failed lock attempt and the actual sleep against one request budget.
-        storage_deadline = started + (_LOCK_WAIT_SECS - timings["pool_lock_wait_ms"] / 1000)
+        storage_deadline = started + (lock_budget - timings["pool_lock_wait_ms"] / 1000)
         try:
             remaining = check_deadline(storage_deadline)
             if (self._storage_waiters >= min(self.max_concurrency, 4)
@@ -396,7 +398,7 @@ class Dispatcher:
         finally:
             timings["pool_lock_wait_ms"] += (time.monotonic() - started) * 1000
 
-    def _reserve_with_wait(self, count, rejected_aliases, payload, timings, wait_phase, continuation):
+    def _reserve_with_wait(self, count, rejected_aliases, payload, timings, wait_phase, *, continuation, lock_budget):
         deadline = payload._deadline
         capacity_error = None
 
@@ -419,7 +421,7 @@ class Dispatcher:
                     try:
                         return self._reserve(count, rejected_aliases, timings, check_deadline)
                     except PoolLockBusy:
-                        self._wait_for_storage(started, timings, check_deadline)
+                        self._wait_for_storage(started, timings, check_deadline, lock_budget)
                     except CapacityError as exc:
                         if exc is capacity_error:
                             raise
@@ -528,7 +530,8 @@ class Dispatcher:
                     remaining_time(payload)
                     reservations = self._reserve_with_wait(
                         limit, excluded_aliases, payload, timings, wait_phase,
-                        continuation=self.batch_concurrency == 1 and continuing)
+                        continuation=self.batch_concurrency == 1 and continuing,
+                        lock_budget=_PARTIAL_LOCK_WAIT_SECS if data else _LOCK_WAIT_SECS)
                 except Exception as exc:
                     stop_reason = _reservation_stop_reason(exc)
                     if isinstance(exc, CapacityError):

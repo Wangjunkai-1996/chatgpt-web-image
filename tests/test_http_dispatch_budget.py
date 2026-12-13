@@ -101,6 +101,7 @@ def test_full_waiter_limit_does_not_consume_admission_slot(scheduler, monkeypatc
 def test_storage_budget_is_shared_across_batches(scheduler, clock, monkeypatch):
     dispatcher, runner, load, events = scheduler
     monkeypatch.setattr(dispatch, "_LOCK_WAIT_SECS", 0.125)
+    monkeypatch.setattr(dispatch, "_PARTIAL_LOCK_WAIT_SECS", 0.125)
     monkeypatch.setattr(dispatch, "_LOCK_RECHECK_SECS", 0.0625)
     load.side_effect = [dispatch.PoolLockBusy,
                         SimpleNamespace(rows=accounts(1), candidates=accounts(1), configured=1,
@@ -117,3 +118,34 @@ def test_storage_budget_is_shared_across_batches(scheduler, clock, monkeypatch):
     assert events[0]["initial_wait_ms"] == events[0]["continuation_wait_ms"] == 0
     assert load.call_count == 3 and not dispatcher._storage_waiters
     runner.assert_called_once()
+
+
+@pytest.mark.parametrize("release_after,remaining,expected,stop", [
+    (0.25, 2, 4, None),
+    (0.7, 2, 1, "pool_lock_busy"),
+    (0.25, 0.15, 1, "request_deadline"),
+])
+def test_batch_after_first_result(scheduler, clock, monkeypatch, release_after, remaining, expected, stop):
+    dispatcher, runner, load, events = scheduler
+    start = clock.now
+    request = payload(4)
+    request._deadline = start + remaining
+
+    def snapshot(*, blocking):
+        assert not blocking
+        if runner.call_count == 1 and clock.now - start < release_after:
+            raise dispatch.PoolLockBusy
+        return SimpleNamespace(rows=accounts(1), candidates=accounts(1), configured=1,
+                               excluded=Counter(), lock_wait_ms=0)
+
+    def wake(timeout):
+        assert 0 < timeout <= dispatch._LOCK_RECHECK_SECS
+        clock.now += timeout
+
+    load.side_effect = snapshot
+    monkeypatch.setattr(dispatcher._lock, "wait", wake)
+    assert dispatcher.generate(request) == image("0") * expected
+    assert runner.call_count == expected
+    assert events[0].get("stop_reason") == stop
+    assert events[0]["initial_wait_ms"] == events[0]["continuation_wait_ms"] == 0
+    assert not dispatcher._storage_waiters and not dispatcher._active
