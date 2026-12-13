@@ -16,7 +16,33 @@
 
 网关负责人提交至少一个 v1 无法兼容解决的实例和可验证的消费行为。记录试用入口、直连调用方、脚本、低频周期、负责人、基线、复核日及清理清单。若无明确收益或无法隔离试用流量，继续用 v1，跳过后续迁移。
 
+### 第五阶段离线评估
+
+2026-12-13 · 图服基线 `42d19e2` · 本地 Sub2API `release/v0.2.29-kkai` 的 `87a125fd2321f43bf597d8be79d4fb69d3195264`。以下使用合成图片和进程内请求。
+
+| 对照样本 | 实际验证 |
+|---|---|
+| 请求 4 张，完整 JSON 返回 2 张 | 图服生成、编辑均返回 HTTP 200 和两张 PNG。网关用相同的 JSON 响应夹具跑 `ForwardImages`，验证普通请求和 `stream=true` 的多图请求均只访问替身一次，输出 HTTP 200，`ImageCount=2`，响应为 JSON。网关源码中的按图计费也使用该张数。 |
+| 两个完整事件后断流 | 图服 ASGI 回归分别在第一、第二个完成事件后中断，确认此时无 `[DONE]`。跨块 PNG 仍组成一个完整事件。网关源码显示私有多图流式请求改走 JSON，私有单图 SSE 在解析事件前按结果未知处理。通用 SSE 的干净 EOF 不检查 `[DONE]`。 |
+| 无可用账号或轮询超时，均完整返回 2/4 | 生成、编辑各走 JSON 与 SSE，共四组对照、八次请求。固定时间戳和图片字节后，两种原因的 v1 响应状态、响应头和正文相同。完整 SSE 恰有两个逐图完成事件和一个 `[DONE]`。每笔只记一条 `image_request_result`，以请求 UUID 和 `case_id` 关联 `image_request_admission.stop_reason`，可区分 `no_eligible_accounts` 和 `result_poll_timeout`。 |
+
+[图服对照用例](../../../tests/test_http_api_migration.py)也验证了 `events.jsonl` 中没有合成提示词、凭据、邮箱和图片。按[部署指南](../../../deploy/README.md#L230)查询时，一个网关请求 UUID 可能有多个图服 `case_id`，逐个核对。若相关事件因关闭留存或轮转而无法查到，原因记为 `unknown`。
+
+Sub2API 的接收点位于该基线的 `backend/internal/service/openai_images.go`。`ForwardImages` 从第 829 行将多图流式请求转为上游 JSON，第 1470 行的 `webImageResponseOutputs` 按 `data[]` 中非空字符串类型的 `b64_json` 计数。成功体允许附加字段。`openai_images_failure.go` 第 331 行的 `webImageResultError` 要求顶层仅含 `error`，且只映射它能识别的私有结果错误。网关验证使用临时 Go overlay 和内存 HTTP 替身，覆盖接收、转发与返回张数。生产链路、实际账单、网关 SSE 接收及外部直连调用方未做动态验证。
+
+**决策 · 保留 v1。** 现有网关的交付和计数逻辑无需区分这两种停止原因，事后排查可以查留存诊断。缺失图片的上游结果仍未确认，停止原因不能单独作为补发或调整计量的依据。若有具名调用方需要在当次响应中区分原因，并能提供可复现的处理差异及现有契约无法满足的证据，再复评 v2。双版试用和退役仍按原规格执行。
+
+```sh
+CGIMG_TASK_TIMEOUT=0 .venv/bin/python -B -m pytest -q -p no:cacheprovider --tb=short tests/test_http_api_migration.py
+.venv/bin/python -B -m pytest -q -p no:cacheprovider --tb=short tests/test_http_image_sse.py -k 'disconnect_under_backpressure or spanning_transport_chunks'
+env GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOVCS='*:off' GOFLAGS='' GOWORK=off go test -mod=readonly -overlay "$phase5_overlay" ./internal/service -run '^TestPhase5PrivateImagePartialJSON$' -count=1 -timeout=10s -v
+```
+
+上述三组分别通过 4、3、2 例。第三条在 Sub2API 的 `backend/` 下使用本机缓存的 Go 1.27.5。临时 overlay 复用 `openai_images_apikey_error_test.go` 的测试辅助函数，从图服用例取固定 PNG 和时间戳，给私有图服的 4 张请求注入两张 PNG 的 JSON 响应。分别设置 `stream=false` 和 `stream=true`，检查一次替身调用、HTTP 200、JSON 等值、`ImageCount=2` 和 `result.Stream == false`。该临时用例未写入网关仓库。Python 两组均有 Starlette TestClient 的既有弃用提醒。全量测试未运行。
+
 ### 同一执行结果，三个入口
+
+以下为通过收益验证后的候选实现。
 
 | 用途 | 来自 v1 的请求 | v2 候选入口 | 共享行为 |
 |---|---|---|---|
@@ -143,7 +169,7 @@ data: [DONE]
 | 冷缓存查模型、后台同步和预览、备用配置 | 最终请求路径正确，目录及原公开列表兼容 |
 | 退役后用原方法请求三个已移除路径 | 404，无重定向、无调度和业务执行。保留版三条路径与网关外部 v1 仍通过 |
 
-以下命令供实施后按项选择。先用首行核对受影响的直接调用方，将遗漏的替身模块纳入对应定向验证。后两条为待新增用例，Go 命令从 Sub2API 的 `backend/` 执行。确认已收集预期用例，退役后改跑保留版和旧路径负例。
+以下命令供实施后按项选择。先用首行核对受影响的直接调用方，将遗漏的替身模块纳入对应定向验证。图服 v1 对照已落在 `test_http_api_migration.py`，试用时再补 v2 样本与最后一条命令对应的网关用例。Go 命令从 Sub2API 的 `backend/` 执行。确认已收集预期用例，退役后改跑保留版和旧路径负例。
 
 ```sh
 rg -l 'app\.state\.generate|dispatcher\.generate' tests
