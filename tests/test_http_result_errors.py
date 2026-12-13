@@ -78,7 +78,7 @@ def _assert_failure(api, caplog, route, stream, reason, expected):
     }
     for marker in (KEY, "fixture-prompt", "fixture-internal-details", "fixture-unknown-reason", "data:image/"):
         assert marker not in response.text and marker not in caplog.text
-        assert marker not in str(response.headers)
+        assert all(marker not in name and marker not in value for name, value in response.headers.multi_items())
 
 
 @pytest.mark.parametrize("route", ["generate", "edit"])
