@@ -115,3 +115,62 @@ def test_deck_cli_passes_order_and_options(monkeypatch, tmp_path, command, modul
         options.update(aspect="3:4", thinking="standard", model="gpt-6", upscale=True, **overrides)
     assert cli.main(args) == 0
     engine.assert_called_once_with(*source, prompts, **options)
+
+
+@pytest.mark.parametrize("command,pages,missing,reset,existing", [
+    (command, *case)
+    for command in ("deck", "branded", "styled")
+    for case in [
+        ("ABCD", [], None, False),
+        ("AB", [3, 4], "RESET", False),
+        ("", [1, 2, 3, 4], "RESET", False),
+        ("", [1, 2, 3, 4], "RESET", True),
+    ]
+] + [
+    ("styled", "ACD", [2], None, False),
+    ("styled", "AC", [2, 4], "RESET", False),
+    ("styled", "AC", None, "RESET", False),  # Older result without page numbers.
+])
+def test_deck_cli_reports_delivery(monkeypatch, tmp_path, capsys, command, pages, missing, reset, existing):
+    module, name, source = {
+        "deck": (decks, "build_slide_deck", []),
+        "branded": (branding, "branded_deck", ["logo.png"]),
+        "styled": (branding, "styled_deck", ["reference.png"]),
+    }[command]
+    target = tmp_path / "deck.pptx"
+    if existing:
+        target.write_bytes(b"previous deck")
+    images = [f"{page}.png" for page in pages]
+    result = {"path": str(target) if pages else None, "image_paths": images, "incomplete": len(pages) < 4,
+              "generated": len(pages), "total": 4, "reset_at": reset}
+    if missing is not None:
+        result["missing_slides"] = missing
+    if source:
+        result["brand_colors"] = ["#446688", "#FFFFFF"]
+    build = Mock(return_value=result)
+    monkeypatch.setattr(module, name, build)
+
+    status = cli.main([command, *source, "--prompts", "A", "B", "C", "D", "--out", str(target)])
+    output = capsys.readouterr()
+    build.assert_called_once()
+    if pages:
+        assert status == 0
+        colors = ["brand_colors: #446688, #FFFFFF"] if source else []
+        assert output.out.splitlines() == [f"deck: {target}", *colors, *images]
+    else:
+        assert status == 1
+        assert not output.out
+        assert "No PPTX was written" in output.err
+        if existing:
+            assert target.read_bytes() == b"previous deck"
+        else:
+            assert not target.exists()
+    if len(pages) == 4:
+        assert not output.err
+        return
+    assert f"{len(pages)}/4" in output.err
+    assert ("quota resets at RESET" in output.err) == bool(reset)
+    if missing:
+        assert "missing slides " + ", ".join(map(str, missing)) in output.err
+    else:
+        assert "missing slides" not in output.err

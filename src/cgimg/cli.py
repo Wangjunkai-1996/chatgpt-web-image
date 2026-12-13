@@ -57,19 +57,23 @@ def _load_prompts(args: argparse.Namespace) -> list[str]:
     return prompts
 
 
-def _print_deck(result: dict, *, colors: bool = False) -> None:
-    """Print a deck result: path, optional brand colors, partial note, image paths."""
-    if result.get("path"):
-        print(f"deck: {result['path']}")
-    if colors and result.get("brand_colors"):
-        print(f"brand_colors: {', '.join(result['brand_colors'])}")
+def _print_deck(result: dict, *, colors: bool = False) -> int:
     if result.get("incomplete"):
         msg = f"[incomplete] {result['generated']}/{result['total']} slide(s) done"
+        if missing := result.get("missing_slides"):
+            msg += f", missing slides {', '.join(map(str, missing))}"
         if result.get("reset_at"):
-            msg += f"; quota resets at {result['reset_at']}"
+            msg += f", quota resets at {result['reset_at']}"
         print(msg, file=sys.stderr)
+    if not result.get("path"):
+        print("No PPTX was written for this run.", file=sys.stderr)
+        return 1
+    print(f"deck: {result['path']}")
+    if colors and result.get("brand_colors"):
+        print(f"brand_colors: {', '.join(result['brand_colors'])}")
     for p in result["image_paths"]:
         print(p)
+    return 0
 
 
 def _cmd_deck(args: argparse.Namespace) -> int:
@@ -79,8 +83,7 @@ def _cmd_deck(args: argparse.Namespace) -> int:
                               out_dir=args.out_dir, enhance=args.enhance, style=args.style,
                               brand_colors=brand_colors, reserve_corner=args.reserve_corner,
                               thinking=args.thinking, model=args.model, upscale=args.upscale)
-    _print_deck(result)
-    return 0
+    return _print_deck(result)
 
 
 def _cmd_ppt(args: argparse.Namespace) -> int:
@@ -92,11 +95,9 @@ def _cmd_ppt(args: argparse.Namespace) -> int:
 def _cmd_branded(args: argparse.Namespace) -> int:
     from cgimg.branding.deck import branded_deck
     result = branded_deck(args.logo_path, args.prompts, aspect=args.aspect,
-                          out_pptx=args.out, out_dir=args.out_dir,
-                          logo_position=args.position, logo_scale=args.scale,
-                          thinking=args.thinking, model=args.model, upscale=args.upscale)
-    _print_deck(result, colors=True)
-    return 0
+                          out_pptx=args.out, out_dir=args.out_dir, logo_position=args.position,
+                          logo_scale=args.scale, thinking=args.thinking, model=args.model, upscale=args.upscale)
+    return _print_deck(result, colors=True)
 
 
 def _cmd_styled(args: argparse.Namespace) -> int:
@@ -104,8 +105,7 @@ def _cmd_styled(args: argparse.Namespace) -> int:
     result = styled_deck(args.ref_image, args.prompts, aspect=args.aspect,
                          out_pptx=args.out, out_dir=args.out_dir,
                          thinking=args.thinking, model=args.model, upscale=args.upscale)
-    _print_deck(result, colors=True)
-    return 0
+    return _print_deck(result, colors=True)
 
 
 def main(argv: list[str] | None = None) -> int:

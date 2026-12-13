@@ -224,6 +224,8 @@ uv run cgimg styled reference-slide.png \
 
 `gen` and `deck` accept `--accent <hex>` (forces a brand color) and `--reserve-corner <pos>` (keeps a corner clear for a logo you add later; the model draws no logo/text there). `branded` and `styled` also accept `--aspect` and `--out-dir` (default `out`). They print the deck path and each generated image path.
 
+`deck`, `branded`, and `styled` exit with `0` when they write a complete or partial deck. A partial deck reports the original missing slide numbers on stderr when available. If quota runs out before any slide is ready, the commands now exit with `1` and preserve any existing deck. Automation should use the result of the current run and avoid automatic retries based on this exit code alone.
+
 ## Aspect ratios
 
 For single-image CLI and MCP calls, choose `16:9`, `1:1`, `3:4`, `9:16`, or `4:3`
