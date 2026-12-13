@@ -33,7 +33,7 @@ def generate_image(prompt: str, aspect: str = "16:9", n: int = 1,
                    model: str | None = None, upscale: bool = False) -> dict:
     """Generate PNG images using the chosen web composition ratio.
 
-    Use 16:9, 1:1, 3:4, 4:3, 9:16, or WxH to select the closest ratio.
+    Use 16:9, 1:1, 3:4, 4:3, 9:16, 3:2, 2:3, or WxH to select the closest ratio.
     The web backend determines the native pixel dimensions. Returns saved paths.
     Set upscale=True to double both native dimensions with local AI super-resolution.
 

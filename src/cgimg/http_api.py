@@ -29,7 +29,7 @@ from cgimg.http_image_summary import completed_summary, failed_summary
 from cgimg.http_image_trace import ImageResultError, REQUEST_ID_HEADER, request_id
 from cgimg.http_image_validation import ImageOptionError, ImageQuality, ImageStream, invalid_image_fields, safe_field_name
 from cgimg.http_result_errors import GENERATION_FAILED, RESULT_ERRORS, ResultErrorSpec
-from cgimg.sizes import resolve_size
+from cgimg.sizes import HTTP_SIZE_PRESETS, resolve_size
 from cgimg.super_resolution import SuperResolutionError
 
 _IMAGE_ROUTES = {
@@ -113,6 +113,7 @@ class ImageRequest(BaseModel):
     def valid_size(cls, value: str) -> str:
         if value == "auto":
             return "1:1"
+        value = HTTP_SIZE_PRESETS.get(value.strip().replace(" ", ""), value)
         width, height = map(int, resolve_size(value).split("x"))
         if min(width, height) < 64 or max(width, height) > 4096:
             raise ValueError("size dimensions must be between 64 and 4096")

@@ -71,6 +71,12 @@ def test_mixed_image_aliases_preserve_order(api):
     assert [base64.b64decode(value.partition(",")[2]) for value in seen[0].reference_images] == [png, jpeg]
 
 
+def test_edit_accepts_size_preset(api):
+    _, client, seen = api
+    assert post(client, fields={"size": "5:7"}).status_code == 200
+    assert seen[0].target_size == (1600, 2240)
+
+
 def test_forwarded_default_options_are_accepted(api):
     _, client, seen = api
     assert post(client, fields={"background": "auto", "moderation": "auto"}).status_code == 200

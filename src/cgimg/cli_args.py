@@ -10,7 +10,7 @@ from cgimg.types import Thinking
 
 PPTX_ASPECT_HELP = "slide ratio (16:9, 1:1, 3:4, or 9:16)"
 IMAGE_ASPECT_HELP = (
-    "web composition ratio (16:9, 1:1, 3:4, 4:3, 9:16, or closest to WxH, default 16:9). "
+    "web composition ratio (16:9, 1:1, 3:4, 4:3, 9:16, 3:2, 2:3, or closest to WxH, default 16:9). "
     "The web backend determines native pixels."
 )
 

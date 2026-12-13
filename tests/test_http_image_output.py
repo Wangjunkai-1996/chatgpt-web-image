@@ -75,7 +75,7 @@ def test_legacy_static_images_use_the_requested_format(fmt):
 
 
 @pytest.mark.parametrize("fmt", ["png", "jpeg", "webp"])
-def test_resize_fits_and_centers_without_distortion(fmt):
+def test_resize_preserves_alpha_without_adding_margins(fmt):
     buffer = io.BytesIO()
     Image.new("RGBA", (16, 8), (0, 0, 0, 128)).save(buffer, format="PNG")
     result = check(buffer.getvalue(), fmt, convert_static=True, target_size=(32, 32))
@@ -83,12 +83,23 @@ def test_resize_fits_and_centers_without_distortion(fmt):
         assert image.format == fmt.upper()
         assert image.size == (32, 32)
         if fmt == "jpeg":
-            assert image.getpixel((16, 0)) == (255, 255, 255)
-            assert image.getpixel((16, 16)) == (127, 127, 127)
+            assert image.getextrema() == ((127, 127),) * 3
         else:
-            alpha = image.getchannel("A")
-            assert alpha.getbbox() == (0, 8, 32, 24)
-            assert alpha.getpixel((16, 16)) == 128
+            assert image.getchannel("A").getextrema() == (128, 128)
+
+
+@pytest.mark.parametrize("portrait", [False, True])
+def test_explicit_size_center_crops_four_three_to_three_two(portrait):
+    source = Image.new("RGB", (144, 108), "red")
+    # A centered 3:2 crop removes six rows from each end, including both red bands.
+    source.paste("blue", (0, 3, 144, 105))
+    target = (1536, 1024)
+    if portrait:
+        source = source.transpose(Image.Transpose.TRANSPOSE)
+        target = target[::-1]
+    fitted = output._fit_static_image(source, target, "PNG", False)
+    assert fitted.size == target
+    assert fitted.getextrema() == ((0, 0), (0, 0), (255, 255))
 
 
 @pytest.mark.parametrize("fmt,target", [("png", (6, 12)), ("jpeg", None)])
@@ -133,14 +144,15 @@ def test_target_has_its_own_pixel_limit(monkeypatch):
         check(image_bytes(), "png", convert_static=True, target_size=(9, 6))
 
 
-@pytest.mark.parametrize("target,expected,uses_model", [
-    (None, (16, 12), True), ((30, 30), (30, 30), True), ((8, 8), (8, 8), False),
+@pytest.mark.parametrize("target,expected,model_input", [
+    (None, (16, 12), (8, 6)), ((30, 30), (30, 30), (6, 6)),
+    ((8, 8), (8, 8), (6, 6)), ((6, 6), (6, 6), None), ((16, 8), (16, 8), (8, 4)),
 ])
-def test_super_resolution_enlarges_content_before_fitting(monkeypatch, target, expected, uses_model):
+def test_super_resolution_crops_before_enlargement(monkeypatch, target, expected, model_input):
     calls = []
 
     def upscale(image, fitted_size):
-        calls.append(image.size)
+        calls.append((image.size, fitted_size))
         return Image.new("RGB", fitted_size, "red")
 
     monkeypatch.setattr(output.super_resolution, "upscale_to_fit", upscale)
@@ -150,11 +162,9 @@ def test_super_resolution_enlarges_content_before_fitting(monkeypatch, target, e
     assert metadata == {"size": f"{expected[0]}x{expected[1]}", "output_format": "png"}
     with Image.open(io.BytesIO(base64.b64decode(actual))) as image:
         assert image.size == expected
-        assert image.getpixel((image.width // 2, image.height // 2)) == (
-            (255, 0, 0) if uses_model else (0, 45, 78))
-        if target:
-            assert image.getpixel((0, 0)) == (255, 255, 255)
-    assert calls == ([(8, 6)] if uses_model else [])
+        color = (255, 0, 0) if model_input else (0, 45, 78)
+        assert image.getextrema() == tuple((v, v) for v in color)
+    assert calls == ([(model_input, expected)] if model_input else [])
 
 
 def test_only_actual_enlargement_waits_for_inference_slot(monkeypatch, tmp_path):

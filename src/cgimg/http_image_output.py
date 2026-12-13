@@ -41,28 +41,28 @@ def _fit_static_image(image: Image.Image, target_size: tuple[int, int] | None,
     mode = "RGBA" if transparent else "RGB"
     if image.mode != mode:
         image = image.convert(mode)
-    scale = min(width / image.width, height / image.height)
-    fitted_width = max(1, round(image.width * scale))
-    fitted_height = max(1, round(image.height * scale))
-    fitted_size = (fitted_width, fitted_height)
-    if upscale and scale > 1:
+    if upscale and (width > image.width or height > image.height):
+        # Crop before inference so even a panoramic target needs only a bounded canvas.
+        scale = max(width / image.width, height / image.height)
+        crop_width = max(1, round(width / scale))
+        crop_height = max(1, round(height / scale))
+        if image.size != (crop_width, crop_height):
+            left = (image.width - crop_width) // 2
+            top = (image.height - crop_height) // 2
+            image = image.crop((left, top, left + crop_width, top + crop_height))
         with inference_slot(trace):
             with diag.measure(trace, "upscale"):
                 try:
-                    image = super_resolution.upscale_to_fit(image, fitted_size)
+                    image = super_resolution.upscale_to_fit(image, target_size)
                 finally:
                     super_resolution.release_upscale_session()
-    elif image.size != fitted_size:
-        image = image.resize(fitted_size, Image.Resampling.LANCZOS)
-    if image.size == target_size and not flatten:
+    elif image.size != target_size:
+        image = ImageOps.fit(image, target_size, method=Image.Resampling.LANCZOS)
+    if not flatten:
         return image
 
-    if transparent and not flatten:
-        canvas = Image.new("RGBA", target_size)
-    else:
-        canvas = Image.new("RGB", target_size, "white")
-    offset = ((width - fitted_width) // 2, (height - fitted_height) // 2)
-    canvas.paste(image, offset, image.getchannel("A") if flatten else None)
+    canvas = Image.new("RGB", target_size, "white")
+    canvas.paste(image, mask=image.getchannel("A"))
     return canvas
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import logging
+from math import gcd
 import sys
 import time
 
@@ -18,7 +19,7 @@ from cgimg.http_web_gif import use_gif_results
 from cgimg.http_web_edit import use_edit_uploads
 from cgimg.http_upscale_slots import inference_slot
 from cgimg import http_diagnostics as diag, super_resolution
-from cgimg.sizes import resolve_size
+from cgimg.sizes import has_web_aspect, resolve_size
 from services.protocol import conversation
 from services.protocol.conversation import ConversationRequest, stream_image_outputs_with_pool
 
@@ -70,7 +71,13 @@ def _generate_images(payload, work, trace):
     size = resolve_size(payload.size)
     target_size = payload.target_size
     upscale = payload.allow_ai_upscale
-    request = ConversationRequest(model="gpt-image-2", prompt=_web_prompt(payload),
+    prompt = _web_prompt(payload)
+    if target_size is not None and not has_web_aspect(*target_size):
+        width, height = target_size
+        divisor = gcd(width, height)
+        prompt += f"\n\nUse a {width // divisor}:{height // divisor} aspect ratio for the image canvas."
+        size = None
+    request = ConversationRequest(model="gpt-image-2", prompt=prompt,
                                   images=list(getattr(payload, "reference_images", ())),
                                   size=size, n=payload.n,
                                   quality=payload.quality, response_format="b64_json")

@@ -41,9 +41,7 @@ def test_routes_run_the_local_model(monkeypatch, edit):
     with Image.open(io.BytesIO(base64.b64decode(data))) as image:
         assert image.format == "PNG"
         assert image.size == ((96, 96) if edit else (64, 48))
-        alpha = image.getchannel("A")
-        assert alpha.getpixel((32, 24)) == 128
-        assert alpha.getpixel((0, 0)) == (0 if edit else 128)
+        assert image.getchannel("A").getextrema() == (128, 128)
 
 
 def test_missing_runtime_aborts_before_web_generation(monkeypatch):

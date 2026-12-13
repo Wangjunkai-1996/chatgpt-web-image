@@ -3,6 +3,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cgimg.http_api import ImageRequest, create_app
+from cgimg.sizes import HTTP_SIZE_PRESETS, has_web_aspect
 
 
 KEY = "test-api-key-long-enough-for-local-tests"
@@ -127,6 +128,20 @@ def test_generation_preserves_data_and_normalizes_auto_size(api):
     assert seen[0].upscale is None
     assert seen[0].frame_count is None
     assert seen[0].frame_duration_ms is None
+
+
+@pytest.mark.parametrize("ratio,size", HTTP_SIZE_PRESETS.items())
+def test_generation_accepts_size_presets(api, ratio, size):
+    app, client = api
+    seen = []
+    app.state.generate = lambda payload: seen.append(payload) or [dict(IMAGE)]
+    assert post(client, size=ratio).status_code == 200
+    width, height = map(int, size.split("x"))
+    assert seen[0].target_size == (width, height)
+    rw, rh = map(int, ratio.split(":"))
+    assert width * rh == height * rw
+    assert width % 16 == height % 16 == 0
+    assert not has_web_aspect(width, height)
 
 
 @pytest.mark.parametrize("output_format, options", [

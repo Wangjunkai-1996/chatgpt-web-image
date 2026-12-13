@@ -46,7 +46,7 @@ Complete decks return `[]`. Zero slides on quota exhaustion means `path=null`
 and any existing PPTX remains unchanged.
 
 ### Parameter value sets (enforced as schema enums - keep in `src/cgimg/types.py`)
-- `aspect`: `16:9` `1:1` `3:4` `4:3` `9:16`, or raw `WxH` (free string, not an enum).
+- `aspect`: `16:9` `1:1` `3:4` `4:3` `9:16` `3:2` `2:3`, or raw `WxH` (free string, not an enum).
 - `style`: `auto` `slide` `fintech`.
 - `ref_mode`: `style` `logo` `asset` `render` `restyle` `architecture` - what the
   model does with `ref_image` (instructions in `engine/ref_modes.py`). Render modes
@@ -134,6 +134,8 @@ uv run --frozen --no-sync pytest -q tests/test_vendor_import.py tests/test_vendo
 ```
 
 CLI and MCP tests exercise local behavior. Offline HTTP tests use an in-process app and local worker fixtures. Container startup checks cover the runtime image and shutdown. Live integration covers the gateway, upstream, and delivered image. [Deployment guide](deploy/README.md#定向验证)
+
+For an HTTP release, use `bash deploy/build-image.sh <git-revision>` on the Mac. Keep the same BuildKit builder across releases to reuse locked dependencies. [Release build](deploy/README.md#构建发布镜像)
 
 ## Gotchas
 - Vietnamese text garbled in an image -> use `thinking="max"`, often with

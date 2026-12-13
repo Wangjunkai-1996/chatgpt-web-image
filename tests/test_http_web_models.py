@@ -54,9 +54,11 @@ class Session:
         return Response()
 
 
-def image_result():
+def image_result(image=None):
     buffer = io.BytesIO()
-    Image.new("RGB", (4, 4), "red").save(buffer, format="PNG")
+    if image is None:
+        image = Image.new("RGB", (4, 4), "red")
+    image.save(buffer, format="PNG")
     return SimpleNamespace(kind="result", conversation_id="", data=[{
         "b64_json": base64.b64encode(buffer.getvalue()).decode(),
     }])
@@ -210,9 +212,22 @@ def test_model_scope_restored_after_failure_or_generator_close(monkeypatch, prev
         assert config.data[MODEL_KEY] == previous
 
 
-@pytest.mark.parametrize(("size", "aspect"), [("3:4", "3:4"), ("320x130", "16:9")])
-def test_aspect_on_image_submit(monkeypatch, tmp_path, backend, size, aspect):
-    encoded = image_result().data[0]["b64_json"]
+@pytest.mark.parametrize(("entry", "size", "aspect", "hint"), [
+    ("cli", "3:4", "3:4", None),
+    ("edit", "1600x2240", None, "5:7"),
+    ("edit", "5:7", None, "5:7"),
+    ("generate", "21:9", None, "7:3"),
+    ("generate", "1536x1024", "3:2", None),
+    ("edit", "1200x1800", "2:3", None),
+    ("generate", "1601x1024", None, "1601:1024"),
+])
+def test_aspect_on_image_submit(monkeypatch, tmp_path, backend, entry, size, aspect, hint):
+    source = None
+    if size == "1536x1024":
+        source = Image.new("RGB", (1536, 1024), "red")
+        source.putpixel((0, 0), (0, 0, 255))
+        source.putpixel((1535, 1023), (0, 255, 0))
+    encoded = image_result(source).data[0]["b64_json"]
     backend.resolve_conversation_image_urls = lambda *args, **kwargs: ["synthetic-image"]
     backend.download_image_bytes = lambda _urls: [base64.b64decode(encoded)]
     monkeypatch.setattr(adapter.conversation, "save_image_bytes", lambda *_: "")
@@ -221,26 +236,39 @@ def test_aspect_on_image_submit(monkeypatch, tmp_path, backend, size, aspect):
         return adapter.conversation.stream_image_outputs(backend, request)
 
     original_post = backend.session.post
-    if size == "3:4":
+    if entry == "cli":
         monkeypatch.setattr(engine, "stream_image_outputs_with_pool", outputs)
         assert engine.generate_image("Draw", aspect=size, enhance=False, out_dir=str(tmp_path))
     else:
         monkeypatch.setattr(adapter, "stream_image_outputs_with_pool", outputs)
-        backend._upload_image = lambda *_: dict(file_id="file-ref", mime_type="image/png",
-                                                file_name="ref.png", width=4, height=4, file_size=100)
-        payload = ImageEditRequest(prompt="Draw", size=size, reference_images=("data:image/png;base64," + encoded,))
-        assert adapter.generate_images(payload)
+        if entry == "edit":
+            backend._upload_image = lambda *_: dict(file_id="file-ref", mime_type="image/png",
+                                                    file_name="ref.png", width=4, height=4, file_size=100)
+            payload = ImageEditRequest(prompt="Draw", size=size, reference_images=("data:image/png;base64," + encoded,))
+        else:
+            payload = ImageRequest(prompt="Draw", size=size)
+        result, = adapter.generate_images(payload)
+        with Image.open(io.BytesIO(base64.b64decode(result["b64_json"]))) as image:
+            assert image.size == payload.target_size
+            if source is not None:
+                assert image.tobytes() == source.tobytes()
+            else:
+                assert image.getextrema() == ((255, 255), (0, 0), (0, 0))
     assert backend.session.post == original_post
     assert [urlsplit(url).path for _, url, _ in backend.session.calls] == [PREPARE, SUBMIT]
     prepare, submit = [options["json"] for _, _, options in backend.session.calls]
     assert "image_generation_settings" not in prepare["partial_query"].get("metadata", {})
     message = submit["messages"][0]
-    assert message["metadata"]["image_generation_settings"] == {"aspect_ratio": aspect, "image_count": 1}
+    if aspect is None:
+        assert "image_generation_settings" not in message["metadata"]
+    else:
+        assert message["metadata"]["image_generation_settings"] == {"aspect_ratio": aspect, "image_count": 1}
     assert message["metadata"]["system_hints"] == ["picture_v2"]
+    prompt = "Draw" if hint is None else f"Draw\n\nUse a {hint} aspect ratio for the image canvas."
     expected_prompt = adapter.conversation.prompt_with_global_system(
-        adapter.conversation.build_image_prompt("Draw", size=None))
+        adapter.conversation.build_image_prompt(prompt, size=None))
     assert prepare["partial_query"]["content"]["parts"] == [expected_prompt]
     assert message["content"]["parts"][-1] == expected_prompt
-    if size == "320x130":
+    if entry == "edit":
         assert message["metadata"]["attachments"][0]["id"] == "file-ref"
         assert message["content"]["parts"][0]["mime_type"] == "image/png"

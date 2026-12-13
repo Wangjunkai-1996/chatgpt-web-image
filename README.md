@@ -14,7 +14,7 @@ Provided **as-is, with no warranty**. You assume all risk. If you are not comfor
 
 ## What it does
 
-- Generates images from text prompts at a chosen aspect ratio (16:9, 1:1, 3:4, 4:3, 9:16, or raw `WxH`).
+- Generates images from text prompts at a chosen aspect ratio (16:9, 1:1, 3:4, 4:3, 9:16, 3:2, 2:3, or raw `WxH`).
 - **Reasoning effort** (`thinking`) offers `auto`, `standard`, `extended`, and `max` before drawing. Higher effort can help with rendered text such as Vietnamese diacritics and can take longer.
 - **Auto-enhancement** expands prompts through the text model. `auto` is the general style. `slide` and `fintech` are presentation styles.
 - Builds full-bleed PowerPoint (`.pptx`) decks from a set of images.
@@ -228,14 +228,14 @@ uv run cgimg styled reference-slide.png \
 
 ## Aspect ratios
 
-For single-image CLI and MCP calls, choose `16:9`, `1:1`, `3:4`, `9:16`, or `4:3`
+For single-image CLI and MCP calls, choose `16:9`, `1:1`, `3:4`, `9:16`, `4:3`, `3:2`, or `2:3`
 to set the web composition. A custom `WxH`, such as `--aspect 2048x1024`, selects
-the closest of these five ratios. The web backend determines the native pixels.
+the closest of these ratios. The web backend determines the native pixels.
 The sample `16:9` slides in this repository measure `1672x941`.
 
-By default, CLI and MCP save the native image. When the HTTP gateway receives an explicit
-`WxH` for static generation or editing, it also fits the image onto a canvas
-of that exact size, padding it when needed.
+By default, CLI and MCP save the native image. For static generation and editing
+with an explicit `WxH`, the HTTP gateway scales the image proportionally to
+fill the requested dimensions and takes a centered crop when the aspect ratios differ.
 
 Generating or assembling PPTX slides supports `16:9`, `1:1`, `3:4`, and `9:16`.
 PPTX output is full-bleed. Match the image aspect to the slide aspect to keep the
