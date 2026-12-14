@@ -17,4 +17,6 @@ def safe_capacity(snapshot):
     if isinstance(excluded := snapshot.get("excluded_rows"), dict):
         counts["excluded_rows"] = {key: excluded[key] for key in _EXCLUSIONS
                                    if type(excluded.get(key)) is int and 0 < excluded[key] <= 1_000_000}
+    if snapshot.get("pool_lock_stop") in ("waiter_limit", "budget_elapsed"):
+        counts["pool_lock_stop"] = snapshot["pool_lock_stop"]
     return counts

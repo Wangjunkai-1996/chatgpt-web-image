@@ -130,7 +130,6 @@ def test_competing_waiters_recheck_the_last_slot(service, tmp_path, monkeypatch)
 def test_file_lock_budget_without_capacity_queue(service, tmp_path, monkeypatch, caplog, scenario):
     client, pool, dispatcher, runner = service
     monkeypatch.setattr(http_dispatch, "_LOCK_WAIT_SECS", 2 if scenario == "deadline" else 0.06, raising=False)
-    monkeypatch.setattr(http_dispatch, "_PARTIAL_LOCK_WAIT_SECS", 0.06)
     if scenario == "deadline":
         def shorten(payload):
             payload._deadline = time.monotonic() + 0.06
@@ -169,6 +168,7 @@ def test_file_lock_budget_without_capacity_queue(service, tmp_path, monkeypatch,
     result, = [row for row in rows if row["event"] == "image_request_result"]
     assert result["case_id"] == archived["case_id"]
     if scenario != "deadline":
+        assert archived["pool_lock_stop"] == "budget_elapsed"
         case = report(tmp_path / "events", case_id=archived["case_id"])["diagnosis"]
         assert case["reason"] == "pool_lock_busy"
         assert "调度存储锁繁忙" in case["conclusion"]
@@ -179,6 +179,7 @@ def test_file_lock_budget_without_capacity_queue(service, tmp_path, monkeypatch,
     if scenario == "initial":
         rejected, = [row for row in rows if row["event"] == "image_admission_rejected"]
         assert rejected["reason"] == "pool_lock_busy"
+        assert rejected["pool_lock_stop"] == "budget_elapsed"
 
 
 @pytest.mark.parametrize("stage", ["lock", "read"])

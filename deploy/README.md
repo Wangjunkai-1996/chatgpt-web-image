@@ -332,6 +332,8 @@ docker exec kkai-chatgpt-web-image /app/.venv/bin/python -m cgimg.http_error_rep
   `image_account_lock_timing` 的持锁起止时间。两组时间均为 UTC。图服父进程、生成和维护子进程中
   已覆盖的账号池操作，在等锁或持锁达到 50 ms 时记录操作名、`wait_ms` 和 `hold_ms`。
   子进程退出后由父进程输出最近 16 条。外部进程持锁、多次短时持锁和解锁前强制终止可能缺少记录。
+  首次派发、后续批次和补派共享 500 ms 派发等锁预算。若整单或容量排队更早到期，按较早的时限停止等待。
+  `pool_lock_stop` 为 `waiter_limit` 时表示等待名额已满，为 `budget_elapsed` 时表示累计预算已用尽。
 - 参考图校验失败时，`image_edit_upload_timing.reference_failure` 可区分解码、格式、MIME 等原因。
 - `poll_retries` 记录轮询读取重试，`failures` 逐次列出失败阶段、异常类型、源码位置和轮询摘要。
   `branch_error_*` 记录本轮最后回复前最近的报错节点，包括角色、状态和白名单中的子码及类型。

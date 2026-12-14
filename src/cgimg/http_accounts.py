@@ -105,7 +105,8 @@ def _save_all(accounts: list[dict]) -> None:
     fd, name = tempfile.mkstemp(prefix=".auth-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"version": store.CURRENT_VERSION, "accounts": accounts}, handle, indent=2)
+            payload = {"version": store.CURRENT_VERSION, "accounts": accounts}
+            handle.write(json.dumps(payload, separators=(",", ":")))
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(name, path)

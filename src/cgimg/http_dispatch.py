@@ -34,9 +34,8 @@ from cgimg.super_resolution import SuperResolutionError, inference_threads
 _QUOTA_REJECTIONS = {"quota_zero", "quota_stale"}
 _CONFIRMED_QUOTA_REJECTIONS = {"quota_zero", "quota_exhausted"}
 _MAX_RESELECTION_ROUNDS = 3
-_LOCK_WAIT_SECS = 0.1
-# Once we have a result, allow brief contention across all remaining waves.
-_PARTIAL_LOCK_WAIT_SECS = 0.5
+# Share one lock wait budget across initial dispatch, later waves and replacements.
+_LOCK_WAIT_SECS = 0.5
 _LOCK_RECHECK_SECS = 0.01
 _BUSY_ALTERNATIVES = {"active_worker", "alias_conflict", "generation_lease", "other_lease",
                       "maintenance_lease", "pending_generation_lease", "retained_generation_lease"}
@@ -422,14 +421,15 @@ class Dispatcher:
                 self._active[reservation.identifier] = reservation
             return chosen
 
-    def _wait_for_storage(self, started, timings, check_deadline, lock_budget):
+    def _wait_for_storage(self, started, timings, check_deadline):
         # Count the failed lock attempt and the actual sleep against one request budget.
-        storage_deadline = started + (lock_budget - timings["pool_lock_wait_ms"] / 1000)
+        storage_deadline = started + (_LOCK_WAIT_SECS - timings["pool_lock_wait_ms"] / 1000)
         try:
             remaining = check_deadline(storage_deadline)
             if (self._storage_waiters >= min(self.max_concurrency, 4)
                     or self._active_requests > self.max_concurrency + self.admission_waiters + 4):
-                raise CapacityError("Dispatch storage busy.", reason="pool_lock_busy") from None
+                raise CapacityError("Dispatch storage busy.", reason="pool_lock_busy",
+                                    pool_lock_stop="waiter_limit") from None
             self._storage_waiters += 1
             try:
                 # Other processes cannot notify this condition when they unlock.
@@ -440,7 +440,7 @@ class Dispatcher:
         finally:
             timings["pool_lock_wait_ms"] += (time.monotonic() - started) * 1000
 
-    def _reserve_with_wait(self, count, rejected_aliases, payload, timings, wait_phase, *, continuation, lock_budget):
+    def _reserve_with_wait(self, count, rejected_aliases, payload, timings, wait_phase, *, continuation):
         deadline = payload._deadline
         capacity_error = None
 
@@ -448,7 +448,8 @@ class Dispatcher:
             # Reacquiring the condition can carry us past more than one limit.
             now = time.monotonic()
             if storage_deadline < deadline and now >= storage_deadline:
-                raise CapacityError("Dispatch storage busy.", reason="pool_lock_busy") from None
+                raise CapacityError("Dispatch storage busy.", reason="pool_lock_busy",
+                                    pool_lock_stop="budget_elapsed") from None
             if now >= deadline:
                 if deadline < payload._deadline:
                     raise capacity_error
@@ -466,7 +467,7 @@ class Dispatcher:
                         observed_at = time.time()
                         timings.setdefault("pool_lock_first_busy_at", observed_at)
                         timings["pool_lock_last_busy_at"] = observed_at
-                        self._wait_for_storage(started, timings, check_deadline, lock_budget)
+                        self._wait_for_storage(started, timings, check_deadline)
                     except CapacityError as exc:
                         if exc is capacity_error:
                             raise
@@ -575,8 +576,7 @@ class Dispatcher:
                     remaining_time(payload)
                     reservations = self._reserve_with_wait(
                         limit, excluded_aliases, payload, timings, wait_phase,
-                        continuation=self.batch_concurrency == 1 and continuing,
-                        lock_budget=_PARTIAL_LOCK_WAIT_SECS if data else _LOCK_WAIT_SECS)
+                        continuation=self.batch_concurrency == 1 and continuing)
                 except Exception as exc:
                     stop_reason = _reservation_stop_reason(exc)
                     if isinstance(exc, CapacityError):
@@ -590,8 +590,9 @@ class Dispatcher:
                         raise AuthenticationUnavailable("No replacement for an unauthenticated account") from None
                     if _quota_reselection_exhausted(rejection_counts, exc):
                         raise ImageResultError("upstream_quota_exhausted") from None
-                    # Propagated capacity errors have their own HTTP rejection event.
-                    capacity = {}
+                    # Other capacity details are logged by the HTTP rejection handler.
+                    if "pool_lock_stop" not in capacity:
+                        capacity = {}
                     raise
                 futures, submit_error = self._submit_batch(reservations, payload)
                 max_wave_size = max(max_wave_size, len(futures))

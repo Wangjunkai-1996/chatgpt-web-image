@@ -1,12 +1,14 @@
 """Exercise clock jumps across several deadlines, without real sleeps."""
 from collections import Counter
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from cgimg import http_dispatch as dispatch
+from cgimg import http_accounts, http_dispatch as dispatch
 from tests.test_http_dispatch import accounts, image, make_dispatcher, payload
+from tests.test_http_dispatch_lock import hold_lock
 from tests.test_http_request_deadline import clock
 
 
@@ -91,6 +93,7 @@ def test_full_waiter_limit_does_not_consume_admission_slot(scheduler, monkeypatc
     with pytest.raises(dispatch.CapacityError):
         dispatcher.generate(payload())
     assert events[0]["stop_reason"] == "pool_lock_busy"
+    assert events[0]["pool_lock_stop"] == "waiter_limit"
     assert dispatcher._storage_waiters == occupied
     assert dispatcher._active_requests == requests
     assert not dispatcher._waiting_for_admission
@@ -101,7 +104,6 @@ def test_full_waiter_limit_does_not_consume_admission_slot(scheduler, monkeypatc
 def test_storage_budget_is_shared_across_batches(scheduler, clock, monkeypatch):
     dispatcher, runner, load, events = scheduler
     monkeypatch.setattr(dispatch, "_LOCK_WAIT_SECS", 0.125)
-    monkeypatch.setattr(dispatch, "_PARTIAL_LOCK_WAIT_SECS", 0.125)
     monkeypatch.setattr(dispatch, "_LOCK_RECHECK_SECS", 0.0625)
     load.side_effect = [dispatch.PoolLockBusy,
                         SimpleNamespace(rows=accounts(1), candidates=accounts(1), configured=1,
@@ -114,10 +116,58 @@ def test_storage_budget_is_shared_across_batches(scheduler, clock, monkeypatch):
     monkeypatch.setattr(dispatcher._lock, "wait", wake)
     assert dispatcher.generate(payload(2)) == image("0")
     assert events[0]["stop_reason"] == "pool_lock_busy"
+    assert events[0]["pool_lock_stop"] == "budget_elapsed"
     assert events[0]["pool_lock_wait_ms"] == 125
     assert events[0]["initial_wait_ms"] == events[0]["continuation_wait_ms"] == 0
     assert load.call_count == 3 and not dispatcher._storage_waiters
     runner.assert_called_once()
+
+
+@pytest.mark.parametrize("release_after,remaining,expected_error,waited", [
+    (0.25, 2, None, 250),
+    (0.60, 2, dispatch.CapacityError, 500),
+    (0.25, 0.15, dispatch.RequestDeadlineExceeded, 150),
+])
+def test_default_initial_budget_with_cross_process_lock(
+        tmp_path, make_dispatcher, clock, monkeypatch, release_after, remaining, expected_error, waited):
+    monkeypatch.setenv("CGIMG_HTTP_ACCOUNT_DIR", str(tmp_path))
+    monkeypatch.setattr(http_accounts, "time", SimpleNamespace(
+        monotonic_ns=lambda: round(clock.now * 1_000_000_000), time=http_accounts.time.time))
+    http_accounts._save_all(accounts(2))
+    runner = Mock(return_value=image("0"))
+    dispatcher = make_dispatcher([], runner, batch_concurrency=1, admission_wait_secs=0)
+    dispatcher._load = None
+    request = payload()
+    request._deadline = clock.now + remaining
+    release_at = clock.now + release_after
+    events = []
+    monkeypatch.setattr(dispatch, "log_admission", lambda event, *_a, **_kw: events.append(event))
+
+    with ExitStack() as stack:
+        stack.enter_context(hold_lock(tmp_path))
+
+        def wake(timeout):
+            assert dispatcher._storage_waiters == 1
+            assert 0 < timeout <= dispatch._LOCK_RECHECK_SECS
+            clock.now += timeout
+            if clock.now >= release_at:
+                stack.close()
+
+        monkeypatch.setattr(dispatcher._lock, "wait", wake)
+        if expected_error is None:
+            assert dispatcher.generate(request) == image("0")
+            runner.assert_called_once()
+            assert "stop_reason" not in events[0]
+        else:
+            with pytest.raises(expected_error):
+                dispatcher.generate(request)
+            runner.assert_not_called()
+            assert events[0]["stop_reason"] == (
+                "pool_lock_busy" if expected_error is dispatch.CapacityError else "request_deadline")
+            assert events[0].get("pool_lock_stop") == (
+                "budget_elapsed" if expected_error is dispatch.CapacityError else None)
+    assert events[0]["pool_lock_wait_ms"] == pytest.approx(waited, abs=1e-3)
+    assert not dispatcher._storage_waiters and not dispatcher.active_count
 
 
 @pytest.mark.parametrize("release_after,remaining,expected,stop", [
