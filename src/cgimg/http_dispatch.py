@@ -188,13 +188,13 @@ def _finish_sqlite(ledger, attempt, work, failure, exit_code):
         failure_code = "lease_revoked"
     with measure_pool_timing("managed_worker", phase="settlement"):
         if not finish_generation(ledger, attempt, outcome, worker_exited=True,
-                                 delivered=delivered, failure_code=failure_code):
+                                 delivered=delivered, failure_code=failure_code, work=work):
             # A revoke may commit between the status read and the terminal CAS.
             # Retry only as undelivered when a fresh snapshot confirms the revoke.
             current = generation_status(ledger, attempt) if delivered else None
             if (current is None or not current.submission_blocked or current.confirmed_debit_at is None
                     or not finish_generation(ledger, attempt, "used", worker_exited=True,
-                                             delivered=False, failure_code="lease_revoked")):
+                                             delivered=False, failure_code="lease_revoked", work=work)):
                 raise LedgerUnavailable("SQLite generation settlement was rejected")
             delivered = False
     work.image_lease = "released"

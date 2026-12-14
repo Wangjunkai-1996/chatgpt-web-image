@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import time
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,7 +13,9 @@ from cgimg import http_dispatch
 from cgimg.http_accounts import ID_FIELD, _path
 from cgimg.http_api import create_app
 from cgimg.http_managed_schema import M
-from cgimg.http_sqlite_generation import GenerationAttempt, block_generation_submission, generation_status, pending_generations
+from cgimg.http_sqlite_generation import (
+    GenerationAttempt, block_generation_submission, finish_generation, generation_status, pending_generations,
+)
 from cgimg.http_sqlite_ledger import SqliteLedger
 from tests.test_http_api import HEADERS, KEY, post
 from tests.test_http_image_output import image_bytes
@@ -72,6 +75,8 @@ def fail_after_validation(*args, **kwargs):
 
 def local_outputs(backend, request):
     assert backend.account['access_token'] in ('synthetic-access', 'synthetic-replacement', 'synthetic-renewed')
+    if mode == 'edit':
+        assert len(request.images) == 1 and request.images[0].startswith('data:image/png;base64,')
     assert backend.find_conversation_by_prompt('fixture', 0) == ''
     backend.session.request('POST', 'https://chatgpt.com/backend-api/f/conversation')
     list(conversation.conversation_events(backend, request))
@@ -100,6 +105,7 @@ conversation.conversation_events = local_events
 
 @pytest.mark.parametrize(("mode", "outcome", "sends", "delivery", "status"), [
     ("delivered", "used", 1, True, 200),
+    ("edit", "used", 1, True, 200),
     ("local-failure", "used", 1, False, 503),
     ("rejected", "rejected", 1, False, 502),
     ("zero", "not_sent", 0, False, 502),
@@ -165,10 +171,15 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
 
         monkeypatch.setattr(http_dispatch, "finish_generation", revoke_at_settlement)
 
+    correlation = str(uuid4())
     with TestClient(create_app(KEY, sqlite_writer=ledger)) as client:
+        client.headers['X-KKai-Image-Request-Id'] = correlation
         ready = client.get("/readyz", headers=HEADERS)
         assert ready.status_code == 200 and ready.json()["accounts"] == (2 if mode == "replacement" else 1)
-        response = post(client)
+        response = (client.post('/v1/images/edits', headers=HEADERS,
+                                data={'model': 'gpt-image-2', 'prompt': 'Make the image red'},
+                                files={'image': ('reference.png', image_bytes(), 'image/png')})
+                    if mode == 'edit' else post(client))
     if delivery or mode == "replacement":
         assert response.json()["data"][0]["b64_json"] == image
     assert response.status_code == status, response.text
@@ -209,6 +220,13 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
         assert stored == expected
         return
     account = stored[M]
+    if outcome in ('used', 'rejected'):
+        usage_before = http_managed_usage.receipt(account)
+        event, = usage_before['recent_usage']
+        assert event['sub2api_request_id'] == correlation
+        assert finish_generation(ledger, attempt, outcome, worker_exited=True, delivered=delivery,
+                                 failure_code=recorded.failure_code)
+        assert http_managed_usage.receipt(ledger.get_account(row[ID_FIELD])[M]) == usage_before
     assert account["quota_remaining"] == (2 if outcome == "used" else 0 if mode in ("rejected", "zero") else 3)
     assert account["successful_images_total"] == (71 if delivery else 70)
     if mode == "local-failure":

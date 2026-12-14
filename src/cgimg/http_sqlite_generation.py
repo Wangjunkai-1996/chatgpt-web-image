@@ -159,7 +159,8 @@ record_managed_debit = record_generation_debit
 record_managed_rejection = record_generation_rejection
 
 
-def finish_generation(ledger, attempt, outcome, *, worker_exited, delivered=False, failure_code=None, clock=time.time):
+def finish_generation(ledger, attempt, outcome, *, worker_exited, delivered=False, failure_code=None,
+                      work=None, clock=time.time):
     """Release after confirmed exit and result, including any parent-validated image."""
     if (type(delivered) is not bool or type(worker_exited) is not bool
             or outcome not in ("not_sent", "rejected", "used", None)
@@ -190,7 +191,7 @@ def finish_generation(ledger, attempt, outcome, *, worker_exited, delivered=Fals
             return False
         if outcome == "not_sent":
             _finish_unsubmitted_drain(db, attempt, account_digest)
-        elif not _settle_evidence(db, attempt, outcome, delivered, failure_code, now):
+        elif not _settle_evidence(db, attempt, outcome, delivered, failure_code, now, work=work):
             return False
         db.execute("""
             UPDATE generation_attempts SET outcome = ?, delivered = ?, finished_at = ?, failure_code = ?,

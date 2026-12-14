@@ -100,7 +100,7 @@ def _apply_rejection(managed, retry_after, now):
     managed.pop("usage_balance_uncertain", None)
 
 
-def _settle_evidence(db, attempt, outcome, delivered, failure_code, now):
+def _settle_evidence(db, attempt, outcome, delivered, failure_code, now, *, work=None):
     if outcome == "used" and not delivered and failure_code is None:
         return False
     selected = db.execute("""
@@ -125,7 +125,7 @@ def _settle_evidence(db, attempt, outcome, delivered, failure_code, now):
         failure_code = observation["code"]
     elif failure_code is not None:
         lease["usage_debited"] = True
-    usage.settle(account[M], lease, failure_code, ended_at=now, report_failure=False)
+    usage.settle(account[M], lease, failure_code, ended_at=now, work=work, report_failure=False)
     if account[M]["state"] == "draining":
         account[M]["state"] = "pending_validation"
     _write_account(db, attempt, account)
