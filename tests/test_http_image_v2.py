@@ -166,8 +166,10 @@ def test_default_factory_registers_v1_only(tmp_path, monkeypatch):
     key.write_text(KEY, encoding="ascii")
     monkeypatch.setenv("CGIMG_API_KEY_FILE", str(key))
     monkeypatch.setattr(http_api.http_management_api.Settings, "from_env", lambda: None)
+    monkeypatch.delenv("CGIMG_ENABLE_IMAGE_API_V1", raising=False)
     monkeypatch.delenv("CGIMG_ENABLE_IMAGE_API_V2", raising=False)
     paths = {route.path for route in http_api.application().routes}
+    assert {"/v1/models", "/v1/images/generations", "/v1/images/edits"} <= paths
     assert not any(path.startswith("/v2") for path in paths)
     monkeypatch.setenv("CGIMG_ENABLE_IMAGE_API_V2", "1")
     paths = {route.path for route in http_api.application().routes}

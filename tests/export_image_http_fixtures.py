@@ -1,7 +1,8 @@
 """Export synthetic HTTP response bodies for the image gateway tests.
 
-Run from the repository root with .venv/bin/python -B -m tests.export_image_http_fixtures.
+Pass --v2-only to exercise the application with all three private v1 routes disabled.
 """
+import argparse
 import json
 import time
 from itertools import product
@@ -20,7 +21,7 @@ from tests.test_http_image_sse import completed_image
 from tests.test_http_image_v2 import post
 
 
-def fixtures():
+def fixtures(*, v2_only=False):
     records = []
     png = completed_image()
     with MonkeyPatch.context() as patch:
@@ -29,11 +30,12 @@ def fixtures():
         clock = SimpleNamespace(time=lambda: CREATED, monotonic=time.monotonic)
         patch.setattr(http_api, "time", clock)
         patch.setattr(http_image_stream, "time", clock)
-        app = http_api.create_app(KEY, enable_v2=True)
+        app = http_api.create_app(KEY, enable_v1=not v2_only, enable_v2=True)
         app.state.accounts = lambda: [object()]
         with TestClient(app) as client:
             for version, route, scenario, stream in product(
-                (1, 2), ("generate", "edit"), ("capacity", "result_timeout", "complete"), (False, True),
+                (2,) if v2_only else (1, 2), ("generate", "edit"),
+                ("capacity", "result_timeout", "complete"), (False, True),
             ):
                 requested = 1 if scenario == "complete" else 4
                 rows, calls = accounts(3), []
@@ -69,4 +71,6 @@ def fixtures():
 
 
 if __name__ == "__main__":
-    print(json.dumps(fixtures()))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--v2-only", action="store_true")
+    print(json.dumps(fixtures(v2_only=parser.parse_args().v2_only)))

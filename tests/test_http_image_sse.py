@@ -21,12 +21,17 @@ def completed_image(fmt="png", color="red"):
     return {"b64_json": base64.b64encode(raw).decode("ascii"), "size": "4x4", "output_format": fmt}
 
 
-def assert_completed(response, event_type, images):
+def assert_completed(response, event_type, images, *, summary=None):
     assert response.status_code == 200
     assert response.headers["content-type"].split(";")[0] == "text/event-stream"
     assert "no-cache" in response.headers["cache-control"]
     blocks = response.content.replace(b"\r\n", b"\n").decode().split("\n\n")
     assert blocks[-2:] == ["data: [DONE]", ""]
+    if summary is not None:
+        event, data = blocks.pop(-3).splitlines()
+        assert event == "event: image_batch.completed"
+        assert data.startswith("data: ")
+        assert json.loads(data[6:]) == {"type": "image_batch.completed", "summary": summary}
     assert len(blocks) == len(images) + 2
     for block, image in zip(blocks, images):
         event, data = block.splitlines()
@@ -66,14 +71,15 @@ def test_sse_delivers_one_event_per_finished_image(api, route, fmt, count):
     assert calls[0].stream is True
 
 
-def test_png_spanning_transport_chunks_remains_one_sse_event():
+@pytest.mark.parametrize("version", [1, 2])
+def test_png_spanning_transport_chunks_remains_one_sse_event(version):
     pixels = random.Random(7).randbytes(256 * 256 * 3)
     buffer = io.BytesIO()
     Image.frombytes("RGB", (256, 256), pixels).save(buffer, format="PNG", compress_level=0)
     encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
     assert len(encoded) > 256 * 1024 and "+" in encoded and "/" in encoded and encoded.endswith("=")
     result = {"size": "256x256", "output_format": "png", "b64_json": encoded}
-    app = create_app(KEY)
+    app = create_app(KEY, enable_v2=True)
     app.state.accounts = lambda: [object()]
     app.state.generate = lambda payload: [result]
     chunk_sizes = []
@@ -87,9 +93,11 @@ def test_png_spanning_transport_chunks_remains_one_sse_event():
         await app(scope, receive, observe)
 
     with TestClient(observed_app) as client:
-        response = post(client, stream=True)
+        response = client.post(f"/v{version}/images/generations", headers=HEADERS,
+                               json={"prompt": "local", "stream": True})
     assert max(chunk_sizes) < len(encoded)
-    assert_completed(response, "image_generation.completed", [result])
+    summary = {"outcome": "complete", "requested_images": 1, "response_images": 1, "reason": None}
+    assert_completed(response, "image_generation.completed", [result], summary=summary if version == 2 else None)
 
 
 @pytest.mark.parametrize("route", ["generation", "edit"])
@@ -124,9 +132,12 @@ def test_entire_batch_is_checked_before_sending_stream_headers(api, broken):
 
 
 @pytest.mark.parametrize("disconnect_after", [1, 2])
-def test_late_headers_and_disconnect_under_backpressure(disconnect_after):
+@pytest.mark.parametrize("version", [1, 2])
+def test_late_headers_and_disconnect_under_backpressure(disconnect_after, version, caplog):
+    caplog.set_level("INFO", logger="uvicorn.error")
+
     async def exercise():
-        app = create_app(KEY)
+        app = create_app(KEY, enable_v2=True)
         app.state.accounts = lambda: [object()]
         started, stopped_reading = asyncio.Event(), asyncio.Event()
         finish_generation = threading.Event()
@@ -141,9 +152,10 @@ def test_late_headers_and_disconnect_under_backpressure(disconnect_after):
 
         app.state.generate = generate
         incoming = asyncio.Queue()
-        await incoming.put({"type": "http.request", "body": b'{"prompt":"local","stream":true,"n":2}'})
+        payload = {"prompt": "local", "stream": True, "n": 4 if version == 2 else 2}
+        await incoming.put({"type": "http.request", "body": json.dumps(payload).encode()})
         scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "method": "POST",
-                 "path": "/v1/images/generations", "query_string": b"",
+                 "path": f"/v{version}/images/generations", "query_string": b"",
                  "headers": [(b"authorization", HEADERS["Authorization"].encode()),
                              (b"content-type", b"application/json")]}
         statuses, body = [], bytearray()
@@ -173,6 +185,9 @@ def test_late_headers_and_disconnect_under_backpressure(disconnect_after):
                 await incoming.put({"type": "http.disconnect"})
                 await request
             assert len(calls) == 1
+            row = app.state.protocol_stats.snapshot()["routes"][f"v{version}.generate"]
+            assert row["outcomes"] == {"disconnect": 1}
+            assert sum(r.getMessage().startswith('{"event":"image_request_result"') for r in caplog.records) == 1
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 followup = await client.post(scope["path"], headers=HEADERS, json={"prompt": "next"})
             assert followup.status_code == 200

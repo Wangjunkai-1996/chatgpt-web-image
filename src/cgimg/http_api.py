@@ -30,6 +30,7 @@ from cgimg.http_image_stream import completed_image_response
 from cgimg.http_image_summary import completed_summary, failed_summary
 from cgimg.http_image_trace import ImageResultError, REQUEST_ID_HEADER, request_id
 from cgimg.http_image_validation import ImageOptionError, ImageQuality, ImageStream, invalid_image_fields, safe_field_name
+from cgimg.http_protocol_stats import IMAGE_ROUTES, MODEL_ROUTES, ProtocolStats
 from cgimg.http_release_control import ReleaseControl, service_gate
 from cgimg.http_result_errors import GENERATION_FAILED, RESULT_ERRORS, ResultErrorSpec
 from cgimg.http_sqlite_candidates import dispatch_readiness
@@ -38,16 +39,8 @@ from cgimg.http_sqlite_recovery import recover_sqlite_instance
 from cgimg.sizes import HTTP_SIZE_PRESETS, resolve_size
 from cgimg.super_resolution import SuperResolutionError
 
-_IMAGE_ROUTES = {
-    "/v1/images/generations": ("generate", 1),
-    "/v1/images/edits": ("edit", 1),
-    "/v2/images/generations": ("generate", 2),
-    "/v2/images/edits": ("edit", 2),
-}
-
-
 def _image_route(request: Request) -> tuple[str, int] | None:
-    return _IMAGE_ROUTES.get(getattr(request.scope.get("route"), "path", None))
+    return IMAGE_ROUTES.get(getattr(request.scope.get("route"), "path", None))
 
 
 class ImageRequest(BaseModel):
@@ -158,11 +151,14 @@ def _track_release_requests(app):
 
 def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch_concurrency: int = 4,
                admission_wait_secs: int = 0, batch_two_canary_percent: int = 0,
-               enable_v2: bool = False, release_gate=None, local_release_control: bool = False,
+               enable_v1: bool = True, enable_v2: bool = False, release_gate=None, local_release_control: bool = False,
                maintenance_enabled: bool = True, sqlite_reader: SqliteLedger | None = None,
                sqlite_writer: SqliteLedger | None = None) -> FastAPI:
     if len(api_key) < 24:
         raise RuntimeError("CGIMG_API_KEY_FILE must contain a key of at least 24 characters")
+    enabled = {1: enable_v1, 2: enable_v2}
+    if not any(enabled.values()):
+        raise RuntimeError("Enable at least one private image API version")
     if sqlite_reader is not None and release_gate is not None:
         raise RuntimeError("SQLite acceptance cannot start the JSON release controller")
     if sqlite_writer is not None:
@@ -195,6 +191,8 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         if not clean:
             raise RuntimeError("HTTP worker shutdown incomplete")
 
+    stats = ProtocolStats()
+
     @asynccontextmanager
     async def lifespan(app):
         limiter = anyio.to_thread.current_default_thread_limiter()
@@ -204,6 +202,7 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         try:
             async with AsyncExitStack() as exits:
                 exits.enter_context(image_event_log(os.environ.get("CGIMG_IMAGE_EVENT_LOG_DIR")))
+                await exits.enter_async_context(stats.reporting())
                 if sqlite_writer is not None:
                     exits.enter_context(recover_sqlite_instance(sqlite_writer))
                 if release_gate is not None and local_release_control:
@@ -220,6 +219,8 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     if release_gate is not None:
         app.add_middleware(_track_release_requests)
+    app.add_middleware(stats.middleware)
+    app.state.protocol_stats = stats
     app.state.generate = dispatcher.generate
     app.state.accounts = read_dispatch_pool
     edit_uploads = anyio.CapacityLimiter(1)
@@ -314,7 +315,6 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
                 "admission_wait_secs": dispatcher.admission_wait_secs,
                 "note": "Local account presence only; upstream quota is not probed."}
 
-    @app.get("/v1/models", dependencies=[Depends(authenticate)])
     async def models():
         return {"object": "list", "data": [{"id": model, "object": "model",
                 "created": 0, "owned_by": "chatgpt-web-image"} for model in IMPLEMENTED_WEB_MODELS]}
@@ -402,12 +402,13 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
                                     reference_failure=getattr(request.state, "image_reference_failure", None))
         return await anyio.to_thread.run_sync(generate, payload, request)
 
-    for path, (route, version) in _IMAGE_ROUTES.items():
-        if version == 1 or enable_v2:
+    for path, (route, version) in IMAGE_ROUTES.items():
+        if enabled[version]:
             handler = edit if route == "edit" else generate
             app.add_api_route(path, handler, methods=["POST"], dependencies=[Depends(authenticate)])
-    if enable_v2:
-        app.add_api_route("/v2/models", models, methods=["GET"], dependencies=[Depends(authenticate)])
+    for path, version in MODEL_ROUTES.items():
+        if enabled[version]:
+            app.add_api_route(path, models, methods=["GET"], dependencies=[Depends(authenticate)])
 
     if management:
         query = partial(http_sqlite_readonly.query, sqlite_store) if sqlite_store is not None else None
@@ -419,6 +420,9 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
 
 def application() -> FastAPI:
     """Uvicorn factory; keep the gateway key outside the image and environment."""
+    v1 = os.environ.get("CGIMG_ENABLE_IMAGE_API_V1", "1")
+    if v1 not in ("0", "1"):
+        raise RuntimeError("CGIMG_ENABLE_IMAGE_API_V1 must be 0 or 1")
     key_path = os.environ.get("CGIMG_API_KEY_FILE", "/run/secrets/cgimg_api_key")
     backend = configured_backend()
     ledger = http_sqlite_readonly.configured_ledger(backend)
@@ -427,7 +431,7 @@ def application() -> FastAPI:
                       batch_concurrency=int(os.environ.get("CGIMG_BATCH_CONCURRENCY", "1")),
                       batch_two_canary_percent=int(os.environ.get("CGIMG_BATCH_TWO_CANARY_PERCENT", "0")),
                       admission_wait_secs=int(os.environ.get("CGIMG_ADMISSION_WAIT_SECS", "0")),
-                      enable_v2=os.environ.get("CGIMG_ENABLE_IMAGE_API_V2") == "1",
+                      enable_v1=v1 == "1", enable_v2=os.environ.get("CGIMG_ENABLE_IMAGE_API_V2") == "1",
                       management=http_management_api.Settings.from_env(),
                       release_gate=service_gate() if backend == JSON else None, local_release_control=True,
                       sqlite_reader=ledger if backend == SQLITE_READONLY else None,
