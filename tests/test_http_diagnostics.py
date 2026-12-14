@@ -1,4 +1,5 @@
 """Offline checks of evidence that has to survive worker exit."""
+from collections import Counter
 import json
 import signal
 import subprocess
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from cgimg import http_diagnostics as diag, http_managed_usage as usage
+from cgimg import http_account_lock_timing as lock_timing
 from cgimg.http_account_lock_timing import LOCK_TIMING_OFFSET
 from cgimg.http_error_archive import ImageCase, bind_case
 from cgimg.http_event_log import image_event_log
@@ -123,13 +125,17 @@ def test_early_settlement_reaches_parent_log_once(caplog, monkeypatch):
 @pytest.mark.parametrize("purpose", ["generate", "maintain"])
 def test_completed_worker_lock_timing_survives_signal_exit(purpose, tmp_path, caplog, monkeypatch):
     monkeypatch.setenv("CGIMG_HTTP_ACCOUNT_DIR", str(tmp_path))
+    monkeypatch.setattr(lock_timing, "_histogram", Counter())
     work = SimpleNamespace(purpose=purpose)
     script = """
 import os, signal
 from types import SimpleNamespace
 from cgimg import http_accounts as store
-now = iter((0, 1_000_000, 81_000_000))
+now = iter((0, 1_000_000, 2_000_000) * 20 + (0, 1_000_000, 81_000_000))
 store.time = SimpleNamespace(monotonic_ns=lambda: next(now), time=lambda: 100.125)
+for _ in range(20):
+    with store._locked(operation='read_managed_lease'):
+        pass
 with store._locked(operation='read_managed_lease'):
     pass
 os.kill(os.getpid(), signal.SIGKILL)
@@ -142,10 +148,16 @@ os.kill(os.getpid(), signal.SIGKILL)
         assert result.returncode == -signal.SIGKILL
         assert diag._read(fd, 6, diag._STREAM_OFFSET) == b"stream"
         assert not caplog.records
+        assert not lock_timing.pool_timing_snapshot()["series"]
     event, = [json.loads(row.getMessage()) for row in caplog.records]
     assert event == {"event": "image_account_lock_timing", "operation": "read_managed_lease",
                      "wait_ms": 1, "hold_ms": 80, "lock_acquired_at": "1970-01-01T00:01:40.045+00:00",
                      "lock_released_at": "1970-01-01T00:01:40.125+00:00"}
+    snapshot = lock_timing.pool_timing_snapshot()
+    wait, hold = snapshot["series"]
+    assert wait["phase"] == "lock_wait" and wait["count"] == wait["buckets"][0] == 21
+    assert hold["phase"] == "lock_hold" and hold["count"] == 21
+    assert hold["buckets"][0] == 20 and hold["buckets"][snapshot["upper_bounds_ms"].index(100)] == 1
 
 
 def test_worker_timings_and_retry_share_diagnostic_channel(caplog, monkeypatch, tmp_path):

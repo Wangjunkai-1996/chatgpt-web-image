@@ -6,6 +6,7 @@ import time
 import uuid
 
 from cgimg import http_accounts as store, http_leases as leases, http_managed_usage as usage
+from cgimg.http_account_lock_timing import measure_pool_timing
 from cgimg.http_managed_schema import CREDENTIAL_FIELDS, L, M, _binding_aliases, _epoch, nonblank, safe_int
 from cgimg.http_quota_freshness import (
     MAINTENANCE_PRIORITY, maintenance_due, quota_block_reason, quota_checked_at, quota_is_unreported, stale_since,
@@ -57,6 +58,7 @@ def _claim(row, purpose, duration, now):
     return _work(row, lease_id)
 
 
+@measure_pool_timing("claim_generation", busy_error=leases.LeaseBusy)
 def claim_generation(account_id, duration):
     with store._locked(operation="claim_generation"):
         rows = store._read_all()
@@ -75,6 +77,7 @@ def claim_generation(account_id, duration):
         return work
 
 
+@measure_pool_timing("claim_maintenance")
 def claim_maintenance(duration=240):
     with store._locked(operation="claim_maintenance"):
         rows = store._read_all()

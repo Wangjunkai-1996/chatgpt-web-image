@@ -9,6 +9,7 @@ import time
 import uuid
 
 from cgimg import http_accounts as store, http_leases as leases, http_managed_usage as usage
+from cgimg.http_account_lock_timing import measure_pool_timing
 from cgimg.http_image_cooldown import active_until
 from cgimg.http_managed_lease import (can_finish, claim_generation, claim_maintenance, mark_submit,
                                     may_have_submitted, open_work, release, rotate, snapshot)
@@ -58,7 +59,8 @@ def _current_receipt(row, rows, now, aliases_to_reasons):
 def query(source, account=None, after=0, limit=100):
     from cgimg.http_capacity import dispatch_lease_reasons
 
-    with store._locked(operation="query_managed_accounts"):
+    # Atomic replacement gives the reader one complete snapshot without creating a lock file.
+    with measure_pool_timing("query_managed_accounts"):
         rows = store._read_all(migrate=False)
         now = time.time()
     aliases = dispatch_lease_reasons(rows, now)

@@ -17,6 +17,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+from cgimg.http_account_lock_timing import defer_pool_timings, measure_dispatch_mutex, measure_pool_timing
 from cgimg.http_accounts import PoolLockBusy, account_aliases, cooldown_account, load_dispatch_pool
 from cgimg.http_capacity import (AuthenticationUnavailable, CapacityError, NoAccountsConfigured,
                                  PreSubmissionRejection, RequestDeadlineExceeded,
@@ -24,9 +25,10 @@ from cgimg.http_capacity import (AuthenticationUnavailable, CapacityError, NoAcc
 from cgimg.http_capacity_evidence import safe_capacity
 from cgimg.http_image_trace import ImageResultError, RESULT_ERROR_CODES, WORKER_DEADLINE_ENV, request_id
 from cgimg.http_leases import LeaseBusy, busy_aliases, claim_account, release_account
+from cgimg.http_release import worker_options
 from cgimg.http_worker_cleanup import (
-    Child, PendingExit, cancel_managed, drain_pending, process_lock as _process_lock,
-    processes as _processes, stop_child, unregister,
+    Child, PendingExit, cancel_managed, drain_pending, legacy_worker, process_lock as _process_lock,
+    processes as _processes, record_settlement_failure, stop_child, unregister,
 )
 from cgimg import http_diagnostics as diag, http_managed, http_managed_usage, http_upscale_slots
 from cgimg.super_resolution import SuperResolutionError, inference_threads
@@ -129,7 +131,8 @@ def _finish_managed(work, failure, exit_code):
         work.image_outcome = failure or "success"
         try:
             settlement = {"require_unsubmitted": True} if failure in _QUOTA_REJECTIONS else {}
-            work.image_lease = http_managed_usage.finish(work, failure, exit_code=exit_code, **settlement)
+            with measure_pool_timing("managed_worker", phase="settlement"):
+                work.image_lease = http_managed_usage.finish(work, failure, exit_code=exit_code, **settlement)
         except Exception:
             work.image_outcome = "settlement_failed"
             raise
@@ -140,18 +143,19 @@ def _finish_managed(work, failure, exit_code):
         if work.image_lease == "quota_rejected":
             raise PreSubmissionRejection("quota_exhausted") from None
     elif failure not in {"worker_timeout", "worker_interrupted"} and (exit_code is None or exit_code >= 0):
-        http_managed.release(work)
+        with measure_pool_timing("maintenance_worker", phase="settlement"):
+            http_managed.release(work)
 
 
 def _run_managed(work, payload, timeout, channel_args):
     args = [sys.executable, "-m", "cgimg.http_worker", work.account_id, work.lease_id]
+    operation = "managed_worker" if work.purpose == "generate" else "maintenance_worker"
     deadline = None
     if work.purpose != "generate":
         args.append("--maintenance")
     else:
         deadline = getattr(payload, "_deadline", None) or time.monotonic() + timeout
-        env = {**channel_args.get("env", os.environ), WORKER_DEADLINE_ENV: str(deadline)}
-        channel_args = {**channel_args, "env": env}
+    channel_args = worker_options(channel_args, **({WORKER_DEADLINE_ENV: str(deadline)} if deadline else {}))
     failure = "worker_start_failed"
     exit_code = None
     key = work.account_id, work.lease_id
@@ -160,14 +164,15 @@ def _run_managed(work, payload, timeout, channel_args):
         stdin = payload.model_dump_json(ensure_ascii=True) if payload else ""
         # Registration and cancellation are ordered. Check after registration so a
         # pause racing with process creation still stops the just-started worker.
-        with _process_lock:
+        with defer_pool_timings(), _process_lock:
             if deadline is not None and time.monotonic() >= deadline:
                 raise RequestDeadlineExceeded("Image request deadline exceeded before worker start")
             if getattr(work, "stop_event", None) and work.stop_event.is_set():
                 raise RuntimeError("Maintenance stopped before worker start")
-            process = subprocess.Popen(args, stdin=subprocess.PIPE, text=True,
-                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **channel_args)
-            child = _processes[key] = Child(process)
+            with measure_pool_timing(operation, phase="spawn"):
+                process = subprocess.Popen(args, stdin=subprocess.PIPE, text=True,
+                                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **channel_args)
+            child = _processes[key] = Child(process, timing_operation=operation)
         failure = "worker_failed"
         allowed = http_managed.can_finish(work)
         try:
@@ -179,7 +184,8 @@ def _run_managed(work, payload, timeout, channel_args):
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(args, timeout)
                 # From this point, cancellation treats input as possibly sent.
-            stdout, _ = process.communicate(stdin, timeout=remaining)
+            with measure_pool_timing(operation, phase="exit_wait"):
+                stdout, _ = process.communicate(stdin, timeout=remaining)
             if deadline is not None:
                 work.image_ipc_bytes = {"request": len(stdin), "response": len(stdout)}
         except subprocess.TimeoutExpired as exc:
@@ -229,15 +235,21 @@ def _run_managed(work, payload, timeout, channel_args):
     finally:
         if child is not None:
             if exit_code is None:
-                if not stop_child(process, force=failure == "worker_timeout"):
-                    work.image_outcome = failure
-                    raise PendingExit(key, child, partial(_finish_managed, work, failure))
+                with measure_pool_timing(operation, phase="cleanup_wait"):
+                    if not stop_child(process, force=failure == "worker_timeout"):
+                        work.image_outcome = failure
+                        raise PendingExit(key, child, partial(_finish_managed, work, failure))
                 exit_code = process.returncode
             with _process_lock:
                 child.exited.set()
                 child.finalizing = True
         try:
             _finish_managed(work, failure, exit_code)
+        except PreSubmissionRejection:
+            raise
+        except Exception:
+            record_settlement_failure()
+            raise
         finally:
             if child is not None:
                 unregister(key, child)
@@ -276,27 +288,30 @@ def _run_legacy(account_id, payload, timeout, trace, channel_args):
     uncertain = False
     try:
         stdin = payload.model_dump_json(ensure_ascii=True)
-        result = subprocess.run(
-            [sys.executable, "-m", "cgimg.http_worker", account_id],
-            input=stdin, text=True, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, timeout=remaining_time(payload),
-            **{**channel_args, "env": {**channel_args.get("env", os.environ),
-                                       WORKER_DEADLINE_ENV: str(payload._deadline)}},
-        )
+        # subprocess.run includes both startup and waiting for the child.
+        with legacy_worker():
+            run_timeout = remaining_time(payload)
+            options = worker_options(channel_args, **{WORKER_DEADLINE_ENV: str(payload._deadline)})
+            with measure_pool_timing("legacy_worker"):
+                result = subprocess.run(
+                    [sys.executable, "-m", "cgimg.http_worker", account_id],
+                    input=stdin, text=True, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, timeout=run_timeout, **options,
+                )
         trace.image_ipc_bytes = {"request": len(stdin), "response": len(result.stdout)}
         if result.returncode < 0:
             uncertain = True
-            cooldown_account(account_id, seconds=900)
+            _settle_legacy(cooldown_account, account_id, seconds=900)
     except subprocess.TimeoutExpired:
         # The upstream may still be drawing after its local process is killed.
         uncertain = True
         trace.image_outcome = "worker_timeout"
-        cooldown_account(account_id, seconds=900)
+        _settle_legacy(cooldown_account, account_id, seconds=900)
         diag.failure({}, "worker_timeout", trace)
         raise RuntimeError("image worker timed out; account temporarily cooling down") from None
     finally:
         if not uncertain:
-            release_account(account_id, lease)
+            _settle_legacy(release_account, account_id, lease)
         trace.image_lease = "retained" if uncertain else "released"
     if result.returncode:
         reason = "worker_interrupted" if result.returncode < 0 else "worker_failed"
@@ -312,6 +327,15 @@ def _run_legacy(account_id, payload, timeout, trace, channel_args):
         diag.failure({}, "no_image", trace, result.returncode)
         raise diag.result_error(trace)
     return data[:1]
+
+
+def _settle_legacy(action, *args, **kwargs):
+    try:
+        with measure_pool_timing("legacy_worker", phase="settlement"):
+            action(*args, **kwargs)
+    except Exception:
+        record_settlement_failure()
+        raise
 
 
 @dataclass(eq=False)
@@ -441,6 +465,7 @@ class Dispatcher:
             timings["pool_lock_wait_ms"] += (time.monotonic() - started) * 1000
 
     def _reserve_with_wait(self, count, rejected_aliases, payload, timings, wait_phase, *, continuation):
+        operation = "reserve_continuation" if continuation else "reserve_initial"
         deadline = payload._deadline
         capacity_error = None
 
@@ -456,7 +481,7 @@ class Dispatcher:
                 raise RequestDeadlineExceeded("Image request deadline exceeded")
             return min(deadline, storage_deadline) - now
 
-        with self._lock:
+        with measure_pool_timing(operation), measure_dispatch_mutex(self._lock, operation):
             try:
                 while True:
                     check_deadline()

@@ -1,4 +1,5 @@
 """Deferred process exits must not release slots or publish late images."""
+from collections import Counter
 from threading import Event
 from types import SimpleNamespace
 import subprocess
@@ -7,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from cgimg import http_dispatch as dispatch, http_maintenance, http_worker_cleanup as cleanup
+from cgimg import http_account_lock_timing as timing
 from tests.test_http_dispatch import accounts, image, make_dispatcher, payload
 
 
@@ -130,6 +132,7 @@ def test_diagnostic_teardown_keeps_settled_result_or_original_error(monkeypatch,
 
 @pytest.mark.parametrize("fault", ["diagnostics", "pipe"])
 def test_secondary_failure_does_not_orphan_pending_child(monkeypatch, make_dispatcher, fault):
+    monkeypatch.setattr(timing, "_histogram", Counter())
     child = LateChild()
     child.stdin, child.stdout = Mock(), Mock()
     if fault == "diagnostics":
@@ -155,6 +158,15 @@ def test_secondary_failure_does_not_orphan_pending_child(monkeypatch, make_dispa
         assert_unregistered(child)
     assert not dispatcher.active_count
     finish.assert_called_once_with(work, "worker_timeout", exit_code=-9)
+    timings = {(row["phase"], row["outcome"]): row["count"]
+               for row in timing.pool_timing_snapshot()["series"] if row["operation"] == "managed_worker"}
+    assert timings == {
+        ("spawn", "ok"): 1,
+        ("exit_wait", "error"): 1,
+        ("cleanup_wait", "error"): 1,
+        ("deferred_exit_wait", "ok"): 1,
+        ("settlement", "ok"): 1,
+    }
 
 
 def test_maintenance_close_keeps_pending_child_visible_until_exit(monkeypatch, caplog):

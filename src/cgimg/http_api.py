@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import secrets
 import time
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Literal, Self
 
@@ -14,7 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
-from cgimg.http_accounts import read_dispatch_pool
+from cgimg.http_accounts import StoreUnavailable, read_dispatch_pool
 from cgimg.http_capacity import (AuthenticationUnavailable, NoAccountsConfigured,
                                  RequestDeadlineExceeded, eligible_account_count)
 from cgimg.http_dispatch import CapacityError, Dispatcher, DispatchOutcome
@@ -28,6 +28,7 @@ from cgimg.http_image_stream import completed_image_response
 from cgimg.http_image_summary import completed_summary, failed_summary
 from cgimg.http_image_trace import ImageResultError, REQUEST_ID_HEADER, request_id
 from cgimg.http_image_validation import ImageOptionError, ImageQuality, ImageStream, invalid_image_fields, safe_field_name
+from cgimg.http_release_control import ReleaseControl, service_gate
 from cgimg.http_result_errors import GENERATION_FAILED, RESULT_ERRORS, ResultErrorSpec
 from cgimg.sizes import HTTP_SIZE_PRESETS, resolve_size
 from cgimg.super_resolution import SuperResolutionError
@@ -138,14 +139,42 @@ def _result_failure(spec: ResultErrorSpec = GENERATION_FAILED) -> HTTPException:
     return HTTPException(spec.status, {"code": spec.code, "message": spec.message, "param": spec.param})
 
 
+def _track_release_requests(app):
+    async def tracked(scope, receive, send):
+        if scope["type"] != "http":
+            return await app(scope, receive, send)
+        # Hold admissions through response sending, including streaming and disconnect.
+        with ExitStack() as exits:
+            scope["cgimg.release_exits"] = exits
+            await app(scope, receive, send)
+
+    return tracked
+
+
 def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch_concurrency: int = 4,
                admission_wait_secs: int = 0, batch_two_canary_percent: int = 0,
-               enable_v2: bool = False) -> FastAPI:
+               enable_v2: bool = False, release_gate=None, local_release_control: bool = False,
+               maintenance_enabled: bool = True) -> FastAPI:
     if len(api_key) < 24:
         raise RuntimeError("CGIMG_API_KEY_FILE must contain a key of at least 24 characters")
     dispatcher = Dispatcher(max_concurrency=max_concurrency, batch_concurrency=batch_concurrency,
                             admission_wait_secs=admission_wait_secs, batch_two_canary_percent=batch_two_canary_percent)
-    maintenance = Maintenance() if management else None
+    maintenance = Maintenance(release_gate) if management and maintenance_enabled else None
+
+    def shutdown():
+        clean = False
+        try:
+            try:
+                maintenance_clean = maintenance is None or maintenance.close()
+            finally:
+                dispatcher_clean = dispatcher.close()
+            clean = maintenance_clean and dispatcher_clean
+        finally:
+            if release_gate is not None and not clean:
+                # An incomplete finalizer can still hold the write permission in this process.
+                release_gate.shutdown_incomplete = True
+        if not clean:
+            raise RuntimeError("HTTP worker shutdown incomplete")
 
     @asynccontextmanager
     async def lifespan(app):
@@ -153,21 +182,27 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         previous_tokens = limiter.total_tokens
         # Blocking generation requests must not exhaust the framework's default 40.
         limiter.total_tokens = max_concurrency + dispatcher.admission_waiters + 8
-        with image_event_log(os.environ.get("CGIMG_IMAGE_EVENT_LOG_DIR")):
-            if maintenance:
-                maintenance.start()
-            try:
-                yield
-            finally:
+        try:
+            async with AsyncExitStack() as exits:
+                if release_gate is not None and local_release_control:
+                    await exits.enter_async_context(ReleaseControl(release_gate, dispatcher).serve())
+                exits.enter_context(image_event_log(os.environ.get("CGIMG_IMAGE_EVENT_LOG_DIR")))
+                exits.callback(shutdown)
                 if maintenance:
-                    maintenance.close()
-                dispatcher.close()
-                limiter.total_tokens = previous_tokens
+                    maintenance.start()
+                yield
+        finally:
+            limiter.total_tokens = previous_tokens
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    if release_gate is not None:
+        app.add_middleware(_track_release_requests)
     app.state.generate = dispatcher.generate
     app.state.accounts = read_dispatch_pool
     edit_uploads = anyio.CapacityLimiter(1)
+
+    def admit(request: Request):
+        return release_gate is None or request.scope["cgimg.release_exits"].enter_context(release_gate.enter())
 
     async def authenticate(request: Request):
         actual = request.headers.get("authorization", "").encode()
@@ -184,6 +219,8 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
             request.state.image_request_id = request_id(request.headers.get(REQUEST_ID_HEADER))
             request.state.image_case = ImageCase()
             with bind_case(request.state.image_case):
+                if not admit(request):
+                    raise failure(503, "service_maintenance", "Image service is undergoing maintenance.")
                 yield
         else:
             yield
@@ -224,7 +261,12 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
 
     @app.get("/readyz", dependencies=[Depends(authenticate)])
     def ready():
-        accounts = app.state.accounts()
+        if release_gate is not None and release_gate.snapshot()["mode"] != "running":
+            raise failure(503, "service_maintenance", "Image service is undergoing maintenance.")
+        try:
+            accounts = app.state.accounts()
+        except StoreUnavailable:
+            raise failure(503, "account_store_unavailable", "The image account store is unavailable.") from None
         if app.state.accounts is read_dispatch_pool:
             configured, count = accounts.configured, eligible_account_count(accounts)
         else:
@@ -332,7 +374,7 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         app.add_api_route("/v2/models", models, methods=["GET"], dependencies=[Depends(authenticate)])
 
     if management:
-        http_management_api.mount(app, management, api_key, http_dispatch.cancel_managed)
+        http_management_api.mount(app, management, api_key, http_dispatch.cancel_managed, admit=admit)
     return app
 
 
@@ -345,4 +387,6 @@ def application() -> FastAPI:
                       batch_two_canary_percent=int(os.environ.get("CGIMG_BATCH_TWO_CANARY_PERCENT", "0")),
                       admission_wait_secs=int(os.environ.get("CGIMG_ADMISSION_WAIT_SECS", "0")),
                       enable_v2=os.environ.get("CGIMG_ENABLE_IMAGE_API_V2") == "1",
-                      management=http_management_api.Settings.from_env())
+                      management=http_management_api.Settings.from_env(),
+                      release_gate=service_gate(), local_release_control=True,
+                      maintenance_enabled=os.environ.get("CGIMG_HTTP_MAINTENANCE_ENABLED", "1") != "0")

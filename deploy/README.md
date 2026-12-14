@@ -384,8 +384,8 @@ AI 超分使用独立的跨进程处理槽，显式与自动超分共用限额�
 首次或后续派发的请求，`active_images` 统计已占用的执行槽。排空前先停发新流量，确认
 `active_image_requests` 降到 0。账号为空时 503 属于待配置状态。不要循环探测上游账号。
 容器停止后还要确认日志包含 `Application shutdown complete` 和 `Finished server process`，
-且没有 `image_worker_shutdown_incomplete`。该告警表示本进程内仍有子进程或待收尾任务，
-此时停止发布并按保留的精确镜像 ID 回退。仅看就绪探针或请求计数不足以判断旧进程已完整退出。
+且没有 `image_worker_shutdown_incomplete`。该告警表示本进程内仍有子进程或待收尾任务。
+先暂停发布，确认旧写入者退出并核对账本，再决定是否用保留的精确镜像 ID 回退。仅看就绪探针或请求计数不足以判断旧进程已完整退出。
 
 ```sh
 sudo docker compose ps
@@ -396,6 +396,38 @@ sudo docker compose exec -T chatgpt-web-image /app/.venv/bin/python -c 'import j
 回退本次首次部署只需 `sudo docker compose stop chatgpt-web-image`；保留 data/secrets。
 后续升级在同一目录保留旧 `.env` 和精确镜像 ID，以旧镜像重建本服务即可回退。
 不运行其他应用的 Compose，不修改 Edge 或 Sub2API 蓝绿配置。
+
+### JSON 账号池的排空与恢复
+
+启用时设置 `CGIMG_HTTP_RELEASE_STATE=/data/release/state.json`。`/data/release` 由服务用户创建或预置为 `10030:10030`、权限 `0700`，与 HTTP 账号文件目录和 CLI/MCP 目录分开。管理扩展的 HTTP 账本已指向 `/data/http/auth.json`。如果原实例和 CLI/MCP 共用账号目录，先停止旧服务，保持原文件备份，再按已有账号迁移流程建立独立的 HTTP 账本。
+
+首次启用时先确认旧实例和其他账本写入者都已退出，再用候选镜像初始化一次。以下命令在发布目录执行。生产目录如果通过多个 Compose 文件启动，执行时沿用相同的文件组合。
+
+```sh
+sudo install -d -m 0700 -o 10030 -g 10030 data/release
+sudo docker compose run --rm --no-deps chatgpt-web-image /app/.venv/bin/python -m cgimg.http_release_control initialize
+```
+
+服务运行后，通过容器内受文件权限保护的 Unix 套接字操作。
+
+```sh
+cgimg_release_control() {
+    sudo docker compose exec -T chatgpt-web-image /app/.venv/bin/python -m cgimg.http_release_control "$@"
+}
+cgimg_release_control drain
+cgimg_release_control status
+cgimg_release_control timings
+# 仅在 status 输出 can_freeze=true 后，复制该次输出的 revision。
+cgimg_release_control freeze REVISION
+cgimg_release_control status
+cgimg_release_control resume
+```
+
+`drain` 停止受理生成、编辑和管理写入，也暂停新的后台领取。已经受理的请求可完成结算和响应发送。`status` 给出请求、槽位、生成子进程、后台任务、延迟退出、结算失败和账本未决的脱敏计数。`freeze` 复核状态并拒绝过期的修订号。排空期间 `/readyz` 返回 503，`/healthz` 可继续检查进程。
+
+账本不可读、存在租约或未决、或发生收尾失败时，冻结命令会拒绝。先保留证据并复核，必要时通过原有账本流程处理后重新排空。如果进程在排空中重启，状态仍为排空。复核上一实例的关停和持久记录后，通过 `resume` 恢复并重新发起 `drain`。许可文件缺失、损坏、路径不符或残留 `state.json.pending` 时服务会停写。应停稳服务，保留状态文件和日志，查明存储故障后恢复已核对的许可。启用后固定状态目录和文件名，回退配置前检查许可状态并确认旧进程退出。
+
+`timings` 的累计统计在服务进程重启后清零。高峰对照记录采集时段、运行实例、请求和批次分布、槽位、完整交付率及错误分布。`CGIMG_HTTP_MAINTENANCE_ENABLED=0` 可在启动时独立关闭后台维护领取。
 
 ## 定向验证
 

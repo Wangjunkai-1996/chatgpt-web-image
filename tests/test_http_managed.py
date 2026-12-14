@@ -75,6 +75,34 @@ def test_private_api_remains_readable_without_digest(tmp_path):
     assert client.get(GET, headers=headers).json() == accepted.json()
 
 
+def test_private_receipt_queries_use_read_only_snapshot(tmp_path):
+    _, first = receive(command())
+    _, second = managed.receive("auth-test", 8, command(state="paused", reason="pause"), DIGEST)
+    account_file = tmp_path / "auth.json"
+    account_file.with_suffix(".lock").unlink()
+    content = account_file.read_bytes()
+    app = create_app("p" * 32, management=Settings("m" * 32, "auth-test", "image-test", None))
+    client = TestClient(app)
+    headers = {"authorization": "Bearer " + "m" * 32}
+    page = "/internal/accounts?source_instance=auth-test&limit=1&after_account_id="
+    tmp_path.chmod(0o500)
+    try:
+        point = client.get(GET, headers=headers)
+        first_page = client.get(page + "0", headers=headers)
+        last_page = client.get(page + "7", headers=headers)
+    finally:
+        tmp_path.chmod(0o700)
+
+    for response in (point, first_page, last_page):
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+    assert point.json() == {"target_instance": "image-test", "row": first}
+    assert first_page.json() == {"target_instance": "image-test", "rows": [first], "next_after_account_id": 7}
+    assert last_page.json() == {"target_instance": "image-test", "rows": [second], "next_after_account_id": None}
+    assert account_file.read_bytes() == content
+    assert list(tmp_path.iterdir()) == [account_file]
+
+
 def test_receipt_replay_does_not_roll_back_rotated_credentials():
     body, account_id = ready()
     work = managed.claim_generation(account_id, 90)

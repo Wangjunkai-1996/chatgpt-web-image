@@ -36,7 +36,7 @@ def read(path):
 
 
 @pytest.mark.parametrize("wait_ms,hold_ms", [(10, 20), (10, 65), (65, 10)])
-def test_slow_account_query_logs_only_timings_after_unlock(auth_path, monkeypatch, wait_ms, hold_ms):
+def test_slow_account_lock_logs_only_timings_after_unlock(auth_path, monkeypatch, wait_ms, hold_ms):
     seed()
     ticks = iter((0, wait_ms * 1_000_000, (wait_ms + hold_ms) * 1_000_000))
     monkeypatch.setattr(accounts, "time", SimpleNamespace(monotonic_ns=lambda: next(ticks), time=lambda: 100.125))
@@ -48,8 +48,9 @@ def test_slow_account_query_logs_only_timings_after_unlock(auth_path, monkeypatc
             records.append(json.loads(line))
 
     monkeypatch.setattr(lock_timing._log, "info", log_timing)
-    assert managed.query("test-source", 42) == {"row": None}
-    expected = [{"event": "image_account_lock_timing", "operation": "query_managed_accounts",
+    with accounts._locked(operation="receive_managed_account"):
+        assert len(accounts._read_all()) == 2
+    expected = [{"event": "image_account_lock_timing", "operation": "receive_managed_account",
                  "wait_ms": wait_ms, "hold_ms": hold_ms,
                  "lock_acquired_at": "1970-01-01T00:01:40.060+00:00" if hold_ms == 65
                  else "1970-01-01T00:01:40.115+00:00", "lock_released_at": "1970-01-01T00:01:40.125+00:00"}]
@@ -64,8 +65,16 @@ def test_slow_lock_log_failure_preserves_store_error(auth_path, monkeypatch):
         raise OSError("synthetic log failure")
 
     monkeypatch.setattr(lock_timing._log, "info", broken_log)
-    with pytest.raises(accounts.StoreUnavailable):
-        managed.query("test-source", 42)
+    with pytest.raises(accounts.StoreUnavailable), accounts._locked(operation="receive_managed_account"):
+        accounts._read_all()
+
+
+def test_management_snapshot_reads_legacy_file_without_migrating(auth_path):
+    legacy = '{"access_token":"synthetic-token"}'
+    auth_path.write_text(legacy)
+    assert managed.query("test-source", 42) == {"row": None}
+    assert auth_path.read_text() == legacy
+    assert not auth_path.with_suffix(".lock").exists()
 
 
 def test_ids_are_durable_unique_and_preserve_other_rows(auth_path):

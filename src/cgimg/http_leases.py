@@ -6,6 +6,7 @@ import time
 import uuid
 
 from cgimg import http_accounts
+from cgimg.http_account_lock_timing import measure_pool_timing
 
 LEASE_FIELD = "_cgimg_http_lease"
 
@@ -37,6 +38,7 @@ def busy_aliases(accounts: list[dict], now: float | None = None) -> set[str]:
     return aliases
 
 
+@measure_pool_timing("claim_legacy_account", busy_error=LeaseBusy)
 def claim_account(account_id: str, seconds: float) -> str:
     """Atomically reserve one account, excluding every known duplicate identity."""
     from cgimg.http_image_cooldown import managed_trial_aliases

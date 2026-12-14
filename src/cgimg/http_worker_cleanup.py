@@ -1,16 +1,23 @@
 """One owner per child. A late exit must keep its slot until finalization."""
 from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import logging
 import subprocess
 import threading
 import time
 
+from cgimg.http_account_lock_timing import measure_pool_timing
+from cgimg.http_capacity import PreSubmissionRejection
+from cgimg.http_release import admitted_context
+
 _log = logging.getLogger(__name__)
 _TERMINATE_GRACE = 0.1
 _CLEANUP_TIMEOUT = 1.0
 process_lock = threading.Condition()
 processes = {}
+_settlement_failures = 0
+_legacy_workers = 0
 
 
 @dataclass
@@ -20,6 +27,7 @@ class Child:
     pending: bool = False
     finalizing: bool = False
     exited: threading.Event = field(default_factory=threading.Event)
+    timing_operation: str = "managed_worker"
 
 
 def _signal(process, *, force):
@@ -86,12 +94,37 @@ def unregister(key, child):
             process_lock.notify_all()
 
 
-def _report_pending():
+def worker_activity():
     with process_lock:
-        registered = len(processes)
-        pending = sum(child.pending and not child.finalizing for child in processes.values())
-        finishing = sum(child.finalizing for child in processes.values())
-    _log.warning("image_worker_cleanup registered=%d pending=%d finalizing=%d", registered, pending, finishing)
+        return {"legacy_workers": _legacy_workers, "managed_workers": len(processes),
+                "pending_exits": sum(child.pending and not child.finalizing for child in processes.values()),
+                "finalizing_workers": sum(child.finalizing for child in processes.values()),
+                "settlement_failures": _settlement_failures}
+
+
+@contextmanager
+def legacy_worker():
+    global _legacy_workers
+    with process_lock:
+        _legacy_workers += 1
+    try:
+        yield
+    finally:
+        with process_lock:
+            _legacy_workers -= 1
+
+
+def record_settlement_failure():
+    global _settlement_failures
+    with process_lock:
+        _settlement_failures += 1
+    _log.error("image_worker_settlement_failed")
+
+
+def _report_pending():
+    counts = worker_activity()
+    _log.warning("image_worker_cleanup registered=%d pending=%d finalizing=%d",
+                 counts["managed_workers"], counts["pending_exits"], counts["finalizing_workers"])
 
 
 class PendingExit(RuntimeError):
@@ -112,24 +145,28 @@ class PendingExit(RuntimeError):
         _report_pending()
         try:
             # Keep the exception traceback and the original request out of the thread.
-            args = (self.key, self.child, self.finish, self.done)
-            threading.Thread(target=_reap, args=args, name="image-worker-reap", daemon=True).start()
+            args = (_reap, self.key, self.child, self.finish, self.done)
+            threading.Thread(target=admitted_context().run, args=args, name="image-worker-reap", daemon=True).start()
         except RuntimeError:
             _log.error("image_worker_reaper_unavailable")
 
 
 def _reap(key, child, finish, done):
     process = child.process
-    while not _wait(process, 1.0):
-        _signal(process, force=True)
-        time.sleep(0.1)
+    with measure_pool_timing(child.timing_operation, phase="deferred_exit_wait"):
+        while not _wait(process, 1.0):
+            _signal(process, force=True)
+            time.sleep(0.1)
     with process_lock:
         child.finalizing = True
         child.exited.set()
     _report_pending()
     try:
         finish(process.returncode)
+    except PreSubmissionRejection:
+        pass
     except Exception:
+        record_settlement_failure()
         _log.error("image_worker_deferred_finish_failed")
     finally:
         try:

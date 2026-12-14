@@ -16,7 +16,10 @@ import time
 import uuid
 
 from cgimg.auth import reset_at, store
-from cgimg.http_account_lock_timing import record_lock_timing
+from cgimg.http_account_lock_timing import (
+    LOCK_OPERATIONS, defer_pool_timings, measure_pool_timing, record_lock_timing, record_pool_timing,
+)
+from cgimg.http_release import WriteDenied, configured_gate
 
 ID_FIELD = "_cgimg_http_id"
 MANAGED_FIELD = "_cgimg_managed"
@@ -47,32 +50,42 @@ def _unique_object(pairs):
 
 @contextmanager
 def _locked(*, blocking=True, operation=None):
+    timing_operation = operation or "account_file"
     path = _path().with_suffix(".lock")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-    with os.fdopen(fd, "a") as handle:
+    with defer_pool_timings(), os.fdopen(fd, "a") as handle:
         started = time.monotonic_ns()
         try:
             fcntl.flock(handle, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            if blocking:
-                raise
-            raise PoolLockBusy from None
+        except OSError as exc:
+            busy = not blocking and isinstance(exc, BlockingIOError)
+            record_pool_timing(timing_operation, "lock_wait", (time.monotonic_ns() - started) / 1_000_000,
+                               "busy" if busy else "error")
+            if busy:
+                raise PoolLockBusy from None
+            raise
         acquired = time.monotonic_ns()
         wait_ms = (acquired - started) / 1_000_000
         try:
             yield wait_ms
         finally:
-            hold_ms = (time.monotonic_ns() - acquired) / 1_000_000 if operation else 0.0
-            slow = operation and max(wait_ms, hold_ms) >= _LOCK_TIMING_LOG_THRESHOLD_MS
+            hold_ms = (time.monotonic_ns() - acquired) / 1_000_000
+            slow = operation in LOCK_OPERATIONS and max(wait_ms, hold_ms) >= _LOCK_TIMING_LOG_THRESHOLD_MS
             released_at = time.time() if slow else None
-            fcntl.flock(handle, fcntl.LOCK_UN)
+            released = False
+            try:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+                released = True
+            finally:
+                record_pool_timing(timing_operation, "lock_wait", wait_ms)
+                record_pool_timing(timing_operation, "lock_hold", hold_ms, "ok" if released else "error")
             if slow:
                 with suppress(Exception):
                     record_lock_timing(operation, wait_ms, hold_ms, released_at)
 
 
-def _read_all(*, migrate=True) -> list[dict]:
+def _read_all(*, migrate=True, missing_ok=True) -> list[dict]:
     path = _path()
     try:
         with path.open(encoding="utf-8") as handle:
@@ -94,13 +107,25 @@ def _read_all(*, migrate=True) -> list[dict]:
             validate_records(accounts)
         return accounts
     except FileNotFoundError:
-        return []
+        if missing_ok and configured_gate(path) is None:
+            return []
+        raise StoreUnavailable("HTTP account store unavailable") from None
     except (ValueError, OSError, KeyError, TypeError, RecursionError):
         raise StoreUnavailable("HTTP account store unavailable") from None
 
 
 def _save_all(accounts: list[dict]) -> None:
     path = _path()
+    gate = configured_gate(path)
+    try:
+        with gate.write() if gate else nullcontext():
+            _replace_accounts(path, accounts)
+    except WriteDenied:
+        raise StoreUnavailable("HTTP account store unavailable") from None
+
+
+@measure_pool_timing("json_save")
+def _replace_accounts(path, accounts):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=".auth-", dir=path.parent)
     try:
@@ -133,8 +158,12 @@ def load_dispatch_pool(*, assign_ids=True, blocking=True):
     from cgimg.http_image_cooldown import BLOCK_REASON, managed_trial_aliases
     from cgimg.http_managed_usage import quota_block_reason
 
+    operation = "select_pool" if assign_ids else "ready_pool"
     # The read-only probe can use the atomic file snapshot without touching the lock file.
-    with (_locked(blocking=blocking) if assign_ids else nullcontext(0.0)) as lock_wait_ms:
+    with (
+        measure_pool_timing(operation, busy_error=PoolLockBusy),
+        (_locked(blocking=blocking, operation=operation) if assign_ids else nullcontext(0.0)) as lock_wait_ms,
+    ):
         accounts = _read_all(migrate=False)
         now = time.time()
         trial_aliases = managed_trial_aliases(accounts)

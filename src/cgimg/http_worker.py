@@ -4,8 +4,18 @@ import os
 import sys
 from types import SimpleNamespace
 
-from cgimg.http_accounts import bind_account, seed_pool_hint
+from cgimg.http_accounts import _path, bind_account, seed_pool_hint
 from cgimg.http_image_trace import ImageResultError, WORKER_DEADLINE_ENV
+from cgimg.http_release import WriteDenied, configured_gate
+
+
+def _check_release_permission():
+    gate = configured_gate(_path())
+    if gate is not None:
+        if not gate.worker_admitted():
+            raise WriteDenied("HTTP worker was not admitted")
+        with gate.write():
+            pass
 
 
 def main():
@@ -14,6 +24,7 @@ def main():
         work = None
         try:
             from cgimg import http_managed
+            _check_release_permission()
             work = http_managed.open_work(sys.argv[1], sys.argv[2])
             diag.attach(work)
             if len(sys.argv) == 4 and sys.argv[3] == "--maintenance":
@@ -31,10 +42,15 @@ def main():
                 diag.attach(startup)
                 diag.capture(startup, exc, code="worker_start_failed")
             raise
-    bind_account(sys.argv[1])
     from cgimg import http_diagnostics as diag
     trace = SimpleNamespace(purpose="generate")
     diag.attach(trace)
+    try:
+        _check_release_permission()
+        bind_account(sys.argv[1])
+    except Exception as exc:
+        diag.capture(trace, exc, code="worker_start_failed")
+        raise
     _generate(None, trace=trace)
 
 

@@ -15,7 +15,7 @@ CODES = LOCAL_CODES | OBSERVATION_CODES | {
 STAGES = OBSERVATION_STAGES | {"unknown", "prepare", "upload", "stream", "process"}
 TIMING_PHASES = {"formatter", "validate", "upscale_wait", "upscale", "encode", "worker_io", "result_recovery"}
 PUBLIC_IMAGE_ERRORS = {"http_error", "invalid_request", "image_upload_too_large",
-                       "upload_storage_unavailable", "upstream_not_configured", "server_busy",
+                       "upload_storage_unavailable", "upstream_not_configured", "server_busy", "service_maintenance",
                        "image_auth_unavailable", "image_generation_failed", "upscale_failed",
                        *RESULT_ERROR_CODES.values()}
 

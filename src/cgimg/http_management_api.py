@@ -94,7 +94,7 @@ async def _read_command(request):
     return managed.validate_command(body)
 
 
-def mount(app, settings, public_key, cancel):
+def mount(app, settings, public_key, cancel, *, admit=None):
     if len(settings.key) < 24 or secrets.compare_digest(settings.key.encode(), public_key.encode()):
         raise RuntimeError("Management key must be independent and at least 24 characters")
     auth = ("Bearer " + settings.key).encode()
@@ -117,6 +117,8 @@ def mount(app, settings, public_key, cancel):
             source = request.path_params["source_instance"]
             authorize_source(source)
             account = _integer(request.path_params["account_id"], minimum=1)
+            if admit is not None and not admit(request):
+                raise managed.ProtocolError(503, "service_maintenance")
             command = await _read_command(request)
             if command["expected_target_instance"] != settings.target:
                 raise managed.ProtocolError(409, "target_instance_mismatch")
