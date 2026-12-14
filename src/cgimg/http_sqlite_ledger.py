@@ -1,5 +1,5 @@
 """SQLite account ledger with explicit read-only and guarded write access."""
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass, field
 import json
 import os
@@ -32,6 +32,23 @@ class LedgerBusy(LedgerUnavailable):
 
 class _Occupied(Exception):
     """A reservation or one of its aliases is already held."""
+
+
+def _sqlite_busy(exc):
+    return getattr(exc, "sqlite_errorcode", 0) & 0xff == sqlite3.SQLITE_BUSY
+
+
+@contextmanager
+def _measure_sqlite_phase(operation, phase):
+    started = monotonic_ns()
+    outcome = "ok"
+    try:
+        yield
+    except BaseException as exc:
+        outcome = "busy" if _sqlite_busy(exc) else "error"
+        raise
+    finally:
+        record_pool_timing(operation, phase, (monotonic_ns() - started) / 1_000_000, outcome)
 
 
 def _reset_writer_locks():
@@ -152,25 +169,38 @@ class SqliteLedger:
 
     def _retry_transaction(self, write, gate, retry_until):
         started = monotonic_ns()
+        operation = "sqlite_write_transaction" if write else "sqlite_read_transaction"
         while True:
             try:
                 # Hold the permit lock through commit and disconnect.
-                with gate.write() if gate else nullcontext(), _connect(self.path, writable=write) as db, db:
-                    db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-                    if (db.execute("PRAGMA journal_mode").fetchone() != ("wal",)
-                            or db.execute("PRAGMA user_version").fetchone() != (SCHEMA_VERSION,)
-                            or self.identity.version != SCHEMA_VERSION
-                            or db.execute("SELECT ledger_id, batch_id FROM ledger WHERE singleton = 1").fetchone()
-                            != (self.identity.ledger_id, self.identity.batch_id)):
-                        raise LedgerUnavailable("SQLite ledger identity or schema mismatch")
+                with ExitStack() as stack:
+                    with _measure_sqlite_phase(operation, "connect"):
+                        if gate is not None:
+                            stack.enter_context(gate.write())
+                        db = stack.enter_context(_connect(self.path, writable=write))
+                    stack.enter_context(db)
+                    with _measure_sqlite_phase(operation, "begin"):
+                        db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                    with _measure_sqlite_phase(operation, "verify"):
+                        if (db.execute("PRAGMA journal_mode").fetchone() != ("wal",)
+                                or db.execute("PRAGMA user_version").fetchone() != (SCHEMA_VERSION,)
+                                or self.identity.version != SCHEMA_VERSION
+                                or db.execute("SELECT ledger_id, batch_id FROM ledger WHERE singleton = 1").fetchone()
+                                != (self.identity.ledger_id, self.identity.batch_id)):
+                            raise LedgerUnavailable("SQLite ledger identity or schema mismatch")
                     record_pool_timing("sqlite_ledger", "lock_wait", (monotonic_ns() - started) / 1_000_000)
                     retry_until = None  # Never repeat the caller's work or commit.
-                    yield db
+                    with _measure_sqlite_phase(operation, "transaction_body"):
+                        yield db
+                    # The connection context still rolls back on errors and exits
+                    # without another commit once this transaction is closed.
+                    with _measure_sqlite_phase(operation, "commit"):
+                        db.commit()
                 return
             except WriteDenied:
                 raise LedgerUnavailable("SQLite ledger writes are frozen") from None
             except (sqlite3.Error, OSError) as exc:
-                if getattr(exc, "sqlite_errorcode", 0) & 0xff != sqlite3.SQLITE_BUSY:
+                if not _sqlite_busy(exc):
                     raise LedgerUnavailable("SQLite ledger unavailable") from None
                 if retry_until is not None and (remaining := retry_until - time.monotonic()) > 0:
                     time.sleep(min(0.001, remaining))  # The permit lock is already released.

@@ -34,13 +34,22 @@ _HELD_ALIAS = """EXISTS (
     SELECT 1 FROM aliases JOIN held_aliases USING (alias) WHERE aliases.account_id = accounts.id
 )"""
 _TRIAL_BLOCK = f"(source_instance IS NULL AND EXISTS ({_TRIAL_ALIAS.format(account_id='accounts.id')}))"
-_CANDIDATES = f"""
-    SELECT accounts.id, accounts.payload
+_POSITIVE_QUOTA = f"""
+    CASE WHEN source_instance IS NOT NULL
+        THEN json_type(payload, '$.{M}.quota_remaining') IS 'integer'
+            AND json_extract(payload, '$.{M}.quota_remaining') > 0
+        ELSE json_type(payload, '$.last_quota') IS 'integer'
+            AND json_extract(payload, '$.last_quota') > 0
+    END
+"""
+_CANDIDATE_ROWS = f"""
     FROM accounts INDEXED BY dispatch_candidate_ordinal
     WHERE {DISPATCH_CANDIDATE}
       AND NOT {_OWN_LEASE} AND NOT {_HELD_ALIAS} AND NOT {_TRIAL_BLOCK}
     ORDER BY ordinal
 """
+_CANDIDATES = "SELECT accounts.id, accounts.payload " + _CANDIDATE_ROWS
+_RANKED_CANDIDATES = f"SELECT accounts.id, accounts.payload, {_POSITIVE_QUOTA} " + _CANDIDATE_ROWS
 _EVIDENCE_ROWS = f"""
     SELECT id, payload, {_OWN_LEASE}, {_HELD_ALIAS}, {_TRIAL_BLOCK} FROM accounts
 """
@@ -188,25 +197,23 @@ def select_generation_candidates(ledger, limit, *, deadline, excluded_aliases=()
     last_used = dict(last_used or ())
     check_budget()
     failure_statistics = None
-    ordered = []
     selected = []
     decoded_rows = {} if statistics is not None else None
     with ledger._transaction() as db:
         now = clock()
         db.set_progress_handler(lambda: monotonic() >= deadline, 1000)
         try:
-            rows = db.execute(_CANDIDATES).fetchall()
-            for account_id, payload in rows:
+            rows = db.execute(_RANKED_CANDIDATES).fetchall()
+            # Match positive_quota_hint and retain ledger order for equal priorities.
+            # Validate candidates as they are visited. The write-side claim verifies the chosen account again.
+            rows.sort(key=lambda row: (not row[2], last_used.get(row[0], 0)))
+            for account_id, payload, _ in rows:
                 check_budget()
                 account = _decode_account(payload, account_id)
                 if decoded_rows is not None:
                     decoded_rows[account_id] = account
-                if account_id not in active_account_ids and _generation_eligible(account, now):
-                    ordered.append((not positive_quota_hint(account), last_used.get(account_id, 0), account_id, account))
-            # Stable sorting retains ledger order for candidates with equal priority.
-            ordered.sort(key=lambda row: row[:2])
-            for _, _, account_id, account in ordered:
-                check_budget()
+                if account_id in active_account_ids or not _generation_eligible(account, now):
+                    continue
                 aliases = _binding_aliases(account)
                 if aliases.isdisjoint(blocked_aliases):
                     selected.append(GenerationCandidate(account_id, frozenset(aliases)))

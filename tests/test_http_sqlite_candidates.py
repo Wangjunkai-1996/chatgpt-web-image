@@ -108,8 +108,33 @@ def test_partial_index_skips_removed_managed_rows_and_selects_fresh_last_image(s
     assert [entry.account_id for entry in _select(ledger, now)] == [managed[ID_FIELD]]
     assert decoded == [managed[ID_FIELD]]
     with ledger._transaction() as db:
-        plan = db.execute("EXPLAIN QUERY PLAN " + candidates._CANDIDATES).fetchall()
+        plan = db.execute("EXPLAIN QUERY PLAN " + candidates._RANKED_CANDIDATES).fetchall()
     assert any("dispatch_candidate_ordinal" in str(step) for step in plan)
+
+
+def test_selection_ranks_before_validating_a_bounded_number_of_accounts(scenario, monkeypatch):
+    ledger, managed, now = scenario
+    ledger.insert_account(_row("bool", last_quota=True))
+    ledger.insert_account(_row("string", last_quota="4"))
+    ledger.insert_account(_row("float", last_quota=4.0))
+    ledger.insert_account(_row("integer", last_quota=4))
+    ledger.insert_account(managed)
+    for index in range(10):
+        ledger.insert_account(_row(f"unused-{index}"))
+    visited = []
+    decode = candidates._decode_account
+
+    def track_decode(payload, account_id):
+        visited.append(account_id)
+        return decode(payload, account_id)
+
+    monkeypatch.setattr(candidates, "_decode_account", track_decode)
+    selected = _select(ledger, now, limit=2, last_used={"integer": 1})
+    assert [row.account_id for row in selected] == [managed[ID_FIELD], "integer"]
+    assert visited == [managed[ID_FIELD], "integer"]
+    assert [row.account_id for row in _select(ledger, now, limit=5)] == [
+        "integer", managed[ID_FIELD], "bool", "string", "float",
+    ]
 
 
 def test_no_candidate_timeout_and_busy_are_distinct(tmp_path):

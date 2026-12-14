@@ -152,6 +152,22 @@ def test_candidate_io_does_not_block_release_of_another_slot(guarded, monkeypatc
         dispatcher.close()
 
 
+def test_full_sqlite_pool_skips_candidate_scan(guarded, monkeypatch):
+    dispatcher = http_dispatch.Dispatcher(max_concurrency=1, sqlite_ledger=guarded, run_claimed=lambda *_: [])
+    dispatcher._active["busy"] = http_dispatch.Reservation("busy", {"identity:busy"})
+    monkeypatch.setattr(http_dispatch, "select_generation_candidates",
+                        lambda *_args, **_kwargs: pytest.fail("full pool must not scan SQLite candidates"))
+    request = payload()
+    request._deadline = http_dispatch.time.monotonic() + 1
+    try:
+        with pytest.raises(http_dispatch.CapacityError) as error:
+            dispatcher._reserve_with_wait(1, set(), request, {}, "initial_wait_ms", continuation=False)
+        assert error.value.snapshot["reason"] == "worker_limit"
+    finally:
+        dispatcher._active.clear()
+        dispatcher.close()
+
+
 def test_deadline_after_claim_closes_unstarted_attempt(guarded, monkeypatch):
     claim = http_dispatch.claim_generation
     request = payload()

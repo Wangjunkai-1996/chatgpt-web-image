@@ -1,13 +1,16 @@
 """Account pool observations include fast operations and failed attempts."""
 from collections import Counter
+from contextlib import closing
 import errno
 import json
+import sqlite3
 import time
 from types import SimpleNamespace
 
 import pytest
 
 from cgimg import http_account_lock_timing as timing, http_accounts as accounts, http_dispatch, http_leases
+from cgimg import http_sqlite_ledger as sqlite_ledger
 
 
 @pytest.fixture
@@ -100,6 +103,28 @@ def test_buckets_keep_fast_samples_and_drop_unknown_labels(observations):
         2 if bound == 1 else 1 if bound in (2, 50) else 0
         for bound in snapshot["upper_bounds_ms"]
     ] + [1]
+
+
+def test_sqlite_transaction_timings_distinguish_busy_begin_and_local_writer(observations, monkeypatch):
+    ledger = sqlite_ledger.initialize_isolated(observations / "ledger", "timing")
+    monkeypatch.setattr(sqlite_ledger, "_SQLITE_WAIT_SECONDS", 0)
+    with closing(sqlite3.connect(ledger.path, isolation_level=None, timeout=0)) as rival:
+        rival.execute("BEGIN IMMEDIATE")
+        # WAL is already open and this other connection holds the writer slot.
+        with pytest.raises(sqlite_ledger.LedgerBusy, match="ledger contention"):
+            with ledger._transaction(write=True):
+                pytest.fail("Busy BEGIN exposed a writer")
+        rival.rollback()
+    with ledger._transaction(write=True):
+        with pytest.raises(sqlite_ledger.LedgerBusy, match="local writer contention"):
+            with ledger._transaction(write=True):
+                pytest.fail("Busy local writer lock exposed a writer")
+    series = counts()
+    assert series["sqlite_write_transaction", "begin", "busy"] == 1
+    assert series["sqlite_ledger", "mutex_wait", "busy"] == 1
+    for phase in ("connect", "begin", "verify", "transaction_body", "commit"):
+        assert series["sqlite_read_transaction", phase, "ok"] == 1
+        assert series["sqlite_write_transaction", phase, "ok"] >= 1
 
 
 def test_legacy_child_run_and_settlement_error_are_observed(observations, monkeypatch):

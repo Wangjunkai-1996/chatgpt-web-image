@@ -567,15 +567,19 @@ class Dispatcher:
     def _read_sqlite_candidates(self, count, rejected_aliases, deadline, operation):
         with measure_dispatch_mutex(self._lock, operation):
             active = self._active.copy()
+            if len(active) >= self.max_concurrency:
+                # Publication handles a still-full pool or retries if a slot opened.
+                return active, [], {}
             last_used = self._last_used.copy()
         excluded = set()
         for reservation in active.values():
             excluded.update(reservation.aliases)
         statistics = {}
-        candidates = select_generation_candidates(self._sqlite_ledger, count, deadline=deadline,
-                                                  excluded_aliases=excluded, last_used=last_used,
-                                                  rejected_aliases=rejected_aliases, active_account_ids=active,
-                                                  statistics=statistics)
+        with measure_pool_timing("sqlite_candidate_selection", busy_error=LedgerBusy):
+            candidates = select_generation_candidates(self._sqlite_ledger, count, deadline=deadline,
+                                                      excluded_aliases=excluded, last_used=last_used,
+                                                      rejected_aliases=rejected_aliases, active_account_ids=active,
+                                                      statistics=statistics)
         return active, candidates, statistics
 
     def _reserve_sqlite(self, count, active, candidates, statistics):
