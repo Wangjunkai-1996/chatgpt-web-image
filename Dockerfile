@@ -18,14 +18,15 @@ RUN python -m zipfile -e /tmp/sqlite.zip . \
         -o /sqlite-runtime/libsqlite3.so.0 sqlite-amalgamation-3550000/sqlite3.c -pthread -ldl -lm
 
 FROM base AS runtime
-COPY --from=sqlite-build /sqlite-runtime/libsqlite3.so.0 /usr/local/lib/cgimg/libsqlite3.so.0
-ENV LD_LIBRARY_PATH=/usr/local/lib/cgimg
-RUN python -c 'import sqlite3; db = sqlite3.connect(":memory:"); assert db.execute("SELECT sqlite_version(), sqlite_source_id()").fetchone() == ("3.55.0", "2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985")'
 WORKDIR /app
 RUN pip install --no-cache-dir uv==0.11.16
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-install-project --link-mode copy
+# Keep the locked Python dependencies reusable across SQLite library changes.
+COPY --from=sqlite-build /sqlite-runtime/libsqlite3.so.0 /usr/local/lib/cgimg/libsqlite3.so.0
+ENV LD_LIBRARY_PATH=/usr/local/lib/cgimg
+RUN /app/.venv/bin/python -c 'import sqlite3; db = sqlite3.connect(":memory:"); assert db.execute("SELECT sqlite_version(), sqlite_source_id()").fetchone() == ("3.55.0", "2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985")'
 COPY README.md ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
