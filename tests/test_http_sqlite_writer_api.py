@@ -1,12 +1,16 @@
-"""Check that the normal HTTP factory fails closed before SQLite write startup."""
+"""Check SQLite HTTP writer startup and readiness."""
 import json
 
 import pytest
 from fastapi.testclient import TestClient
 
 from cgimg import http_accounts, http_api
+from cgimg.http_accounts import ID_FIELD
+from cgimg.http_managed_schema import CREDENTIAL_FIELDS, M, timestamp
 from cgimg.http_release import ReleaseGate, WriteDenied
-from cgimg.http_sqlite_ledger import LedgerUnavailable
+from cgimg.http_sqlite_ledger import LedgerUnavailable, SqliteLedger
+from tests.test_http_account_export import _managed_row
+from tests.test_http_api import HEADERS, KEY
 from tests.test_http_sqlite_readonly_api import acceptance  # noqa: F401
 
 
@@ -55,3 +59,34 @@ def test_writer_refuses_to_create_a_missing_ledger(writer, tmp_path, monkeypatch
     with pytest.raises(LedgerUnavailable):
         http_api.application()
     assert not missing.exists()
+
+
+def test_writer_readiness_counts_configured_and_distinct_accounts(writer, acceptance, tmp_path, monkeypatch):
+    isolated, _ = acceptance
+    with monkeypatch.context() as setup:
+        setup.setenv("CGIMG_HTTP_ACCOUNT_BACKEND", "json")
+        managed, now = _managed_row(tmp_path, setup)
+    managed[M].update(state="removed", desired_state="removed")
+    removed = {name: value for name, value in managed.items() if name not in CREDENTIAL_FIELDS}
+    writer.lock_path.touch(mode=0o600)
+    writer.instance_path.touch(mode=0o600)
+    writer.path.write_text(json.dumps({"version": 2, "target": writer._target,
+                                       "mode": "running", "revision": "fixture"}))
+    ledger = SqliteLedger.open_guarded(isolated.path.parent, isolated.identity, writer.path)
+
+    with TestClient(http_api.create_app(KEY, sqlite_writer=ledger)) as client:
+        for row in ({ID_FIELD: "tokenless", "access_token": " \t "}, removed):
+            ledger.insert_account(row)
+            ready = client.get("/readyz", headers=HEADERS)
+            assert ready.status_code == 503 and ready.json()["error"]["code"] == "upstream_not_configured"
+        ledger.insert_account({ID_FIELD: "cooling", "access_token": "synthetic-cooldown",
+                               "restore_at": timestamp(now + 3600)})
+        ready = client.get("/readyz", headers=HEADERS)
+        assert ready.status_code == 200 and ready.json()["accounts"] == 0
+        for account_id in ("first", "second"):
+            ledger.insert_account({ID_FIELD: account_id, "user_id": "shared", "access_token": account_id})
+        ready = client.get("/readyz", headers=HEADERS)
+        assert ready.status_code == 200 and ready.json()["accounts"] == 1
+        assert ledger.reserve_identity("first")
+        ready = client.get("/readyz", headers=HEADERS)
+        assert ready.status_code == 200 and ready.json()["accounts"] == 0

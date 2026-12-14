@@ -53,8 +53,17 @@ def draining_binding(managed):
             and not managed["terminal_blocked"] and 0 < managed["active_revision"] < managed["accepted_revision"])
 
 
+def _has_token(account):
+    return bool(str(account.get("access_token") or "").strip())
+
+
+def _is_configured(account):
+    managed = account.get(M)
+    return managed["state"] != "removed" if managed else _has_token(account)
+
+
 def _generation_eligible(account, now, *, owned_attempt=False):
-    if not str(account.get("access_token") or "").strip() or candidate_exclusion(account, set(), now, set()):
+    if not _has_token(account) or candidate_exclusion(account, set(), now, set()):
         return False
     if managed := account.get(M):
         if owned_attempt and draining_binding(managed):
@@ -67,12 +76,22 @@ def _generation_eligible(account, now, *, owned_attempt=False):
 
 
 def dispatch_readiness(ledger):
-    """Read the configured and eligible totals in a single ledger snapshot."""
+    """Return whether the ledger is configured and its distinct eligible count."""
     with ledger._transaction() as db:
         now = time.time()
-        configured, = db.execute("SELECT count(*) FROM accounts").fetchone()
-        eligible = sum(_generation_eligible(_decode_account(payload, account_id), now)
-                       for account_id, payload in db.execute(_CANDIDATES))
+        used = set()
+        eligible = 0
+        for account_id, payload in db.execute(_CANDIDATES):
+            account = _decode_account(payload, account_id)
+            if _generation_eligible(account, now):
+                aliases = _binding_aliases(account)
+                if aliases.isdisjoint(used):
+                    used.update(aliases)
+                    eligible += 1
+        configured = bool(eligible) or any(
+            _is_configured(_decode_account(payload, account_id))
+            for account_id, payload in db.execute("SELECT id, payload FROM accounts")
+        )
     return configured, eligible
 
 
@@ -110,16 +129,16 @@ def _empty_candidate_statistics(db, now, excluded_aliases, rejected_aliases, act
         account = decoded_rows.get(account_id)
         if account is None:
             account = _decode_account(payload, account_id)
-        has_token = bool(str(account.get("access_token") or "").strip())
         managed = account.get(M)
-        if managed and managed["state"] == "removed":
+        is_configured = _is_configured(account)
+        if managed and not is_configured:
             continue
-        configured += bool(managed) or has_token
+        configured += is_configured
         if managed and (reason := quota_block_reason(account, now)):
             excluded[reason] += 1
         elif managed and (managed["state"] != "ready" or not active_binding(managed)):
             excluded["account_not_ready"] += 1
-        elif not has_token:
+        elif not _has_token(account):
             excluded["missing_token"] += 1
         elif trial:
             excluded[BLOCK_REASON] += 1

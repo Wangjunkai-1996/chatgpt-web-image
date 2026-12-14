@@ -1,10 +1,4 @@
-"""Compare managed JSON and SQLite at the same synthetic peak and double that rate.
-
-Local: uv run --frozen --no-sync python scripts/account-pool-load.py --scale 1
-Exact image example (replace IMAGE with the already loaded candidate):
-  docker run --rm --pull never --network none -v "$PWD/scripts:/bench:ro" \
-    --entrypoint /app/.venv/bin/python IMAGE /bench/account-pool-load.py --scale 1
-"""
+"""Compare managed JSON and SQLite. Run `--scale 1 --groups 40` and `--scale 2 --groups 20`."""
 import argparse
 import asyncio
 import base64
@@ -36,10 +30,10 @@ from cgimg.http_sqlite_generation import (
 )
 from cgimg.http_sqlite_ledger import LedgerBusy
 from account_pool_load_fixture import ACCOUNTS, fixture, schedule, seed_accounts
-
-
 KEY = "offline-synthetic-account-pool-key"
 WORK_MS = 12
+TAIL_SECONDS = 90  # 60 seconds of admission wait plus time for in-flight work.
+RETRY_FIELDS = ("initial_attempts", "initial_conflicts", "retry_attempts", "retry_successes", "retry_unavailable")
 
 
 def percentiles(samples):
@@ -52,7 +46,8 @@ def percentiles(samples):
 
 async def load(directory, backend, rows, png, arrivals):
     ledger, gate = fixture(directory, backend, rows)
-    timings, claims, admission, counts = defaultdict(list), Counter(), {}, Counter()
+    timings, storage, admission, counts = defaultdict(list), Counter(), {}, Counter()
+    retries = Counter(dict.fromkeys(RETRY_FIELDS, 0))
     image = [{"b64_json": base64.b64encode(png).decode("ascii")}]
 
     def measure(operation, action):
@@ -68,7 +63,7 @@ async def load(directory, backend, rows, png, arrivals):
                 raise
             finally:
                 timings[f"{operation}_ms"].append((time.monotonic_ns() - started) / 1_000_000)
-                claims[f"{operation}_{outcome}"] += 1
+                storage[f"{operation}_{outcome}"] += 1
         return timed
 
     def simulated_image(payload):
@@ -101,6 +96,7 @@ async def load(directory, backend, rows, png, arrivals):
     def capture(row, correlation, **_):
         if reason := row.get("stop_reason", row.get("reason")):
             admission[correlation] = reason
+        retries.update({key: row[key] for key in RETRY_FIELDS if key in row})
 
     async def send(client, start, sequence, offset, route, n):
         due = start + offset
@@ -131,6 +127,7 @@ async def load(directory, backend, rows, png, arrivals):
         if response.status_code == 429:
             counts[f"429_{reason or 'unclassified'}"] += 1
 
+    last_arrival = max(offset for offset, _, _ in arrivals)
     options = {"sqlite_writer": ledger} if ledger else {"release_gate": gate}
     with (patch.object(http_managed, "claim_generation", measure("claim", http_managed.claim_generation)),
           patch.object(http_dispatch, "claim_generation", measure("claim", http_dispatch.claim_generation)),
@@ -143,7 +140,8 @@ async def load(directory, backend, rows, png, arrivals):
         async with (app.router.lifespan_context(app), AsyncClient(transport=ASGITransport(app=app),
                     base_url="http://offline.test", headers={"Authorization": f"Bearer {KEY}"}) as client):
             start = time.monotonic()
-            await asyncio.gather(*(send(client, start, seq, *arrival) for seq, arrival in enumerate(arrivals)))
+            async with asyncio.timeout(last_arrival + TAIL_SECONDS):
+                await asyncio.gather(*(send(client, start, seq, *arrival) for seq, arrival in enumerate(arrivals)))
     if ledger:
         pending = Counter()
         for attempt in pending_generations(ledger):
@@ -154,8 +152,12 @@ async def load(directory, backend, rows, png, arrivals):
     else:
         pending = Counter("submission_uncertain" if row[LEASE_FIELD]["possibly_submitted"] else "unsubmitted"
                           for row in http_accounts._read_all() if LEASE_FIELD in row)
-    return {"backend": backend, "requests": sum(route != "readyz" for _, route, _ in arrivals),
-            "storage_outcomes": dict(claims), "counts": dict(counts), "pending_by_evidence": dict(pending),
+    expected = {"requests": sum(n > 0 for _, _, n in arrivals), "images": sum(n for _, _, n in arrivals),
+                "readiness": sum(n == 0 for _, _, n in arrivals)}
+    return {"backend": backend, "requests": expected["requests"], "expected": expected,
+            "claim_sample_met": len(timings["claim_ms"]) >= 1000, "last_arrival_s": last_arrival,
+            "tail_seconds": TAIL_SECONDS, "storage_outcomes": storage, "counts": counts,
+            "pending_by_evidence": pending, "retries": retries,
             **{metric: percentiles(samples) for metric, samples in timings.items()}}
 
 
@@ -178,7 +180,7 @@ if __name__ == "__main__":
                        "CGIMG_TASK_TIMEOUT": "570", "CGIMG_IMAGE_EVENT_LOG_DIR": str(root / "events")}
         with patch.dict(os.environ, environment):
             os.environ.pop(STATE_ENV, None)
-            rows = seed_accounts(http_managed.timestamp(time.time() + 3600))
+            rows = seed_accounts(http_managed.timestamp(time.time() + 86400))
         for multiplier in ((1, 2) if args.scale == "both" else (int(args.scale),)):
             label = f"{args.profile}_{multiplier}x"
             arrivals = schedule(args.groups, args.period_ms, multiplier, args.profile)
@@ -187,12 +189,9 @@ if __name__ == "__main__":
                 with patch.dict(os.environ, {**environment, "CGIMG_HTTP_ACCOUNT_DIR": str(directory / "json"),
                                              "CGIMG_IMAGE_EVENT_LOG_DIR": str(directory / "events")}):
                     os.environ.pop(STATE_ENV, None)
-                    async def bounded():
-                        async with asyncio.timeout(110):
-                            return await load(directory, backend, rows, encoded.getvalue(), arrivals)
-                    results.append({"profile": label, "last_arrival_s": max(row[0] for row in arrivals),
-                                    **asyncio.run(bounded())})
-                    print(f"{label} {backend} completed", file=sys.stderr)
+                    result = asyncio.run(load(directory, backend, rows, encoded.getvalue(), arrivals))
+                    results.append({"profile": label, "groups": args.groups, **result})
+                    print(json.dumps(results[-1]), file=sys.stderr, flush=True)
     print(json.dumps({"fixture": "synthetic", "accounts": ACCOUNTS, "worker_ms": WORK_MS,
                       "source_revision": os.getenv("CGIMG_SOURCE_REVISION"),
                       "sqlite_version": sqlite_version, "sqlite_source_id": source_id,

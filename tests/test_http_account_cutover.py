@@ -4,6 +4,7 @@ import fcntl
 from hashlib import sha256
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 
@@ -89,30 +90,54 @@ def test_cutover_checks_source_path_both_digests_revision_and_instance(cutover, 
     assert _run(gate, candidate, checks) == (1, {"blockers": ["frozen_json_permit_mismatch"]})
 
 
-def test_interrupted_publication_blocks_both_backends(cutover, monkeypatch):
+@pytest.mark.parametrize("phase", ("before_replace", "before_directory_sync", "before_marker_removal"))
+def test_interrupted_publication_blocks_both_backends(cutover, monkeypatch, phase):
     gate, candidate, checks = cutover
     digest_reader = http_account_cutover.frozen_state_sha256
-    sync = os.fsync
+    sync, unlink = os.fsync, Path.unlink
+    synced_new_permit = False
 
     def verify_inside_lock(ledger):
         with gate.lock_path.open("rb") as rival, pytest.raises(BlockingIOError):
             fcntl.flock(rival, fcntl.LOCK_SH | fcntl.LOCK_NB)
         return digest_reader(ledger)
 
-    def interrupt_after_replace(fd):
-        if json.loads(gate.path.read_bytes()).get("mode") == "running":
-            raise OSError("synthetic directory sync failure")
-        sync(fd)
+    def interrupt(*_args):
+        raise OSError("synthetic permit interruption")
 
-    monkeypatch.setattr(http_account_cutover, "frozen_state_sha256", verify_inside_lock)
-    monkeypatch.setattr(os, "fsync", interrupt_after_replace)
-    with pytest.raises(OSError, match="synthetic directory sync failure"):
-        http_account_cutover.authorize_cutover(gate.ledger, candidate.path.parent, candidate.identity,
-                                              gate.path, **checks)
+    def sync_directory(fd):
+        nonlocal synced_new_permit
+        replaced = json.loads(gate.path.read_bytes())["mode"] == "running"
+        if replaced and phase == "before_directory_sync":
+            interrupt()
+        sync(fd)
+        if replaced:
+            synced_new_permit = True
+
+    def remove_marker(path, *args, **kwargs):
+        if path == gate.pending_path:
+            assert synced_new_permit
+            interrupt()
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(http_account_cutover, "frozen_state_sha256", verify_inside_lock)
+        fault.setattr(os, "fsync", sync_directory)
+        if phase == "before_replace":
+            fault.setattr(os, "replace", interrupt)
+        elif phase == "before_marker_removal":
+            fault.setattr(Path, "unlink", remove_marker)
+        with pytest.raises(OSError, match="synthetic permit interruption"):
+            http_account_cutover.authorize_cutover(gate.ledger, candidate.path.parent, candidate.identity,
+                                                  gate.path, **checks)
     assert gate.pending_path.exists()
+    assert json.loads(gate.path.read_bytes())["mode"] == ("frozen" if phase == "before_replace" else "running")
+    gate = ReleaseGate(gate.path, gate.ledger)
+    candidate = SqliteLedger.open_guarded(candidate.path.parent, candidate.identity, gate.path)
     assert gate.snapshot()["mode"] == candidate._write_gate.snapshot()["mode"] == "frozen"
     with pytest.raises(StoreUnavailable):
         http_accounts._save_all([])
     with pytest.raises(LedgerUnavailable, match="frozen"):
         candidate.insert_account({ID_FIELD: "blocked"})
-    assert candidate.get_account("blocked") is None
+    assert sha256(gate.ledger.read_bytes()).hexdigest() == checks["expected_sha256"]
+    assert frozen_state_sha256(candidate) == checks["expected_state_sha256"]
