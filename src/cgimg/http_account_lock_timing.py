@@ -28,7 +28,9 @@ LOCK_OPERATIONS = (
     "record_managed_issue", "bind_legacy_account", "read_legacy_account", "save_legacy_account",
 )
 _OPERATIONS = (*LOCK_OPERATIONS, "account_file", "select_pool", "ready_pool", "json_save",
-               "reserve_initial", "reserve_continuation", "legacy_worker", "managed_worker", "maintenance_worker")
+               "reserve_initial", "reserve_continuation", "legacy_worker", "managed_worker", "maintenance_worker",
+               "sqlite_claim_generation", "sqlite_generation_status", "sqlite_submit_intent", "sqlite_confirm_debit",
+               "sqlite_confirm_rejection", "sqlite_finish_generation", "sqlite_ledger")
 _PHASES = (
     "lock_wait", "lock_hold", "mutex_wait", "total",
     "spawn", "exit_wait", "cleanup_wait", "deferred_exit_wait", "settlement",

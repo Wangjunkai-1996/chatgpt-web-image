@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from cgimg import http_accounts as store, http_managed as managed
+from cgimg.http_sqlite_ledger import LedgerUnavailable
 
 MAX_BODY = 64 * 1024
 
@@ -94,7 +95,7 @@ async def _read_command(request):
     return managed.validate_command(body)
 
 
-def mount(app, settings, public_key, cancel, *, admit=None):
+def mount(app, settings, public_key, cancel, *, admit=None, query=None, receive=None):
     if len(settings.key) < 24 or secrets.compare_digest(settings.key.encode(), public_key.encode()):
         raise RuntimeError("Management key must be independent and at least 24 characters")
     auth = ("Bearer " + settings.key).encode()
@@ -114,6 +115,7 @@ def mount(app, settings, public_key, cancel, *, admit=None):
     async def put_account(request: Request):
         try:
             authenticate(request)
+            receive_command = managed.receive if receive is None else receive
             source = request.path_params["source_instance"]
             authorize_source(source)
             account = _integer(request.path_params["account_id"], minimum=1)
@@ -123,17 +125,18 @@ def mount(app, settings, public_key, cancel, *, admit=None):
             if command["expected_target_instance"] != settings.target:
                 raise managed.ProtocolError(409, "target_instance_mismatch")
             key = await run_in_threadpool(settings.digest_key)
-            status, row = await run_in_threadpool(managed.receive, source, account, command, key, cancel)
+            status, row = await run_in_threadpool(receive_command, source, account, command, key, cancel)
             return _response({"target_instance": settings.target, "row": row}, status)
         except managed.ProtocolError as exc:
             return _response({"code": exc.code}, exc.status)
-        except (OSError, store.StoreUnavailable):
+        except (OSError, store.StoreUnavailable, LedgerUnavailable):
             return _response({"code": "account_store_unavailable"}, 503)
 
     @app.get("/internal/accounts")
     async def get_accounts(request: Request):
         try:
             authenticate(request)
+            read_accounts = managed.query if query is None else query
             pairs = request.query_params.multi_items()
             params = dict(pairs)
             if len(pairs) != len(params):
@@ -142,15 +145,15 @@ def mount(app, settings, public_key, cancel, *, admit=None):
             authorize_source(source)
             if params.keys() == {"source_instance", "account_id"}:
                 point = _integer(params["account_id"], minimum=1)
-                result = await run_in_threadpool(managed.query, source, point)
+                result = await run_in_threadpool(read_accounts, source, point)
             elif params.keys() == {"source_instance", "after_account_id", "limit"}:
                 after = _integer(params["after_account_id"])
                 limit = _integer(params["limit"], minimum=1, maximum=100)
-                result = await run_in_threadpool(managed.query, source, None, after, limit)
+                result = await run_in_threadpool(read_accounts, source, None, after, limit)
             else:
                 raise managed.ProtocolError(400, "invalid_parameters")
             return _response({"target_instance": settings.target, **result})
         except managed.ProtocolError as exc:
             return _response({"code": exc.code}, exc.status)
-        except (OSError, store.StoreUnavailable):
+        except (OSError, store.StoreUnavailable, LedgerUnavailable):
             return _response({"code": "account_store_unavailable"}, 503)

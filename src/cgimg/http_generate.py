@@ -13,8 +13,10 @@ from cgimg.engine.upstream_model import use_upstream_model
 from cgimg.http_accounts import StoreUnavailable
 from cgimg.http_image_output import InvalidImageOutput, checked_image
 from cgimg.http_image_models import IMPLEMENTED_WEB_MODELS
-from cgimg.http_image_trace import no_image_reason, observe_conversation
+from cgimg.http_image_trace import ImageResultError, no_image_reason, observe_conversation
 from cgimg.http_leases import LeaseBusy
+from cgimg.http_sqlite_ledger import LedgerUnavailable
+from cgimg.http_sqlite_worker import SqliteTransportWork
 from cgimg.http_web_gif import use_gif_results
 from cgimg.http_web_edit import use_edit_uploads
 from cgimg.http_upscale_slots import inference_slot
@@ -68,6 +70,7 @@ def _web_prompt(payload):
 
 
 def _generate_images(payload, work, trace):
+    sqlite = isinstance(work, SqliteTransportWork)
     size = resolve_size(payload.size)
     target_size = payload.target_size
     upscale = payload.allow_ai_upscale
@@ -110,6 +113,7 @@ def _generate_images(payload, work, trace):
         if work is not None:
             from cgimg import http_managed
             from cgimg.http_upstream import outputs
+            generated = work.generated if sqlite else lambda: http_managed.generated(work)
             # The vendor request carries only the transport format (b64_json).
             work.image_format = payload.output_format
             stream = outputs(work, request)
@@ -124,13 +128,15 @@ def _generate_images(payload, work, trace):
             saw_result = True
             streamed_id = getattr(work, "stream_conversation_id", None)
             correlated = bool(streamed_id and streamed_id == getattr(output, "conversation_id", None))
+            if sqlite and not correlated:
+                raise ImageResultError("image_result_missing")
 
             def record_source():
                 if evidence := getattr(work, "upstream_evidence", None):
                     evidence["source_validated"] = True
                     evidence["source_correlated"] = correlated
                 if correlated:
-                    http_managed.generated(work)
+                    generated()
 
             for item in output.data:
                 encoded = item.get("b64_json")
@@ -151,7 +157,7 @@ def _generate_images(payload, work, trace):
                 except LeaseBusy as exc:
                     diag.capture(trace, exc, code="lease_revoked")
                     raise
-                except StoreUnavailable:
+                except (StoreUnavailable, LedgerUnavailable):
                     raise
                 except Exception as exc:
                     # PIL also uses OSError without an errno for malformed data.
@@ -163,7 +169,7 @@ def _generate_images(payload, work, trace):
                 data.append(result_item)
                 if len(data) >= payload.n:
                     if work is not None and not correlated:
-                        http_managed.generated(work)
+                        generated()
                     return data
     except (InvalidImageOutput, super_resolution.SuperResolutionError):
         raise

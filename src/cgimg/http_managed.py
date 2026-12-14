@@ -24,7 +24,7 @@ from cgimg.http_quota_freshness import (
 )
 
 
-def _current_receipt(row, rows, now, aliases_to_reasons):
+def _current_receipt(row, rows, now, aliases_to_reasons, *, held_aliases=None):
     from cgimg.http_capacity import dispatch_block_reason
 
     m = row[M]
@@ -36,7 +36,9 @@ def _current_receipt(row, rows, now, aliases_to_reasons):
     checked = quota_checked_at(m)
     if checked:
         result["quota_checked_at"] = checked
-    reason = dispatch_block_reason(row, now, aliases_to_reasons)
+    held = {held_aliases.get(alias) for alias in _binding_aliases(row)} if held_aliases else set()
+    hold_reason = next((reason for reason in ("maintenance_lease", "generation_lease") if reason in held), None)
+    reason = dispatch_block_reason(row, now, aliases_to_reasons) or hold_reason
     if reason:
         result["dispatch_block_reason"] = reason
     if (reason in {"quota_unknown", "quota_stale"} or needs_quota_recheck(row, now)
@@ -44,6 +46,9 @@ def _current_receipt(row, rows, now, aliases_to_reasons):
         result.update(state="quota_wait", quota_remaining=None)
     due = maintenance_due(row, now)
     if due or result["quota_remaining"] is None:
+        # SQLite keeps unresolved reservations held even after their original expiry.
+        if hold_reason:
+            return result
         aliases = _binding_aliases(row)
         for other in rows:
             if leases._active(other, now) and aliases & _binding_aliases(other):
@@ -74,78 +79,91 @@ def query(source, account=None, after=0, limit=100):
 
 
 def _digest(source, account, command, key):
-    canonical = json.dumps([source, account, command], sort_keys=True, ensure_ascii=False,
-                           separators=(",", ":")).encode()
-    return hmac.new(key, canonical, hashlib.sha256).hexdigest()
+    try:
+        canonical = json.dumps([source, account, command], sort_keys=True, ensure_ascii=False,
+                               separators=(",", ":")).encode()
+        return hmac.new(key, canonical, hashlib.sha256).hexdigest()
+    except (ValueError, UnicodeError):
+        raise ProtocolError(422, "invalid_payload") from None
+
+
+def _is_command_replay(row, command, fingerprint):
+    m = row[M] if row else {}
+    revision, operation = command["managed_revision"], command["operation_id"]
+    current = m.get("accepted_revision", 0)
+    if revision < current:
+        raise ProtocolError(409, "stale_revision")
+    if revision == current:
+        if operation != m["operation_id"] or not hmac.compare_digest(m["digest"], fingerprint):
+            raise ProtocolError(409, "operation_conflict")
+        return True
+    if operation == m.get("operation_id"):
+        raise ProtocolError(409, "operation_conflict")
+    if m.get("terminal_blocked") and command["desired_state"] != "removed":
+        raise ProtocolError(409, "terminal_binding")
+    return False
+
+
+def _apply_command(source, account_id, row, command, fingerprint, now):
+    if row is None:
+        m = dict.fromkeys(RECEIPT_FIELDS)
+        m.update(source_instance=source, account_id=account_id, active_revision=0,
+                 credential_revision=0, terminal_blocked=False)
+        row = {store.ID_FIELD: uuid.uuid4().hex, M: m}
+    m = row[M]
+    revision, operation, state = (command[k] for k in ("managed_revision", "operation_id", "desired_state"))
+    m.update(accepted_revision=revision, operation_id=operation, desired_state=state,
+             permanent=command["permanent"], digest=fingerprint, failures=0, quota_failures=0)
+    m.pop("pending", None)
+    cooldown = rate_limit_check_at(m, now)
+    m["next_check_at"] = cooldown if state == "active" else None
+    cancelled = None
+    if state == "active":
+        m.update(pending=dict(command["credentials"]), validation_requested_at=timestamp(now))
+        if cooldown is None:
+            m["observation"] = None
+        # A newer candidate will never activate through an earlier validation lease.
+        lease = row.get(L, {})
+        if isinstance(lease, dict) and lease.get("purpose") == "validate":
+            row.pop(L)
+            cancelled = (row[store.ID_FIELD], lease.get("id"))
+        m["state"] = "draining" if leases._active(row, now) else "pending_validation"
+    else:
+        revoked = row.pop(L, None)
+        if isinstance(revoked, dict):
+            usage.settle(m, revoked, "lease_revoked")
+            cancelled = (row[store.ID_FIELD], revoked.get("id"))
+        m.update(active_revision=revision, state=state)
+        if state == "removed":
+            _wipe(row)
+            _clear_quota(m)
+            m["terminal_blocked"] |= command["permanent"]
+    return row, cancelled
+
+
+def _candidate_credentials(command):
+    candidate = command["credentials"]
+    return {**candidate, "email": candidate["expected_email"].strip()}
 
 
 def receive(source, account_id, command, key, cancel=lambda *_: None):
     from cgimg.http_capacity import dispatch_lease_reasons
 
-    try:
-        fingerprint = _digest(source, account_id, command, key)
-    except (ValueError, UnicodeError):
-        raise ProtocolError(422, "invalid_payload") from None
-    cancelled = None
+    fingerprint = _digest(source, account_id, command, key)
     with store._locked(operation="receive_managed_account"):
         rows = store._read_all()
         row = next((r for r in rows if M in r and r[M]["source_instance"] == source
                     and r[M]["account_id"] == account_id), None)
-        m = row[M] if row else {}
-        revision, operation, state = (command[k] for k in ("managed_revision", "operation_id", "desired_state"))
-        current = m.get("accepted_revision", 0)
-        if revision < current:
-            raise ProtocolError(409, "stale_revision")
-        if revision == current:
-            if operation != m["operation_id"] or not hmac.compare_digest(m["digest"], fingerprint):
-                raise ProtocolError(409, "operation_conflict")
+        if _is_command_replay(row, command, fingerprint):
             now = time.time()
             return 200, _current_receipt(row, rows, now, dispatch_lease_reasons(rows, now))
-        if operation == m.get("operation_id"):
-            raise ProtocolError(409, "operation_conflict")
-        if m.get("terminal_blocked") and state != "removed":
-            raise ProtocolError(409, "terminal_binding")
-        if state == "active":
-            candidate = command["credentials"]
-            aliases = {**candidate, "email": candidate["expected_email"].strip()}
-            if _duplicates(rows, row, aliases):
-                raise ProtocolError(409, "binding_conflict")
+        if command["desired_state"] == "active" and _duplicates(rows, row, _candidate_credentials(command)):
+            raise ProtocolError(409, "binding_conflict")
+        updated, cancelled = _apply_command(source, account_id, row, command, fingerprint, time.time())
         if row is None:
-            m = dict.fromkeys(RECEIPT_FIELDS)
-            m.update(source_instance=source, account_id=account_id, accepted_revision=0,
-                     operation_id=str(uuid.uuid4()), desired_state="removed", permanent=False,
-                     active_revision=0, credential_revision=0, terminal_blocked=False,
-                     state="removed", failures=0, digest="0" * 64)
-            row = {store.ID_FIELD: uuid.uuid4().hex, M: m}
-            rows.append(row)
-        m.update(accepted_revision=revision, operation_id=operation, desired_state=state,
-                 permanent=command["permanent"], digest=fingerprint, failures=0, quota_failures=0)
-        m.pop("pending", None)
-        now = time.time()
-        cooldown = rate_limit_check_at(m, now)
-        m["next_check_at"] = cooldown if state == "active" else None
-        if state == "active":
-            m.update(pending=dict(candidate), validation_requested_at=timestamp(now))
-            if cooldown is None:
-                m["observation"] = None
-            # A newer candidate will never activate through an earlier validation lease.
-            lease = row.get(L, {})
-            if isinstance(lease, dict) and lease.get("purpose") == "validate":
-                row.pop(L)
-                cancelled = (row[store.ID_FIELD], lease.get("id"))
-            m["state"] = "draining" if leases._active(row, now) else "pending_validation"
-        else:
-            revoked = row.pop(L, None)
-            if isinstance(revoked, dict):
-                usage.settle(m, revoked, "lease_revoked")
-                cancelled = (row[store.ID_FIELD], revoked.get("id"))
-            m.update(active_revision=revision, state=state)
-            if state == "removed":
-                _wipe(row)
-                _clear_quota(m)
-                m["terminal_blocked"] |= command["permanent"]
+            rows.append(updated)
         store._save_all(rows)
-        result = receipt(m)
+        result = receipt(updated[M])
     if cancelled:
         cancel(*cancelled)
     return 202, result

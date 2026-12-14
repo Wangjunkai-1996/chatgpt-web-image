@@ -1,0 +1,219 @@
+"""Run the real generation worker with a local upstream transport substitute."""
+import base64
+import json
+import os
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from cgimg import http_managed_usage
+from cgimg import http_dispatch
+from cgimg.http_accounts import ID_FIELD, _path
+from cgimg.http_api import create_app
+from cgimg.http_managed_schema import M
+from cgimg.http_sqlite_generation import GenerationAttempt, block_generation_submission, generation_status, pending_generations
+from cgimg.http_sqlite_ledger import SqliteLedger
+from tests.test_http_api import HEADERS, KEY, post
+from tests.test_http_image_output import image_bytes
+from tests.test_http_sqlite_rollback import _publish_fixture_permit
+from tests.test_http_sqlite_usage import scenario  # noqa: F401
+
+
+LOCAL_UPSTREAM = """
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import cgimg._vendor_path
+from cgimg.http_generate import checked_image
+from cgimg import http_generate
+from cgimg.super_resolution import SuperResolutionError
+from curl_cffi.requests import Session
+from services.openai_backend_api import OpenAIBackendAPI
+from services.protocol import conversation
+
+mode = os.environ['CGIMG_TEST_UPSTREAM']
+
+def local_request(self, method, url, **kwargs):
+    if url == 'https://auth.openai.com/oauth/token':
+        assert method == 'POST' and kwargs['data']['refresh_token'] == 'synthetic-refresh'
+        with Path(os.environ['CGIMG_TEST_REFRESHES']).open('a') as refreshes:
+            refreshes.write('refresh\\n')
+        if mode.endswith('timeout'):
+            raise TimeoutError('local OAuth timeout')
+        return SimpleNamespace(status_code=200, headers={}, text=json.dumps(
+            {'access_token': 'synthetic-renewed', 'refresh_token': 'synthetic-renewed-refresh'}))
+    if method == 'GET' and mode.startswith('refresh-'):
+        assert kwargs['headers']['Authorization'] == 'Bearer synthetic-renewed'
+        assert kwargs['allow_redirects'] is False
+        if url == 'https://chatgpt.com/backend-api/me':
+            identity = 'different-user' if mode.endswith('mismatch') else 'synthetic-id'
+            body = {'id': identity, 'email': 'synthetic@example.test'}
+        else:
+            assert 'ordinary' not in mode
+            assert url.startswith('https://chatgpt.com/backend-api/accounts/check/')
+            body = {'accounts': {'default': {'account': {'account_id': 'personal', 'plan_type': 'free'}}}}
+        return SimpleNamespace(status_code=200, json=lambda: body)
+    assert method == 'POST' and url == 'https://chatgpt.com/backend-api/f/conversation'
+    with Path(os.environ['CGIMG_TEST_SENDS']).open('a') as sends:
+        sends.write('send\\n')
+    if mode == 'crash':
+        os._exit(17)
+    if mode == 'rejected':
+        return SimpleNamespace(status_code=429, headers={}, close=lambda: None,
+                               text=json.dumps({'error': {'code': 'quota_exhausted'}}))
+    return SimpleNamespace(status_code=200, headers={})
+
+def fail_after_validation(*args, **kwargs):
+    checked_image(*args, **kwargs)
+    raise SuperResolutionError('local fixture conversion failure')
+
+def local_outputs(backend, request):
+    assert backend.account['access_token'] in ('synthetic-access', 'synthetic-replacement', 'synthetic-renewed')
+    assert backend.find_conversation_by_prompt('fixture', 0) == ''
+    backend.session.request('POST', 'https://chatgpt.com/backend-api/f/conversation')
+    list(conversation.conversation_events(backend, request))
+    yield SimpleNamespace(kind='result', text=None, conversation_id='fixture', data=[
+        {'b64_json': os.environ['CGIMG_TEST_IMAGE']},
+    ])
+
+def local_events(backend, request):
+    yield {'raw': {'conversation_id': 'other' if mode == 'unbound' else 'fixture'}}
+
+if mode == 'local-failure':
+    http_generate.checked_image = fail_after_validation
+
+if mode in ('zero', 'replacement'):
+    OpenAIBackendAPI._get_me = lambda self: {'id': 'synthetic-id', 'email': 'synthetic@example.test'}
+    OpenAIBackendAPI._get_default_account = lambda self: {'account_id': 'personal', 'plan_type': 'free'}
+    OpenAIBackendAPI._get_conversation_init = lambda self: {
+        'limits_progress': [{'feature_name': 'image_gen', 'remaining': 0, 'total': 5}]
+    }
+
+Session.request = local_request
+conversation.stream_image_outputs = local_outputs
+conversation.conversation_events = local_events
+"""
+
+
+@pytest.mark.parametrize(("mode", "outcome", "sends", "delivery", "status"), [
+    ("delivered", "used", 1, True, 200),
+    ("local-failure", "used", 1, False, 503),
+    ("rejected", "rejected", 1, False, 502),
+    ("zero", "not_sent", 0, False, 502),
+    ("blocked-write", "not_sent", 0, False, 503),
+    ("crash", None, 1, None, 502),
+    ("unbound", None, 1, None, 502),
+    ("revoked", "used", 1, False, 502),
+    ("replacement", "not_sent", 1, False, 200),
+    ("refresh-success", "used", 1, True, 200),
+    ("refresh-timeout", None, 0, None, 502),
+    ("refresh-mismatch", None, 0, None, 502),
+    ("refresh-ordinary-success", "used", 1, True, 200),
+    ("refresh-ordinary-mismatch", None, 0, None, 502),
+])
+def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monkeypatch,
+                                                       mode, outcome, sends, delivery, status):
+    isolated, row, _ = scenario
+    if "ordinary" in mode:
+        row = {ID_FIELD: row[ID_FIELD], "user_id": row[M]["web_user_id"], "email": row[M]["email"],
+               "refresh_token": row["refresh_token"], "last_quota": 4, "refresh_error_at": 100}
+    if mode.startswith("refresh-"):
+        claims = base64.urlsafe_b64encode(json.dumps({"exp": int(time.time()) + 600}).encode()).decode().rstrip("=")
+        row["access_token"] = f"fixture.{claims}.sig"
+    original_token = row["access_token"]
+    if mode in ("zero", "replacement"):
+        row[M]["quota_remaining"] = 1
+    isolated.insert_account(row)
+    if mode == "replacement":
+        isolated.insert_account({ID_FIELD: "second", "access_token": "synthetic-replacement"})
+    if mode == "blocked-write":
+        with isolated._transaction(write=True) as db:
+            db.execute("""
+                CREATE TRIGGER fail_submit BEFORE UPDATE OF submit_intent_at ON generation_attempts
+                BEGIN SELECT RAISE(ABORT, 'local fixture write failure'); END
+            """)
+    permit = tmp_path / "release" / "state.json"
+    permit.parent.mkdir(mode=0o700)
+    ledger = SqliteLedger.open_guarded(isolated.path.parent, isolated.identity, permit)
+    gate = ledger._write_gate
+    gate.lock_path.touch(mode=0o600)
+    gate.instance_path.touch(mode=0o600)
+    _publish_fixture_permit(gate, "running", "fixture-guarded")
+
+    (tmp_path / "sitecustomize.py").write_text(LOCAL_UPSTREAM)
+    parent_pythonpath = os.environ.get("PYTHONPATH")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, [str(tmp_path), parent_pythonpath])))
+    monkeypatch.setenv("CGIMG_TEST_UPSTREAM", mode)
+    monkeypatch.setenv("CGIMG_HTTP_ACCOUNT_BACKEND", "json")
+    send_log = tmp_path / "sends"
+    refresh_log = tmp_path / "refreshes"
+    monkeypatch.setenv("CGIMG_TEST_SENDS", str(send_log))
+    monkeypatch.setenv("CGIMG_TEST_REFRESHES", str(refresh_log))
+    image = base64.b64encode(image_bytes()).decode("ascii")
+    monkeypatch.setenv("CGIMG_TEST_IMAGE", image)
+    json_before = _path().read_bytes()
+    if mode == "revoked":
+        settle = http_dispatch.finish_generation
+
+        def revoke_at_settlement(ledger, attempt, *args, **kwargs):
+            if kwargs.get("delivered"):
+                assert block_generation_submission(ledger, attempt)
+            return settle(ledger, attempt, *args, **kwargs)
+
+        monkeypatch.setattr(http_dispatch, "finish_generation", revoke_at_settlement)
+
+    with TestClient(create_app(KEY, sqlite_writer=ledger)) as client:
+        ready = client.get("/readyz", headers=HEADERS)
+        assert ready.status_code == 200 and ready.json()["accounts"] == (2 if mode == "replacement" else 1)
+        response = post(client)
+    if delivery or mode == "replacement":
+        assert response.json()["data"][0]["b64_json"] == image
+    assert response.status_code == status, response.text
+    if mode in ("rejected", "zero"):
+        assert response.json()["error"]["code"] == "image_upstream_quota_exhausted"
+    if mode == "blocked-write":
+        assert response.json()["error"]["code"] == "account_store_unavailable"
+    assert (send_log.read_text().splitlines() if send_log.exists() else []) == ["send"] * sends
+    assert (refresh_log.read_text().splitlines() if refresh_log.exists() else []) == (
+        ["refresh"] if mode.startswith("refresh-") else [])
+    assert _path().read_bytes() == json_before
+
+    with ledger._transaction() as db:
+        keys = db.execute("SELECT id, account_id, lease_id FROM generation_attempts ORDER BY claimed_at").fetchall()
+    if mode == "replacement":
+        first, second = map(lambda key: GenerationAttempt(*key), keys)
+        denied = generation_status(ledger, first)
+        delivered = generation_status(ledger, second)
+        assert denied.submit_intent_at is None and denied.outcome == "not_sent"
+        assert second.account_id == "second" and delivered.outcome == "used" and delivered.delivered
+        assert not pending_generations(ledger)
+        return
+    key, = keys
+    attempt = GenerationAttempt(*key)
+    recorded = generation_status(ledger, attempt)
+    assert (recorded.submit_intent_at is not None) == bool(sends)
+    assert recorded.outcome == outcome
+    assert recorded.delivered is delivery
+    assert pending_generations(ledger) == ([attempt] if outcome is None else [])
+    stored = ledger.get_account(row[ID_FIELD])
+    refreshed = mode.startswith("refresh-") and mode.endswith("-success")
+    assert stored["access_token"] == ("synthetic-renewed" if refreshed else original_token)
+    assert recorded.refresh_pending == (mode.startswith("refresh-") and not refreshed)
+    assert (recorded.confirmed_debit_at is not None) == (outcome == "used")
+    if "ordinary" in mode:
+        expected = {**row, "access_token": "synthetic-renewed", "refresh_token": "synthetic-renewed-refresh",
+                    "saved_at": stored["saved_at"], "refresh_error_at": None} if refreshed else row
+        assert stored == expected
+        return
+    account = stored[M]
+    assert account["quota_remaining"] == (2 if outcome == "used" else 0 if mode in ("rejected", "zero") else 3)
+    assert account["successful_images_total"] == (71 if delivery else 70)
+    if mode == "local-failure":
+        assert recorded.failure_code == "upscale_failed"
+        event, = http_managed_usage.receipt(account)["recent_usage"]
+        assert event["charge"] == "used"
+    if mode == "revoked":
+        assert recorded.failure_code == "lease_revoked"

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -17,6 +18,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+from cgimg.http_account_backend import BACKEND_ENV, SQLITE_WORKER
 from cgimg.http_account_lock_timing import defer_pool_timings, measure_dispatch_mutex, measure_pool_timing
 from cgimg.http_accounts import PoolLockBusy, account_aliases, cooldown_account, load_dispatch_pool
 from cgimg.http_capacity import (AuthenticationUnavailable, CapacityError, NoAccountsConfigured,
@@ -24,8 +26,13 @@ from cgimg.http_capacity import (AuthenticationUnavailable, CapacityError, NoAcc
                                  candidate_exclusion, log_admission, positive_quota_hint)
 from cgimg.http_capacity_evidence import safe_capacity
 from cgimg.http_image_trace import ImageResultError, RESULT_ERROR_CODES, WORKER_DEADLINE_ENV, request_id
+from cgimg.http_image_evidence import LOCAL_CODES
 from cgimg.http_leases import LeaseBusy, busy_aliases, claim_account, release_account
 from cgimg.http_release import worker_options
+from cgimg.http_sqlite_candidates import select_generation_candidates
+from cgimg.http_sqlite_generation import claim_generation, finish_generation, generation_status
+from cgimg.http_sqlite_ledger import LedgerBusy, LedgerUnavailable
+from cgimg.http_sqlite_worker import SQLITE_WORKER_ERRORS
 from cgimg.http_worker_cleanup import (
     Child, PendingExit, cancel_managed, drain_pending, legacy_worker, process_lock as _process_lock,
     processes as _processes, record_settlement_failure, stop_child, unregister,
@@ -58,6 +65,8 @@ def _reservation_stop_reason(exc):
         return "request_deadline"
     if isinstance(exc, NoAccountsConfigured):
         return "no_accounts_configured"
+    if isinstance(exc, LedgerUnavailable):
+        return "account_store_unavailable"
     if isinstance(exc, CapacityError):
         reason = exc.snapshot.get("reason")
         if reason in ("worker_limit", "no_eligible_accounts", "pool_lock_busy"):
@@ -108,12 +117,14 @@ def remaining_time(payload):
     return remaining
 
 
-def run_managed(work, payload=None, timeout=240):
+def run_managed(work, payload=None, timeout=240, *, sqlite=None):
     pending = None
     try:
         with diag.channel(work) as channel_args, diag.measure(work, "worker"):
             try:
-                return _run_managed(work, payload, timeout, channel_args)
+                if sqlite is None:
+                    return _run_managed(work, payload, timeout, channel_args)
+                return _run_managed(work, payload, timeout, channel_args, sqlite=sqlite)
             except PendingExit as exc:
                 # Save ownership before either diagnostic context can fail on exit.
                 pending = exc
@@ -147,15 +158,94 @@ def _finish_managed(work, failure, exit_code):
             http_managed.release(work)
 
 
-def _run_managed(work, payload, timeout, channel_args):
+def _finish_sqlite(ledger, attempt, work, failure, exit_code):
+    work.image_outcome = failure or "success"
+    work.image_lease = "retained"
+    status = generation_status(ledger, attempt)
+    if status is None or status.outcome is not None:
+        raise LedgerUnavailable("SQLite attempt disappeared or settled before worker exit")
+    if status.refresh_pending:
+        if failure is None:
+            raise LedgerUnavailable("SQLite image worker completed with an unresolved credential refresh")
+        return
+    if status.evidence_conflicted:
+        if failure is None:
+            raise LedgerUnavailable("SQLite image debit evidence conflicted")
+        return
+    if status.submit_intent_at is None:
+        if failure is None:
+            raise LedgerUnavailable("SQLite worker returned an image without submission intent")
+        outcome = "not_sent"
+    elif status.confirmed_rejection_at is not None and failure is not None:
+        outcome = "rejected"
+    elif failure is None or (status.confirmed_debit_at is not None and failure in LOCAL_CODES):
+        outcome = "used"
+    else:
+        return
+    delivered = failure is None and not status.submission_blocked
+    failure_code = failure if outcome == "used" and not delivered else None
+    if outcome == "used" and not delivered and failure_code is None:
+        failure_code = "lease_revoked"
+    with measure_pool_timing("managed_worker", phase="settlement"):
+        if not finish_generation(ledger, attempt, outcome, worker_exited=True,
+                                 delivered=delivered, failure_code=failure_code):
+            # A revoke may commit between the status read and the terminal CAS.
+            # Retry only as undelivered when a fresh snapshot confirms the revoke.
+            current = generation_status(ledger, attempt) if delivered else None
+            if (current is None or not current.submission_blocked or current.confirmed_debit_at is None
+                    or not finish_generation(ledger, attempt, "used", worker_exited=True,
+                                             delivered=False, failure_code="lease_revoked")):
+                raise LedgerUnavailable("SQLite generation settlement was rejected")
+            delivered = False
+    work.image_lease = "released"
+    if failure is None and not delivered:
+        work.image_outcome = "lease_revoked"
+        raise RuntimeError("SQLite generation was revoked")
+    if outcome == "rejected":
+        raise PreSubmissionRejection("quota_exhausted")
+    if outcome == "not_sent" and failure in _QUOTA_REJECTIONS:
+        raise PreSubmissionRejection(failure)
+
+
+def run_sqlite_generation(ledger, attempt, payload):
+    trace = SimpleNamespace(purpose="generate", attempt_id=attempt.attempt_id,
+                            account_id=attempt.account_id, lease_id=attempt.lease_id,
+                            sub2api_request_id=payload._sub2api_request_id,
+                            image_route="edit" if getattr(payload, "reference_images", ()) else "generate",
+                            image_format=payload.output_format,
+                            image_upscale=("explicit" if payload.explicit_upscale else
+                                           "auto" if payload.allow_ai_upscale else "disabled"))
+    # The request already has a deadline. Check again inside the spawn boundary
+    # so expiry here still flows through confirmed no-start settlement.
+    return run_managed(trace, payload, sqlite=(ledger, attempt))
+
+
+def _run_managed(work, payload, timeout, channel_args, *, sqlite=None):
     args = [sys.executable, "-m", "cgimg.http_worker", work.account_id, work.lease_id]
+    finish = partial(_finish_managed, work)
+    if sqlite is not None:
+        ledger, attempt = sqlite
+        identity = ledger.identity
+        args[3:] = ["--sqlite-generation", str(ledger.path.parent), identity.ledger_id, identity.batch_id,
+                    str(identity.version), str(ledger._write_gate.path), *attempt._key()]
+        finish = partial(_finish_sqlite, ledger, attempt, work)
+
+    def can_finish():
+        if sqlite is None:
+            return http_managed.can_finish(work)
+        status = generation_status(ledger, attempt)
+        return status is not None and status.outcome is None and not status.submission_blocked
+
     operation = "managed_worker" if work.purpose == "generate" else "maintenance_worker"
     deadline = None
     if work.purpose != "generate":
         args.append("--maintenance")
     else:
         deadline = getattr(payload, "_deadline", None) or time.monotonic() + timeout
-    channel_args = worker_options(channel_args, **({WORKER_DEADLINE_ENV: str(deadline)} if deadline else {}))
+    worker_env = {WORKER_DEADLINE_ENV: str(deadline)} if deadline else {}
+    if sqlite is not None:
+        worker_env[BACKEND_ENV] = SQLITE_WORKER
+    channel_args = worker_options(channel_args, **worker_env)
     failure = "worker_start_failed"
     exit_code = None
     key = work.account_id, work.lease_id
@@ -174,7 +264,7 @@ def _run_managed(work, payload, timeout, channel_args):
                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **channel_args)
             child = _processes[key] = Child(process, timing_operation=operation)
         failure = "worker_failed"
-        allowed = http_managed.can_finish(work)
+        allowed = can_finish()
         try:
             with _process_lock:
                 remaining = timeout if deadline is None else deadline - time.monotonic()
@@ -207,6 +297,10 @@ def _run_managed(work, payload, timeout, channel_args):
                 raise SuperResolutionError("Local AI upscaling failed")
             elif exit_code == 1 and stdout.strip() in _QUOTA_REJECTIONS:
                 failure = stdout.strip()
+            elif sqlite is not None and exit_code == 1 and (error := SQLITE_WORKER_ERRORS.get(stdout.strip())):
+                if error is RequestDeadlineExceeded:
+                    failure = "worker_timeout"
+                raise error("SQLite worker could not proceed")
             elif exit_code == 1:
                 result_error = diag.result_error(work)
                 if isinstance(result_error, ImageResultError) and result_error.reason == "result_poll_timeout":
@@ -214,7 +308,7 @@ def _run_managed(work, payload, timeout, channel_args):
             raise RuntimeError("Managed worker failed")
         if work.purpose != "generate":
             return None
-        if not http_managed.can_finish(work):
+        if not can_finish():
             failure = "lease_revoked"
             raise RuntimeError("Managed worker lease was revoked")
         failure = "worker_protocol_error"
@@ -238,13 +332,13 @@ def _run_managed(work, payload, timeout, channel_args):
                 with measure_pool_timing(operation, phase="cleanup_wait"):
                     if not stop_child(process, force=failure == "worker_timeout"):
                         work.image_outcome = failure
-                        raise PendingExit(key, child, partial(_finish_managed, work, failure))
+                        raise PendingExit(key, child, partial(finish, failure))
                 exit_code = process.returncode
             with _process_lock:
                 child.exited.set()
                 child.finalizing = True
         try:
-            _finish_managed(work, failure, exit_code)
+            finish(failure, exit_code)
         except PreSubmissionRejection:
             raise
         except Exception:
@@ -354,7 +448,8 @@ class DispatchOutcome:
 
 class Dispatcher:
     def __init__(self, max_concurrency=4, run_image=run_image, load_accounts=None, *,
-                 batch_concurrency=4, admission_wait_secs=0, batch_two_canary_percent=0):
+                 batch_concurrency=4, admission_wait_secs=0, batch_two_canary_percent=0,
+                 sqlite_ledger=None, run_claimed=None):
         if not 1 <= max_concurrency <= 128:
             raise ValueError("CGIMG_MAX_CONCURRENCY must be between 1 and 128")
         if type(batch_concurrency) is not int or not 1 <= batch_concurrency <= 4:
@@ -363,6 +458,9 @@ class Dispatcher:
             raise ValueError("CGIMG_ADMISSION_WAIT_SECS must be between 0 and 120")
         if type(batch_two_canary_percent) is not int or not 0 <= batch_two_canary_percent <= 100:
             raise ValueError("CGIMG_BATCH_TWO_CANARY_PERCENT must be between 0 and 100")
+        if ((sqlite_ledger is None) != (run_claimed is None)
+                or (sqlite_ledger is not None and (sqlite_ledger._write_gate is None or load_accounts is not None))):
+            raise ValueError("SQLite dispatch requires a guarded ledger and a claimed-attempt runner")
         http_upscale_slots.concurrency()
         inference_threads()
         self.max_concurrency = max_concurrency
@@ -375,6 +473,8 @@ class Dispatcher:
         self._active_requests = 0
         self._run = run_image
         self._load = load_accounts
+        self._sqlite_ledger = sqlite_ledger
+        self._run_claimed = run_claimed
         self._lock = threading.Condition()
         self._active = {}
         self._last_used = {}
@@ -464,10 +564,47 @@ class Dispatcher:
         finally:
             timings["pool_lock_wait_ms"] += (time.monotonic() - started) * 1000
 
+    def _read_sqlite_candidates(self, count, rejected_aliases, deadline, operation):
+        with measure_dispatch_mutex(self._lock, operation):
+            active = self._active.copy()
+            last_used = self._last_used.copy()
+        excluded = set()
+        for reservation in active.values():
+            excluded.update(reservation.aliases)
+        statistics = {}
+        candidates = select_generation_candidates(self._sqlite_ledger, count, deadline=deadline,
+                                                  excluded_aliases=excluded, last_used=last_used,
+                                                  rejected_aliases=rejected_aliases, active_account_ids=active,
+                                                  statistics=statistics)
+        return active, candidates, statistics
+
+    def _reserve_sqlite(self, count, active, candidates, statistics):
+        # The SQLite read ran without the condition lock. Validate the local view again.
+        slots = min(count, self.max_concurrency - len(self._active))
+        if slots <= 0:
+            raise CapacityError("All image workers are busy.", reason="worker_limit",
+                                active_workers=len(self._active), max_workers=self.max_concurrency)
+        used = set().union(*(res.aliases for res in self._active.values()))
+        chosen = [Reservation(candidate.account_id, set(candidate.aliases)) for candidate in candidates
+                  if candidate.account_id not in self._active and candidate.aliases.isdisjoint(used)][:slots]
+        if not chosen and active != self._active:
+            return None
+        if not chosen:
+            if statistics.get("configured_rows") == 0:
+                raise NoAccountsConfigured()
+            raise CapacityError("No idle account with available quota hints.", reason="no_eligible_accounts",
+                                active_workers=len(active), max_workers=self.max_concurrency, **statistics)
+        now = time.monotonic()
+        for reservation in chosen:
+            self._active[reservation.identifier] = reservation
+            self._last_used[reservation.identifier] = now
+        return chosen
+
     def _reserve_with_wait(self, count, rejected_aliases, payload, timings, wait_phase, *, continuation):
         operation = "reserve_continuation" if continuation else "reserve_initial"
         deadline = payload._deadline
         capacity_error = None
+        sqlite = self._sqlite_ledger is not None
 
         def check_deadline(storage_deadline=float("inf")):
             # Reacquiring the condition can carry us past more than one limit.
@@ -481,45 +618,86 @@ class Dispatcher:
                 raise RequestDeadlineExceeded("Image request deadline exceeded")
             return min(deadline, storage_deadline) - now
 
-        with measure_pool_timing(operation), measure_dispatch_mutex(self._lock, operation):
+        outer_lock = nullcontext() if sqlite else measure_dispatch_mutex(self._lock, operation)
+        with measure_pool_timing(operation), outer_lock:
             try:
                 while True:
                     check_deadline()
                     started = time.monotonic()
-                    try:
-                        return self._reserve(count, rejected_aliases, timings, check_deadline)
-                    except PoolLockBusy:
-                        observed_at = time.time()
-                        timings.setdefault("pool_lock_first_busy_at", observed_at)
-                        timings["pool_lock_last_busy_at"] = observed_at
-                        self._wait_for_storage(started, timings, check_deadline)
-                    except CapacityError as exc:
-                        if exc is capacity_error:
-                            raise
-                        blocked = _BUSY_ALTERNATIVES & exc.snapshot.get("excluded_rows", {}).keys()
-                        if exc.snapshot["reason"] != "worker_limit" and not blocked:
-                            raise
-                        if continuation:
-                            if not self._active:
-                                raise
-                        else:
-                            if capacity_error is None:
-                                if self._waiting_for_admission >= self.admission_waiters:
-                                    raise
-                                self._waiting_for_admission += 1
-                                deadline = min(deadline, time.monotonic() + self.admission_wait_secs)
-                            capacity_error = exc
-                        remaining = check_deadline()
-                        if blocked and not continuation:
-                            remaining = min(remaining, 1)
-                        started = time.monotonic()
+                    snapshot = None
+                    if sqlite:
                         try:
-                            self._lock.wait(remaining)
-                        finally:
-                            timings[wait_phase] += (time.monotonic() - started) * 1000
+                            snapshot = self._read_sqlite_candidates(count, rejected_aliases, deadline, operation)
+                        except RequestDeadlineExceeded:
+                            check_deadline()
+                            raise
+                        except LedgerBusy:
+                            pass
+                    publish_lock = measure_dispatch_mutex(self._lock, operation) if sqlite else nullcontext()
+                    with publish_lock:
+                        try:
+                            if not sqlite:
+                                return self._reserve(count, rejected_aliases, timings, check_deadline)
+                            check_deadline()
+                            if snapshot is None:
+                                raise PoolLockBusy()
+                            chosen = self._reserve_sqlite(count, *snapshot)
+                            if chosen is not None:
+                                return chosen
+                        except PoolLockBusy:
+                            observed_at = time.time()
+                            timings.setdefault("pool_lock_first_busy_at", observed_at)
+                            timings["pool_lock_last_busy_at"] = observed_at
+                            self._wait_for_storage(started, timings, check_deadline)
+                        except CapacityError as exc:
+                            if exc is capacity_error:
+                                raise
+                            blocked = _BUSY_ALTERNATIVES & exc.snapshot.get("excluded_rows", {}).keys()
+                            if exc.snapshot["reason"] != "worker_limit" and not blocked:
+                                raise
+                            if continuation:
+                                if not self._active:
+                                    raise
+                            else:
+                                if capacity_error is None:
+                                    if self._waiting_for_admission >= self.admission_waiters:
+                                        raise
+                                    self._waiting_for_admission += 1
+                                    deadline = min(deadline, time.monotonic() + self.admission_wait_secs)
+                                capacity_error = exc
+                            remaining = check_deadline()
+                            if blocked and not continuation:
+                                remaining = min(remaining, 1)
+                            started = time.monotonic()
+                            try:
+                                self._lock.wait(remaining)
+                            finally:
+                                timings[wait_phase] += (time.monotonic() - started) * 1000
             finally:
                 if capacity_error is not None:
-                    self._waiting_for_admission -= 1
+                    with self._lock:
+                        self._waiting_for_admission -= 1
+
+    def _execute_sqlite(self, reservation, payload):
+        ledger = self._sqlite_ledger
+        expires_at = time.time() + remaining_time(payload)
+        attempt = claim_generation(ledger, reservation.identifier, expires_at,
+                                   expected_aliases=reservation.aliases, monotonic_deadline=payload._deadline)
+        if attempt is None:
+            remaining_time(payload)
+            raise PreSubmissionRejection("lease_conflict")
+        try:
+            remaining_time(payload)
+        except RequestDeadlineExceeded:
+            try:
+                settled = finish_generation(ledger, attempt, "not_sent", worker_exited=True)
+            except LedgerUnavailable:
+                settled = False
+            if not settled:
+                record_settlement_failure()
+            raise
+        # The runner owns launch, confirmed exit, and settlement from this point.
+        return self._run_claimed(attempt, payload)
 
     def _execute(self, reservation, payload):
         with self._lock:
@@ -528,6 +706,8 @@ class Dispatcher:
         deferred = False
         try:
             remaining_time(payload)
+            if self._sqlite_ledger is not None:
+                return self._execute_sqlite(reservation, payload)
             return self._run(reservation.identifier, payload)
         except PendingExit as pending:
             deferred = True
@@ -623,6 +803,7 @@ class Dispatcher:
                 max_wave_size = max(max_wave_size, len(futures))
                 other_failures = {"submit_failed"} if submit_error is not None else set()
                 result_errors = set()
+                store_failure = None
                 upscale_error = None
                 deadline_error = None
                 rejected = 0
@@ -651,8 +832,19 @@ class Dispatcher:
                         deadline_error = exc
                     except ImageResultError as exc:
                         result_errors.add(exc.reason)
+                    except LedgerUnavailable as exc:
+                        if store_failure is None or isinstance(store_failure, LedgerBusy):
+                            store_failure = exc
                     except Exception:
                         other_failures.add("worker_failed")
+                if store_failure is not None:
+                    busy = isinstance(store_failure, LedgerBusy)
+                    stop_reason = "pool_lock_busy" if busy else "account_store_unavailable"
+                    if data:
+                        return data
+                    if busy:
+                        raise CapacityError("Dispatch storage busy.", reason=stop_reason) from None
+                    raise store_failure
                 failure = _batch_failure(
                     has_images=bool(data), other_failures=other_failures, result_errors=result_errors,
                     upscale_failed=upscale_error is not None, deadline_exceeded=deadline_error is not None,

@@ -21,7 +21,11 @@ def read_binding_proof(backend, expected_identity):
 
 
 def preflight_last_image(work, backend):
-    expected_identity = last_image_identity(work)
+    from cgimg.http_sqlite_ledger import LedgerUnavailable
+    from cgimg.http_sqlite_worker import SqliteTransportWork
+
+    sqlite = isinstance(work, SqliteTransportWork)
+    expected_identity = work.last_image_identity() if sqlite else last_image_identity(work)
     if expected_identity is None:
         return
     deadline = time.monotonic() + PREFLIGHT_SECONDS
@@ -43,8 +47,11 @@ def preflight_last_image(work, backend):
         proof = read_binding_proof(backend, expected_identity)
         if time.monotonic() >= deadline:
             raise TimeoutError("Last-image quota check deadline exceeded")
-        complete_generation_preflight(work, proof)
-    except (LeaseBusy, StoreUnavailable):
+        if sqlite:
+            work.complete_preflight(proof)
+        else:
+            complete_generation_preflight(work, proof)
+    except (LeaseBusy, StoreUnavailable, LedgerUnavailable):
         raise
     except Exception as exc:
         issue = work.quota_preflight_issue
@@ -53,7 +60,10 @@ def preflight_last_image(work, backend):
                 "transient", "quota", "web_conversation_init",
                 "upstream_timeout" if isinstance(exc, TimeoutError) else "quota_unknown")
             diag.capture(work, exc, stage=issue.stage, code=issue.code, status=issue.status)
-            record_issue(work, issue)
+            if sqlite:
+                work.record_issue(issue, rejected_submit=False)
+            else:
+                record_issue(work, issue)
         if issue.kind in {"rate_limit", "transient", "integration_error"}:
             raise PreSubmissionRejection("quota_stale") from None
         raise

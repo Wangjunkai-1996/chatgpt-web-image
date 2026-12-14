@@ -59,7 +59,7 @@ def _retain_parent_failure(work):
 @contextmanager
 def channel(work):
     is_generation = work.purpose == "generate"
-    if is_generation:
+    if is_generation and getattr(work, "attempt_id", None) is None:
         work.attempt_id = uuid4().hex
     # Anonymous and private to the attempt. SIGKILL leaves the last checkpoint
     # readable by the parent without one credential-store rewrite per phase.
@@ -365,7 +365,7 @@ def valid(value):
             and isinstance(value["code"], str) and value["code"] in CODES)
 
 
-def failure(lease, code, work=None, exit_code=None):
+def failure(lease, code, work=None, exit_code=None, *, report=True):
     fault = _fault(work)
     issue = lease.get("usage_error", {})
     reason = issue.get("code") or fault.get("code")
@@ -380,6 +380,8 @@ def failure(lease, code, work=None, exit_code=None):
         stage = "unknown"
     diagnostic = {"id": lease.get("diagnostic_id") or uuid4().hex, "stage": stage, "code": reason}
     status = issue.get("http_status") if issue else fault.get("http_status")
+    if not report:
+        return diagnostic, status
     entry = {"event": "image_worker_failure", **diagnostic, "version": __version__}
     if correlation := request_id(getattr(work, "sub2api_request_id", None)):
         entry["sub2api_request_id"] = correlation

@@ -14,7 +14,7 @@
 
 - 旧版 99 条派发记录中有 5 次存储锁拒绝。五次冲突均与领取租约重叠，相关操作持锁约 190–250 ms，超过当时首派 100 ms 的等锁预算。领取路径在同一把锁内读、校验并重写整份文件。日志尚无法量化各子阶段的开销。[领取租约](../../../src/cgimg/http_managed_lease.py#L60) · [文件写入](../../../src/cgimg/http_accounts.py#L102)
 - `0f2cdec` 上线后 11:58:20 至 12:29:29，共 6 笔真实网关请求完整交付，存储锁 429、部分交付和 504 均为 0。6 次被记录的领取租约持锁中位数为 80.51 ms，最大值为 95.88 ms。此类慢锁事件只覆盖等锁或持锁达到 50 ms 的操作。新旧窗口流量和时长有差异，无法由这组样本计算高峰改善率。
-- 2026 年 12 月 14 日只读核对，生产图服仍运行 `0f2cdec` 且健康，`/data/http` 在 ext4 上。生产 Python 链接 SQLite `3.40.1`，Debian 包为 `3.40.1-2+deb12u2`，它的变更日志没有列出 WAL 重置缺陷的回补。候选镜像须使用经确认已修复该缺陷的运行库，并在镜像内核对 Python 实际链接的版本和构建来源。SQLite 官方列出 `3.51.3` 及以上版本和已修复的维护分支。[SQLite WAL 文档](https://www.sqlite.org/wal.html#the_wal_reset_bug) · [Debian 包变更日志](https://metadata.ftp-master.debian.org/changelogs/main/s/sqlite3/sqlite3_3.40.1-2+deb12u2_changelog)
+- 2026 年 12 月 14 日发布 `0ba1ab8` 后，生产图服使用 JSON，`/data/http` 位于本地 ext4。该镜像的 Python 链接 SQLite `3.40.1`，Debian 包为 `3.40.1-2+deb12u2`，它的变更日志没有列出 WAL 重置缺陷的回补。SQLite 候选镜像须使用经确认已修复该缺陷的运行库，并在镜像内核对 Python 实际链接的版本和构建来源。SQLite 官方列出 `3.51.3` 及以上版本和已修复的维护分支。[SQLite WAL 文档](https://www.sqlite.org/wal.html#the_wal_reset_bug) · [Debian 包变更日志](https://metadata.ftp-master.debian.org/changelogs/main/s/sqlite3/sqlite3_3.40.1-2+deb12u2_changelog)
 
 | 候选 | 适用性 | 主要成本 |
 | --- | --- | --- |

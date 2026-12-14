@@ -31,6 +31,7 @@ _FINDINGS = {
     "pool_lock_busy": ("调度存储锁繁忙", "按首次和最后一次锁冲突时间对照容器日志的 image_account_lock_timing。"),
     "no_eligible_accounts": ("调度时没有可用账号", "检查 excluded_rows 中的占用、额度和冷却计数。"),
     "no_accounts_configured": ("账号池未配置可用记录", "核对图服的账号池配置。"),
+    "account_store_unavailable": ("图服账号账本不可用", "核对账本挂载、身份和写入许可，检查文件系统和 SQLite 状态。"),
     "edit_upload_busy": ("参考图校验槽已占用", "检查并发上传数和校验耗时。"),
     "reselection_exhausted": ("补派次数已耗尽", "按 rejected 核对额度、认证或占用冲突。"),
     "replacement_shortfall": ("补派时可用账号数不足", "核对提交前拒绝数和实际补派数。"),

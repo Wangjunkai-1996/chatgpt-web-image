@@ -11,8 +11,9 @@ from cgimg.http_release import maintenance_claim
 
 
 class Maintenance:
-    def __init__(self, release_gate=None):
+    def __init__(self, release_gate=None, *, sqlite_writer=None):
         self.release_gate = release_gate
+        self.sqlite_writer = sqlite_writer
         self.stop_event = threading.Event()
         self.current = None
         self.lock = threading.Lock()
@@ -26,6 +27,9 @@ class Maintenance:
         while not self.stop_event.is_set():
             if self.stop_event.wait(max(0, next_start - time.monotonic())):
                 return
+            if self.sqlite_writer is not None:
+                next_start = self._maintain_sqlite()
+                continue
             admission = self.release_gate.enter("maintenance") if self.release_gate else nullcontext(True)
             with admission as accepted:
                 if accepted:
@@ -33,6 +37,16 @@ class Maintenance:
                     if next_start:
                         continue
             self.stop_event.wait(5)
+
+    def _maintain_sqlite(self):
+        from cgimg.http_sqlite_maintenance_process import run_quota_recheck
+
+        try:
+            applied = run_quota_recheck(self.sqlite_writer, stop_event=self.stop_event)
+        except Exception:
+            logging.getLogger(__name__).warning("sqlite_quota_maintenance_retry")
+            return time.monotonic() + 60
+        return time.monotonic() + (60 if applied else 5)
 
     def _maintain(self):
         try:

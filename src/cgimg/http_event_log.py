@@ -38,6 +38,7 @@ _FIELDS = {
     ),
     "image_worker_timing": ("route", "outcome", "upscale", "child_timing_missing", "timing_ms"),
     "image_worker_failure": ("stage", "code", "http_status", "terminal_reason", "attribution", "exit_code"),
+    "image_attempt_recovery_hold": ("hold_reason",),
 }
 _TIMINGS = TIMING_PHASES | {"worker"} | {"stage_" + stage for stage in STAGES}
 _EXCEPTIONS = {
@@ -66,8 +67,11 @@ _ENUMS = {
                     "partial_images", "reference_images", "background", "input_fidelity", "style", "markup",
                     "moderation", "output_compression"},
     "reason": {"edit_upload_busy", "worker_limit", "no_eligible_accounts", "eligibility_changed", "pool_lock_busy", "unknown"},
+    "hold_reason": {"refresh_outcome_unknown", "submission_outcome_unknown", "evidence_conflict",
+                    "settlement_not_confirmed"},
     "stop_reason": {"worker_limit", "pool_lock_busy", "no_eligible_accounts", "request_deadline", "no_accounts_configured",
-                    "reservation_failed", "submit_failed", "worker_failed", "mixed_worker_errors", "upscale_failed",
+                    "account_store_unavailable", "reservation_failed", "submit_failed", "worker_failed",
+                    "mixed_worker_errors", "upscale_failed",
                     "reselection_exhausted", "replacement_shortfall", *RESULT_ERROR_CODES},
     "terminal_reason": {"moderation_blocked", "missing_image_data", "empty_stream", "incomplete_stream",
                         "completed_without_image", "no_image", *RESULT_ERROR_CODES},

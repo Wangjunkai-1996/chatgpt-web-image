@@ -20,6 +20,7 @@ _PARTIAL_REASONS = {
     "request_deadline": "request_deadline",
     "result_poll_timeout": "result_timeout",
     "submit_failed": "processing_failed",
+    "account_store_unavailable": "processing_failed",
     "upscale_failed": "processing_failed",
     "content_policy_violation": "processing_failed",
     "local_file_required": "processing_failed",

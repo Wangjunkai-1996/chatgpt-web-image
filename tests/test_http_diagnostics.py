@@ -187,7 +187,7 @@ def test_worker_timings_and_retry_share_diagnostic_channel(caplog, monkeypatch, 
 
 
 def test_poll_summary_survives_parent_settlement_without_exposing_text(tmp_path, caplog):
-    parent = SimpleNamespace(purpose="generate")
+    parent = SimpleNamespace(purpose="generate", attempt_id="a" * 32)
     with image_event_log(str(tmp_path)), diag.channel(parent):
         child = SimpleNamespace(purpose="generate", diagnostic_fd=parent.diagnostic_fd,
                                 poll_evidence={"reads": 2, "turn": "unmatched", "reply": "private"},
@@ -198,6 +198,7 @@ def test_poll_summary_survives_parent_settlement_without_exposing_text(tmp_path,
         assert diag.poll_timeout_after_tool(parent, diagnostic)
         assert diag.result_error(parent).reason == "result_poll_timeout"
     record = json.loads((tmp_path / "events.jsonl").read_text())
+    assert record["attempt_id"] == "a" * 32
     assert record["poll"] == {"reads": 2, "turn": "unmatched"}
     assert record["upstream"] == {"saw_done": True, "tool_invoked": True}
     assert record["attribution"] and "private" not in json.dumps(record) + caplog.text

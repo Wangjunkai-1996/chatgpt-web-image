@@ -223,8 +223,27 @@ Dockerfile 根据 `pyproject.toml` 和 `uv.lock` 单独安装锁定依赖。只�
 相应的安装步骤会重新执行。可在 `build.log` 核对 `pip install` 和
 `uv sync --no-install-project` 的 `CACHED` 状态。
 
+SQLite 候选镜像的编译阶段使用固定摘要的官方 SQLite 3.55.0 源码。运行阶段只复制共享库，
+构建时校验应用 Python 实际加载的 SQLite 版本和源代码标识。阶段 2 联合验收时，用精确候选镜像
+和与生产相同类型的本地卷核对 WAL、外键、同步写入、只读打开和一致备份。把验收目录设为
+UID `10030` 可写的私有空目录，并使用镜像的不可变 ID。
+
+```sh
+docker run --rm --pull=never --network none --read-only --user 10030:10030 \
+  --mount "type=bind,src=$CGIMG_SQLITE_CHECK_DIR,dst=/check" \
+  --entrypoint /app/.venv/bin/python "$CGIMG_CANDIDATE_IMAGE_ID" \
+  -m cgimg.http_sqlite_check /check
+```
+
 完成[容器启动检查](#容器启动检查)后，上传该目录内的归档并校验 SHA-256、镜像身份和源码版本，
 再按下文排空并切换。上传或连接失败后复用同一份已校验的归档。
+
+阶段 2 兼容版的 Compose 后端为 `CGIMG_HTTP_ACCOUNT_BACKEND=json`，三个
+`CGIMG_HTTP_SQLITE_*` 配置均留空。阶段 3 的隔离验收通过后，按[切换操作单](../docs/specs/2026-12-13-image-refactor/account-pool-rollout.md#阶段-3正式切换操作单)
+使用 `sqlite-readonly` 运行只读验收。配置容器内的绝对目录 `CGIMG_HTTP_SQLITE_DIR`，
+并填入导入回执给出的 `CGIMG_HTTP_SQLITE_LEDGER_ID` 和 `CGIMG_HTTP_SQLITE_BATCH_ID`。
+签发持久许可后才将后端设置为 `sqlite`，沿用该批次的 `CGIMG_HTTP_RELEASE_STATE` 绝对路径。
+服务只打开已有账本，核对账本标识、批次、结构版本和写入许可。发布目录内的锁文件须原位保留。
 
 ## 运维
 
@@ -446,6 +465,15 @@ git diff --check
 ### 容器启动检查
 
 用待验证的镜像、临时网关密钥和隔离的空数据目录启动单 worker 容器。检查 `/healthz` 返回 200，携带测试密钥访问 `/readyz` 返回 503，随后优雅停机并确认退出和清理日志。这一组检查覆盖生产依赖、容器入口、空配置和关闭流程。
+
+账号池兼容版还需在同一个候选镜像里通过三种后端的 Uvicorn 启停检查。脚本通过标准输入送入容器，应用代码和依赖均来自候选镜像。它在隔离临时目录内导入合成账号、核发许可并验证 SQLite 只读和写入启动，不访问上游。
+
+```sh
+docker run --rm --pull=never --platform linux/amd64 --network none --read-only \
+  --tmpfs /tmp:uid=10030,gid=10030,mode=1770 --user 10030:10030 -i \
+  --entrypoint /app/.venv/bin/python "$CGIMG_CANDIDATE_IMAGE_ID" - \
+  < tests/test_http_account_rehearsal.py
+```
 
 ### 真实联调
 

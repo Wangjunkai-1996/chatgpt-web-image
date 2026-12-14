@@ -7,6 +7,7 @@ from cgimg.http_image_poll import is_policy_refusal, recovery_image_ids
 from cgimg.http_image_trace import ImageResultError, is_image_quota_reply, needs_local_file
 from cgimg.http_managed import may_have_submitted
 from cgimg.http_poll_trace import checkpoint
+from cgimg.http_sqlite_worker import SqliteTransportWork
 from cgimg.http_turn_failure import check_empty_turn
 
 
@@ -37,7 +38,10 @@ def recover_image_result(work, backend, last_output, *, timed_out_conversation=N
     now = time.monotonic()
     # One last read can recover late output without adding another polling window.
     deadline = min(work.deadline, now + (3 if after_poll else config.image_poll_timeout_secs))
-    if deadline <= now or not may_have_submitted(work):
+    if deadline <= now:
+        return None
+    submitted = work.snapshot(backend.access_token) if isinstance(work, SqliteTransportWork) else may_have_submitted(work)
+    if not submitted:
         return None
 
     # Keep every GET, including the signed download, on the original worker's budget.

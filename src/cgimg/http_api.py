@@ -5,6 +5,7 @@ import os
 import secrets
 import time
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
+from functools import partial
 from pathlib import Path
 from typing import Literal, Self
 
@@ -14,6 +15,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
+from cgimg.http_account_backend import JSON, SQLITE, SQLITE_READONLY, configured_backend
 from cgimg.http_accounts import StoreUnavailable, read_dispatch_pool
 from cgimg.http_capacity import (AuthenticationUnavailable, NoAccountsConfigured,
                                  RequestDeadlineExceeded, eligible_account_count)
@@ -21,7 +23,7 @@ from cgimg.http_dispatch import CapacityError, Dispatcher, DispatchOutcome
 from cgimg.http_edits import MAX_REFERENCE_IMAGES, read_edit_request, validate_reference_sources
 from cgimg.http_event_log import image_event_log
 from cgimg.http_error_archive import ImageCase, bind_case
-from cgimg import http_diagnostics as diag, http_dispatch, http_management_api
+from cgimg import http_diagnostics as diag, http_dispatch, http_management_api, http_sqlite_admin, http_sqlite_readonly
 from cgimg.http_maintenance import Maintenance
 from cgimg.http_image_models import ImageModel, IMPLEMENTED_WEB_MODELS, MAX_GIF_FRAMES, MAX_GIF_PIXELS
 from cgimg.http_image_stream import completed_image_response
@@ -30,6 +32,9 @@ from cgimg.http_image_trace import ImageResultError, REQUEST_ID_HEADER, request_
 from cgimg.http_image_validation import ImageOptionError, ImageQuality, ImageStream, invalid_image_fields, safe_field_name
 from cgimg.http_release_control import ReleaseControl, service_gate
 from cgimg.http_result_errors import GENERATION_FAILED, RESULT_ERRORS, ResultErrorSpec
+from cgimg.http_sqlite_candidates import dispatch_readiness
+from cgimg.http_sqlite_ledger import LedgerUnavailable, SqliteLedger
+from cgimg.http_sqlite_recovery import recover_sqlite_instance
 from cgimg.sizes import HTTP_SIZE_PRESETS, resolve_size
 from cgimg.super_resolution import SuperResolutionError
 
@@ -154,12 +159,26 @@ def _track_release_requests(app):
 def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch_concurrency: int = 4,
                admission_wait_secs: int = 0, batch_two_canary_percent: int = 0,
                enable_v2: bool = False, release_gate=None, local_release_control: bool = False,
-               maintenance_enabled: bool = True) -> FastAPI:
+               maintenance_enabled: bool = True, sqlite_reader: SqliteLedger | None = None,
+               sqlite_writer: SqliteLedger | None = None) -> FastAPI:
     if len(api_key) < 24:
         raise RuntimeError("CGIMG_API_KEY_FILE must contain a key of at least 24 characters")
+    if sqlite_reader is not None and release_gate is not None:
+        raise RuntimeError("SQLite acceptance cannot start the JSON release controller")
+    if sqlite_writer is not None:
+        if sqlite_writer._write_gate is None or sqlite_reader is not None or release_gate is not None:
+            raise RuntimeError("SQLite write acceptance requires a separate guarded ledger")
+        release_gate = sqlite_writer._write_gate
+    sqlite_store = sqlite_reader or sqlite_writer
+    dispatch_backend = {}
+    if sqlite_writer is not None:
+        dispatch_backend = {"sqlite_ledger": sqlite_writer,
+                            "run_claimed": partial(http_dispatch.run_sqlite_generation, sqlite_writer)}
     dispatcher = Dispatcher(max_concurrency=max_concurrency, batch_concurrency=batch_concurrency,
-                            admission_wait_secs=admission_wait_secs, batch_two_canary_percent=batch_two_canary_percent)
-    maintenance = Maintenance(release_gate) if management and maintenance_enabled else None
+                            admission_wait_secs=admission_wait_secs, batch_two_canary_percent=batch_two_canary_percent,
+                            **dispatch_backend)
+    maintenance = (Maintenance(release_gate, sqlite_writer=sqlite_writer)
+                   if management and maintenance_enabled and sqlite_reader is None else None)
 
     def shutdown():
         clean = False
@@ -184,9 +203,13 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         limiter.total_tokens = max_concurrency + dispatcher.admission_waiters + 8
         try:
             async with AsyncExitStack() as exits:
-                if release_gate is not None and local_release_control:
-                    await exits.enter_async_context(ReleaseControl(release_gate, dispatcher).serve())
                 exits.enter_context(image_event_log(os.environ.get("CGIMG_IMAGE_EVENT_LOG_DIR")))
+                if sqlite_writer is not None:
+                    exits.enter_context(recover_sqlite_instance(sqlite_writer))
+                if release_gate is not None and local_release_control:
+                    control = (ReleaseControl(release_gate, dispatcher, sqlite_ledger=sqlite_writer)
+                               if sqlite_writer is not None else ReleaseControl(release_gate, dispatcher))
+                    await exits.enter_async_context(control.serve())
                 exits.callback(shutdown)
                 if maintenance:
                     maintenance.start()
@@ -202,6 +225,8 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
     edit_uploads = anyio.CapacityLimiter(1)
 
     def admit(request: Request):
+        if sqlite_reader is not None:
+            return False
         return release_gate is None or request.scope["cgimg.release_exits"].enter_context(release_gate.enter())
 
     async def authenticate(request: Request):
@@ -261,16 +286,25 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
 
     @app.get("/readyz", dependencies=[Depends(authenticate)])
     def ready():
+        if sqlite_reader is not None:
+            try:
+                http_sqlite_readonly.verify(sqlite_reader)
+            except LedgerUnavailable:
+                raise failure(503, "account_store_unavailable", "The image account store is unavailable.") from None
+            raise failure(503, "service_maintenance", "Image service is undergoing maintenance.")
         if release_gate is not None and release_gate.snapshot()["mode"] != "running":
             raise failure(503, "service_maintenance", "Image service is undergoing maintenance.")
         try:
-            accounts = app.state.accounts()
-        except StoreUnavailable:
+            if sqlite_writer is None:
+                accounts = app.state.accounts()
+                if app.state.accounts is read_dispatch_pool:
+                    configured, count = accounts.configured, eligible_account_count(accounts)
+                else:
+                    configured = count = len(accounts)
+            else:
+                configured, count = dispatch_readiness(sqlite_writer)
+        except (StoreUnavailable, LedgerUnavailable):
             raise failure(503, "account_store_unavailable", "The image account store is unavailable.") from None
-        if app.state.accounts is read_dispatch_pool:
-            configured, count = accounts.configured, eligible_account_count(accounts)
-        else:
-            configured = count = len(accounts)
         if not configured:
             raise failure(503, "upstream_not_configured", "Import a ChatGPT account first.")
         return {"status": "configured", "accounts": count,
@@ -314,6 +348,8 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
                     response = JSONResponse(body)
         except NoAccountsConfigured:
             raise failure(503, "upstream_not_configured", "Import a ChatGPT account first.") from None
+        except LedgerUnavailable:
+            raise failure(503, "account_store_unavailable", "The image account store is unavailable.") from None
         except CapacityError as exc:
             exc.log_rejection(payload._sub2api_request_id)
             raise failure(429, "server_busy", "Image workers or eligible accounts are busy.",
@@ -374,13 +410,18 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         app.add_api_route("/v2/models", models, methods=["GET"], dependencies=[Depends(authenticate)])
 
     if management:
-        http_management_api.mount(app, management, api_key, http_dispatch.cancel_managed, admit=admit)
+        query = partial(http_sqlite_readonly.query, sqlite_store) if sqlite_store is not None else None
+        receive = partial(http_sqlite_admin.receive, sqlite_writer) if sqlite_writer is not None else None
+        http_management_api.mount(app, management, api_key, http_dispatch.cancel_managed,
+                                  admit=admit, query=query, receive=receive)
     return app
 
 
 def application() -> FastAPI:
     """Uvicorn factory; keep the gateway key outside the image and environment."""
     key_path = os.environ.get("CGIMG_API_KEY_FILE", "/run/secrets/cgimg_api_key")
+    backend = configured_backend()
+    ledger = http_sqlite_readonly.configured_ledger(backend)
     return create_app(Path(key_path).read_text(encoding="utf-8").strip(),
                       max_concurrency=int(os.environ.get("CGIMG_MAX_CONCURRENCY", "4")),
                       batch_concurrency=int(os.environ.get("CGIMG_BATCH_CONCURRENCY", "1")),
@@ -388,5 +429,7 @@ def application() -> FastAPI:
                       admission_wait_secs=int(os.environ.get("CGIMG_ADMISSION_WAIT_SECS", "0")),
                       enable_v2=os.environ.get("CGIMG_ENABLE_IMAGE_API_V2") == "1",
                       management=http_management_api.Settings.from_env(),
-                      release_gate=service_gate(), local_release_control=True,
+                      release_gate=service_gate() if backend == JSON else None, local_release_control=True,
+                      sqlite_reader=ledger if backend == SQLITE_READONLY else None,
+                      sqlite_writer=ledger if backend == SQLITE else None,
                       maintenance_enabled=os.environ.get("CGIMG_HTTP_MAINTENANCE_ENABLED", "1") != "0")

@@ -22,10 +22,10 @@ def advance(m):
     return revision
 
 
-def observe_quota(m, remaining, reset, total):
+def observe_quota(m, remaining, reset, total, *, now=None):
     old_reset = m["quota_reset_at"]
     old_total = m.get("quota_total")
-    if (total is None and reset and reset == old_reset and _epoch(reset) > time.time()
+    if (total is None and reset and reset == old_reset and _epoch(reset) > (time.time() if now is None else now)
             and old_total is not None and remaining is not None and remaining <= old_total):
         total = old_total
     changed_basis = old_reset != reset or old_total != total
@@ -90,7 +90,7 @@ def _successful_images(m):
     return total + sum(e["outcome"] == "success" for e in events if e["seq"] > through)
 
 
-def settle(m, lease, code=None, *, ended_at=None, work=None, exit_code=None):
+def settle(m, lease, code=None, *, ended_at=None, work=None, exit_code=None, report_failure=True):
     if not lease or not lease.pop("usage_pending", False):
         return False
     now = time.time() if ended_at is None else ended_at
@@ -106,7 +106,7 @@ def settle(m, lease, code=None, *, ended_at=None, work=None, exit_code=None):
             event["slot"] = lease["usage_slot"]
     qualifying_timeout = False
     if code:
-        diagnostic, status = diag.failure(lease, code, work, exit_code)
+        diagnostic, status = diag.failure(lease, code, work, exit_code, report=report_failure)
         # Older readers validate the legacy enums and ignore the optional detail.
         event.update(lease.get("usage_error") or {
             "stage": diagnostic["stage"] if diagnostic["stage"] in OBSERVATION_STAGES else "generate",

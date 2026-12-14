@@ -13,7 +13,9 @@ from cgimg.http_image_poll import poll_policy_error, poll_turn_error
 from cgimg.http_image_recovery import recover_image_result
 from cgimg.http_poll_trace import checkpoint, observe_reads
 from cgimg.http_image_trace import ImageResultError
+from cgimg.http_managed_schema import CREDENTIAL_FIELDS
 from cgimg.http_quota_preflight import preflight_last_image, read_binding_proof
+from cgimg.http_sqlite_worker import SqliteTransportWork
 from cgimg.http_turn_failure import check_empty_turn
 from cgimg.http_upstream_transport import _safe_json, classify, install_hooks
 from cgimg.http_upstream_errors import UpstreamHTTPError, transport_code
@@ -27,35 +29,62 @@ def _new_backend(access_token, work):
     from services.openai_backend_api import OpenAIBackendAPI
     # Account lookup only supplies optional transport hints. It must never select,
     # refresh, or fall back to another account for managed work.
-    return install_hooks(OpenAIBackendAPI(access_token=access_token), work)
+    backend = OpenAIBackendAPI(access_token=access_token)
+    if isinstance(work, SqliteTransportWork):
+        # A prompt or a recent timestamp cannot bind a conversation to this attempt.
+        backend.find_conversation_by_prompt = lambda *_args, **_kwargs: ""
+        return install_hooks(backend, work, sqlite_worker=True)
+    return install_hooks(backend, work)
 
 
 def refresh_if_due(work):
-    row, _ = managed.snapshot(work)
+    sqlite = isinstance(work, SqliteTransportWork)
+    row, _ = work.account() if sqlite else managed.snapshot(work)
     token = row["access_token"]
     expiry = tokens._jwt_exp(token)
     if not expiry or expiry - time.time() > tokens._ACCESS_TOKEN_REFRESH_SKEW:
         return token
+    timeout = 60
+    if sqlite:
+        from cgimg.http_sqlite_refresh import ordinary_refresh_identity
+        from cgimg.http_sqlite_refresh_proof import remaining_refresh_time
+
+        if managed.M not in row and ordinary_refresh_identity(row) is None:
+            return token
+        reservation = work.begin_refresh(token)
+        refresh_token = reservation.refresh_token
+        timeout = min(timeout, remaining_refresh_time(work, reservation))
+
+    def report(issue):
+        if sqlite:
+            work.record_issue(issue, rejected_submit=False)
+        else:
+            managed.record_issue(work, issue)
+
     diag.enter(work, "refresh")
     try:
         response = tokens.requests.post(
             tokens._TOKEN_URL,
             headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded",
                      "User-Agent": tokens._UA},
-            data={"grant_type": "refresh_token", "refresh_token": row["refresh_token"],
-                  "client_id": tokens._CLIENT_ID}, timeout=60, allow_redirects=False)
+            data={"grant_type": "refresh_token", "refresh_token": refresh_token if sqlite else row["refresh_token"],
+                  "client_id": tokens._CLIENT_ID}, timeout=timeout, allow_redirects=False)
     except Exception as exc:
         code = transport_code(exc, "upstream_transport_error") if work.purpose == "generate" else "upstream_timeout"
         diag.capture(work, exc, code=code)
         issue = Issue("transient", "refresh", "web_oauth_refresh", code)
-        managed.record_issue(work, issue)
+        report(issue)
         raise issue from None
-    data = _safe_json(response)
+    data = _safe_json(response, reject_duplicates=sqlite)
     issue = classify(response.status_code, data, "refresh", "web_oauth_refresh",
                      response.headers.get("Retry-After"))
     if issue:
         diag.capture(work, issue, code=issue.code, status=issue.status)
-        managed.record_issue(work, issue)
+        if (sqlite and managed.M in row and issue.kind == "auth_invalid"
+                and data.keys().isdisjoint(CREDENTIAL_FIELDS)):
+            work.reject_refresh(issue)
+        else:
+            report(issue)
         raise issue
     if response.status_code != 200 or not managed.nonblank(data.get("access_token")):
         code = "upstream_http_error" if response.status_code != 200 else "upstream_response_invalid"
@@ -63,9 +92,15 @@ def refresh_if_due(work):
             code = "invalid_client"
         issue = Issue("integration_error", "refresh", "web_oauth_refresh", code, response.status_code)
         diag.capture(work, issue, code=code, status=issue.status)
-        managed.record_issue(work, issue)
+        report(issue)
         raise issue
-    managed.rotate(work, data)
+    if sqlite:
+        from cgimg.http_sqlite_refresh_proof import read_refresh_identity
+
+        proof = read_refresh_identity(work, reservation, data["access_token"])
+        work.complete_refresh(data, proof)
+    else:
+        managed.rotate(work, data)
     return data["access_token"]
 
 

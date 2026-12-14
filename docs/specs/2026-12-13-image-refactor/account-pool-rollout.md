@@ -51,6 +51,10 @@
 
 **写入许可由应用强制执行。** 所有兼容版本在共用的存储写入入口核对同一份持久许可，包括迁移批次、唯一获准的后端、账本标识和运行模式。生成子进程、管理和维护沿用同一校验，受控导入工具只可写专用目标目录。排空模式只允许完成停止接入前已受理任务的写入。切换后端前须结束旧写入者，校验与实际落库之间不能跨越后端切换。许可缺失、不符或无法读取时保持冻结，启用自动写入的配置无法绕过许可。若容器通过挂载读取许可，只读挂载父目录并按路径读取，使原子替换对读者可见。旧版无法执行校验，必须停止并限制重启，在挂载或权限层隔离旧账本。
 
+**JSON 兼容版换镜像。** 记录当前镜像 ID、Compose 配置、JSON 路径和许可位置。继续使用同一 JSON 文件和已建立的许可。运行 `drain` 后，核对排空修订、请求、槽位、维护、全部子进程、延迟结算及结算失败。核查账本可读、活动和过期租约以及未结算用量都为零。若已有暂停账号的历史余额未决，保存其原始记录和计数，并核对没有新增未决。历史未决会阻止在线 `freeze`，同一 JSON 账本换版使用已排空的原许可。
+
+确认旧实例和全部子进程退出后，保持原许可为 `draining`，记录当前账本摘要，启动候选。核对运行镜像、进程健康、排空修订、账本摘要和维护拒绝。通过后在候选实例执行 `resume`，验收就绪、路由和新请求。回退时排空并确认候选退出，使用保留的阶段 1 精确镜像和配置启动同一 JSON 文件，再复核并恢复接入。保留现存锁文件，避免重跑首次初始化或恢复过时的账本备份。
+
 ### 候选版放行标准
 
 下列数值为本次评审建议。开始正式对照前锁定样本和判定规则。不能通过缩小样本或排除慢请求使结果达标。
@@ -83,6 +87,21 @@
 - [ ] **开放写入前落盘** 在独立于镜像和账本目录替换的持久路径，依次记录 JSON 冻结完成、SQLite 只读验收通过和 SQLite 写入许可。记录迁移批次、指定后端、账本标识、快照摘要及镜像。应用在只读模式下不能自行放行。发布工具原子替换许可文件，同步文件及其父目录后再显式解除只读限制。应用、手工回退、自动异常回退和重启恢复均核对同一状态。中断后缺少明确放行证据时保持冻结。若无法证明写入许可从未生效，按许可后的规则处置。许可生效后禁止直接恢复冻结的 JSON。
 - [ ] **首次写入与核对** 先放开受控请求，观察交付、结算和未决状态，再按下一节恢复管理和维护。受控真实请求会消耗额度，只在获授权的联调范围内执行。
 
+若 JSON 在线冻结仅因已暂停的历史未决记录受阻，先保持排空并确认请求、子进程、收尾及所有外部写入者均已退出。取得稳定快照的 SHA-256，逐条复核原派发 ID 和未决用量序号。用 `cgimg.http_account_freeze` 核对排空修订和快照，并为每条记录重复传入 `--historical-hold DISPATCH_ID SEQ`。存在持久租约、摘要变化或未决条目无法逐一对应时，命令会拒绝冻结。隔离导入必须使用同一摘要和历史未决清单。
+
+```sh
+python -m cgimg.http_account_freeze "$source_json" --permit-path "$permit_path" \
+  --expected-draining-revision "$draining_revision" --sha256 "$source_sha256" \
+  --historical-hold "$dispatch_id" "$usage_seq"
+
+python -m cgimg.http_account_cutover "$source_json" "$ledger_dir" \
+  --permit-path "$permit_path" --expected-frozen-revision "$frozen_json_revision" \
+  --sha256 "$source_sha256" --ledger-id "$ledger_id" --batch "$batch_id" \
+  --schema-version "$schema_version" --expect-state-sha256 "$candidate_state_sha256"
+```
+
+切换命令在原实例锁和发布锁下，从冻结许可记录的原路径重新核对 JSON 摘要。候选 SQLite 的逻辑摘要由通过只读验收的账本计算。命令返回新许可修订；保留原 JSON 和 SQLite 账本副本，并按受控上线顺序启动。
+
 ## 阶段 4　恢复流量与决策
 
 保持一个 HTTP 进程、四个执行槽和单批一张。先在维护窗口做受控请求。有现成入口限流时，可在同一后端把在途 HTTP 请求上限按 **1 → 2 → 4** 短时调整，验证后恢复原接入策略。低峰业务或入口无法限流时，受控请求通过后恢复原策略，通过日志观察自然流量。限流产生的拒绝单独标记。现有四图批次灰度仅覆盖特定四图请求。[批次灰度代码](../../../src/cgimg/http_dispatch.py#L540)
@@ -106,5 +125,32 @@
 | 脚本中断、许可不明、库标识不符或恢复路径不成立 | 保持冻结，复核实际运行实例、迁移批次与最新状态。禁止重跑导入覆盖生产库、自动恢复旧快照或自动重发结果不明的请求。 |
 
 **许可后的回退顺序**　停止接入与新维护领取，排空可安全完成的工作，保留未决状态。冻结写入，确认所有写入者退出并备份最新 SQLite。使用备用镜像时，继续指向同一账本。使用反向导出时，从最新库输出到新目录，核对所有记录后分配新批次和账本标识。两条路径均先只读验收，再为唯一获准写入的后端重新落盘许可，最后恢复受控请求和业务流量。回退前的库保留到核验结束。
+
+使用当前实例的 Unix socket 启动 SQLite 排空。发布控制核对账本路径、账本标识、批次和结构版本后切换到 `draining`。已受理的请求和维护仍可完成。用同一组参数运行 `status`，核对 `drain_complete=true`，并在验收记录中保存待核对生成、换发和历史占用数。无论是否仍有待核对记录，完成排空后都须确认实例及其子进程退出。
+
+```sh
+CGIMG_HTTP_RELEASE_STATE="$permit_path" python -m cgimg.http_release_control drain \
+  --sqlite-dir "$ledger_dir" --ledger-id "$ledger_id" --batch "$batch_id" \
+  --schema-version "$schema_version"
+```
+
+用 `drain` 返回的准确修订号冻结已退出的实例。旧实例或子进程仍持锁时，命令会拒绝冻结。记录返回的新修订号后再创建一致备份。旧流程已通过外部手段停止接入且仍为 `running` 时，沿用 `--expected-running-revision`。
+
+```sh
+python -m cgimg.http_sqlite_rollback_permit "$ledger_dir" \
+  --permit-path "$permit_path" --ledger-id "$ledger_id" --batch "$batch_id" \
+  --schema-version "$schema_version" --expected-draining-revision "$draining_revision"
+```
+
+同库回退在备用实例通过只读验收后执行。用 `python -m cgimg.http_sqlite_snapshot_verify` 从冻结后的独立备份记录 `state_sha256`，并保留冻结许可的修订号。下列命令从原路径重新核验账本。命令持有原实例锁和发布状态锁，确认内容与备份摘要一致后签发新修订。保留发布目录里的 `.instance` 和 `.lock` 文件，确认签发成功后再启动备用实例的写入模式。
+
+```sh
+python -m cgimg.http_sqlite_rollback_permit "$ledger_dir" \
+  --permit-path "$permit_path" --ledger-id "$ledger_id" --batch "$batch_id" \
+  --schema-version "$schema_version" --expected-frozen-revision "$frozen_revision" \
+  --expect-state-sha256 "$backup_state_sha256"
+```
+
+若实例在 `draining` 时退出，写入实例启动会被发布许可拒绝。核实退出状态后，可用记录中的排空修订号离线冻结，备份并核验最新账本，再按上面的同库命令签发新许可。整个过程保留原提交意图及未决身份占用。如果签发中断并留下 `.pending`，应用保持冻结。先核对该批次的落盘记录、停写证据和最新账本，再处理许可状态。
 
 **每阶段保留一份验收记录**，列出源码提交、镜像标识、存储与结构版本、迁移批次、窗口与样本、各类拒绝原因、数据差异数、未决数、回退证据及继续或停止的决定。禁止把业务原文和敏感数据写入记录。稳定后单独评审旧写入路径的退役，按既定备份策略保留必要恢复材料。

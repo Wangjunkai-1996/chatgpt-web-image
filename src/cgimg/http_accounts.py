@@ -16,6 +16,7 @@ import time
 import uuid
 
 from cgimg.auth import reset_at, store
+from cgimg.http_account_backend import JSON, configured_backend
 from cgimg.http_account_lock_timing import (
     LOCK_OPERATIONS, defer_pool_timings, measure_pool_timing, record_lock_timing, record_pool_timing,
 )
@@ -39,6 +40,11 @@ def _path():
     return Path(directory) / "auth.json" if directory else store._auth_path()
 
 
+def _require_json_backend():
+    if configured_backend() != JSON:
+        raise StoreUnavailable("HTTP JSON account store is disabled")
+
+
 def _unique_object(pairs):
     result = {}
     for key, value in pairs:
@@ -50,6 +56,7 @@ def _unique_object(pairs):
 
 @contextmanager
 def _locked(*, blocking=True, operation=None):
+    _require_json_backend()
     timing_operation = operation or "account_file"
     path = _path().with_suffix(".lock")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -86,6 +93,7 @@ def _locked(*, blocking=True, operation=None):
 
 
 def _read_all(*, migrate=True, missing_ok=True) -> list[dict]:
+    _require_json_backend()
     path = _path()
     try:
         with path.open(encoding="utf-8") as handle:
@@ -115,6 +123,7 @@ def _read_all(*, migrate=True, missing_ok=True) -> list[dict]:
 
 
 def _save_all(accounts: list[dict]) -> None:
+    _require_json_backend()
     path = _path()
     gate = configured_gate(path)
     try:

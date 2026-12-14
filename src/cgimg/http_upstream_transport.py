@@ -167,12 +167,25 @@ def _endpoint(url):
     return None
 
 
-def install_hooks(backend, work):
+def install_hooks(backend, work, *, sqlite_worker=False):
     request = backend.session.request
     stream = backend._stream_picture_conversation
     read_stream = getattr(backend, "_iter_sse_payloads_capped", None)
     halted = False
     poll_retry_used = False
+    if sqlite_worker:
+        from cgimg.http_sqlite_worker import SqliteTransportWork
+
+        if not isinstance(work, SqliteTransportWork):
+            raise ValueError("SQLite transport requires an admitted SQLite worker")
+
+    def snapshot():
+        if sqlite_worker:
+            return work.snapshot(backend.access_token)
+        return managed.snapshot(work)
+
+    def may_have_submitted():
+        return snapshot() if sqlite_worker else managed.may_have_submitted(work)
 
     def retry_poll(method, url, kwargs, issue, retry_after=None):
         nonlocal poll_retry_used
@@ -186,12 +199,12 @@ def install_hooks(backend, work):
         deadline = poll[1]
         if (recovery_deadline := getattr(work, "image_recovery_deadline", None)) is not None:
             deadline = min(deadline, recovery_deadline)
-        if deadline - time.monotonic() <= 1 or not managed.may_have_submitted(work):
+        if deadline - time.monotonic() <= 1 or not may_have_submitted():
             return False
         poll_retry_used = True
         diag.poll_retry(work, issue.code, issue.status)
         time.sleep(1)
-        managed.snapshot(work)
+        snapshot()
         remaining = deadline - time.monotonic()
         # The transport converts seconds to an integer millisecond timeout.
         if remaining < 0.001:
@@ -201,6 +214,12 @@ def install_hooks(backend, work):
 
     def report(issue, cause=None, *, cleanup=False, rejected_submit=False):
         nonlocal halted
+        if sqlite_worker:
+            halted = True
+            if not cleanup:
+                diag.capture(work, issue if cause is None else cause, code=issue.code, status=issue.status)
+                work.record_issue(issue, rejected_submit=rejected_submit)
+            return
         # Acceptance and maintenance still publish their existing account contract.
         if getattr(work, "purpose", None) != "generate" and issue.code not in managed.OBSERVATION_CODES:
             issue.code = "upstream_timeout" if issue.status is None else "upstream_403"
@@ -218,7 +237,7 @@ def install_hooks(backend, work):
     def guarded_request(method, url, **kwargs):
         if halted:
             raise RuntimeError("Managed upstream request stopped")
-        managed.snapshot(work)
+        snapshot()
         recovery_deadline = getattr(work, "image_recovery_deadline", None)
         if recovery_deadline is not None and method.upper() != "GET":
             raise RuntimeError("Image result recovery only permits GET")
@@ -247,7 +266,14 @@ def install_hooks(backend, work):
         if submit:
             if str(method).upper() != "POST" or not trusted:
                 raise RuntimeError("Untrusted image submission")
-            managed.mark_submit(work)
+            if sqlite_worker:
+                # Pin the header checked for this request before its database write.
+                pinned = {key: value for key, value in (kwargs.get("headers") or {}).items()
+                          if key.lower() != "authorization"}
+                kwargs["headers"] = {**pinned, "Authorization": expected}
+                work.mark_submit(expected.removeprefix("Bearer "))
+            else:
+                managed.mark_submit(work)
             match kwargs.get("json"):
                 case {"messages": [{"id": message_id, "author": {"role": "user"}}]} if _uuid(message_id):
                     work.submitted_message_id = message_id

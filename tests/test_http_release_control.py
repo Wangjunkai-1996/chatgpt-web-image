@@ -7,11 +7,14 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event
+import time
 
 import pytest
 from fastapi.testclient import TestClient
 
 from cgimg import http_accounts, http_api, http_release, http_worker_cleanup
+from cgimg.http_managed_schema import M, timestamp
+from tests.test_http_account_export import _managed_row
 from tests.test_http_api import HEADERS, IMAGE, KEY, post
 from tests.test_http_managed import DIGEST, PUT, command as management_command
 
@@ -44,6 +47,25 @@ def command(*args, exit_code=0):
                             capture_output=True, text=True, timeout=10, check=False)
     assert result.returncode == exit_code, (result.stdout, result.stderr)
     return json.loads(result.stdout) if result.stdout else result.stderr
+
+
+def test_sqlite_readonly_cannot_initialize_or_control_json(release_env, monkeypatch):
+    state, ledger = release_env
+    ledger_before = ledger.read_bytes()
+    monkeypatch.setenv("CGIMG_HTTP_ACCOUNT_BACKEND", "sqlite-readonly")
+    assert "failed" in command("initialize", exit_code=1)
+    assert not list(state.parent.iterdir())
+
+    monkeypatch.setenv("CGIMG_HTTP_ACCOUNT_BACKEND", "json")
+    command("initialize")
+    state_before = state.read_bytes()
+    with TestClient(http_api.application()):
+        monkeypatch.setenv("CGIMG_HTTP_ACCOUNT_BACKEND", "sqlite-readonly")
+        assert "failed" in command("status", exit_code=1)
+        assert "failed" in command("drain", exit_code=1)
+
+    assert state.read_bytes() == state_before
+    assert ledger.read_bytes() == ledger_before
 
 
 def test_local_release_commands_wait_for_admitted_work_and_persist_freeze(release_env):
@@ -147,6 +169,40 @@ def test_restart_cannot_authorize_freezing_a_predecessors_drain(release_env):
         assert command("resume")["mode"] == "running"
         second = command("drain")
         assert second["can_freeze"] and second["revision"] != first["revision"]
+
+
+def test_json_replacement_preserves_paused_history_and_existing_permit(release_env, tmp_path, monkeypatch):
+    state, ledger = release_env
+    with monkeypatch.context() as setup:
+        row, _ = _managed_row(tmp_path, setup)
+    at = timestamp(time.time() - 1)
+    row[M].update(state="paused", desired_state="paused", next_check_at=None, quota_remaining=None,
+                  usage_balance_uncertain=True, last_used_at=at,
+                  recent_usage=[{"seq": row[M]["usage_revision"], "at": at, "outcome": "failure",
+                                 "charge": "unknown", "stage": "poll", "code": "upstream_timeout"}])
+    original = json.dumps({"version": 2, "accounts": [row, {"access_token": "other-account"}]}).encode()
+    ledger.write_bytes(original)
+    command("initialize")
+    instance_path = state.with_suffix(".instance")
+    inode = instance_path.stat().st_ino
+    with TestClient(http_api.application()) as old:
+        drained = command("drain")
+        assert drained["drain_started_by_this_process"]
+        assert not drained["can_freeze"] and drained["ledger"]["uncertain_balances"] == 1
+        assert post(old).json()["error"]["code"] == "service_maintenance"
+    snapshot = state.read_bytes()
+    replacement = http_api.application()
+    replacement.state.generate = lambda _: [dict(IMAGE)]
+    with TestClient(replacement) as new:
+        assert command("status")["revision"] == drained["revision"]
+        assert new.get("/healthz").status_code == 200
+        assert post(new).json()["error"]["code"] == "service_maintenance"
+        assert state.read_bytes() == snapshot
+        resumed = command("resume")
+        assert resumed["ledger"] == drained["ledger"] and resumed["mode"] == "running"
+        assert post(new).status_code == 200
+    assert ledger.read_bytes() == original
+    assert instance_path.stat().st_ino == inode
 
 
 def test_release_factory_requires_distinct_state_directory(release_env, monkeypatch):
