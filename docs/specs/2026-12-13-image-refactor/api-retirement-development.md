@@ -2,13 +2,15 @@
 
 [项目总览](README.md) · [协议与历史验收](api-migration.md) · [图服 HTTP](api-retirement-http.md) · [网关与调用方](api-retirement-gateway.md) · [测试与计费](api-retirement-testing.md)
 
-**2026 年 12 月 15 日，建议从[实现与学习记录](api-retirement-implementation.md)开始。** 以下五个阶段属于原计划的步骤 7。图服 `7a32c20` 支持单独停用 v1，默认仍只开 v1。网关 `a971341d2` 已有出站统计和独立公开响应断言。两个提交均只在本地。[当日评估](api-migration.md#sys1-内部-v1-退役计划)仍缺实际入口连续统计、可回退网关的 v2 证明和真实交付对账。
+**2026 年 12 月 15 日，sys1 已完成内部 v1 退役。** 各阶段的实际上线结果、零样本例外和业务验收缺口见[实现与学习记录](api-retirement-implementation.md)。
+
+以下五个阶段属于原计划的步骤 7。制定计划时，图服过渡提交 `7a32c20` 支持单独停用 v1，默认仍只开 v1。网关过渡提交 `a971341d2` 已有出站统计和独立公开响应断言。[当时的退役评估](api-migration.md#sys1-内部-v1-退役计划)记录了待补的入口统计、备用网关 v2 验证和交付对账。
 
 只退役图服私网的模型查询、生成和编辑三条 v1 路由。客户端和 NewAPI 仍可按原约定访问网关公开的 `/v1`。图服的 [SQLite 写入与备份](account-pool-rollout.md#中止与回退矩阵)独立管理。HTTP 响应仍支持 JSON 和 SSE。
 
 ## 先跟一笔请求读代码
 
-在[现有用例](../../../tests/test_http_image_v2.py#L48)中选 `generate`、`stream=False`、`n=4`。先遮住断言，预测两组结果。两组都复用合成图片，每组分别调用双版作离线比较。线上同一请求只能发往一个版本。
+在[现行 v2 用例](../../../tests/test_http_image_v2.py#L48)中选 `generate`、`stream=False`、`n=4`。先遮住断言，预测容量用尽与轮询超时的结果。两组均使用合成图片。若要复习当时怎样比较两个版本，可以用 `git show 7a32c20:tests/test_http_image_v2.py` 查看历史离线用例。线上每笔请求只走一个版本。
 
 | 在哪一层看 | 容量用尽 | 结果轮询超时 |
 |---|---|---|
