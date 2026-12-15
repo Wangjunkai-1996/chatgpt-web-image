@@ -238,7 +238,12 @@ docker run --rm --pull=never --network none --read-only --user 10030:10030 \
 完成[容器启动检查](#容器启动检查)后，上传该目录内的归档并校验 SHA-256、镜像身份和源码版本，
 再按下文排空并切换。上传或连接失败后复用同一份已校验的归档。
 
-阶段 2 兼容版的 Compose 后端为 `CGIMG_HTTP_ACCOUNT_BACKEND=json`，三个
+**已完成迁移的 sys1** 只允许 SQLite 写入。重建时保留现场的两份 Compose 文件及
+`./data/http:/data/http:ro`，后端使用 `${CGIMG_HTTP_ACCOUNT_BACKEND:?sys1 requires an explicit SQLite mode}`。
+检查合并配置和实际挂载，确认正常服务为 `sqlite`，旧目录只读，写入许可仍指向最新账本。
+仓库通用模板允许新安装使用 JSON，不能直接覆盖此实例。见[退役记录](../docs/specs/2026-12-13-image-refactor/account-pool-rollout.md#sys1-旧-json-写入退役)。
+
+迁移前的阶段 2 兼容版使用 `CGIMG_HTTP_ACCOUNT_BACKEND=json`，三个
 `CGIMG_HTTP_SQLITE_*` 配置均留空。阶段 3 的隔离验收通过后，按[切换操作单](../docs/specs/2026-12-13-image-refactor/account-pool-rollout.md#阶段-3正式切换操作单)
 使用 `sqlite-readonly` 运行只读验收。配置容器内的绝对目录 `CGIMG_HTTP_SQLITE_DIR`，
 并填入导入回执给出的 `CGIMG_HTTP_SQLITE_LEDGER_ID` 和 `CGIMG_HTTP_SQLITE_BATCH_ID`。
@@ -413,10 +418,13 @@ sudo docker compose exec -T chatgpt-web-image /app/.venv/bin/python -c 'import j
 ```
 
 回退本次首次部署只需 `sudo docker compose stop chatgpt-web-image`；保留 data/secrets。
-后续升级在同一目录保留旧 `.env` 和精确镜像 ID，以旧镜像重建本服务即可回退。
+后续升级保留精确镜像 ID 和对应配置。SQLite 开写后，应用回退使用已验收的兼容镜像和同一份最新账本，
+按[回退矩阵](../docs/specs/2026-12-13-image-refactor/account-pool-rollout.md#中止与回退矩阵)核对许可，禁止恢复旧 JSON 覆盖新写入。
 不运行其他应用的 Compose，不修改 Edge 或 Sub2API 蓝绿配置。
 
 ### JSON 账号池的排空与恢复
+
+以下步骤仅适用于仍使用 JSON 的实例。已迁移的 sys1 不再执行 JSON 初始化、排空或恢复。
 
 启用时设置 `CGIMG_HTTP_RELEASE_STATE=/data/release/state.json`。`/data/release` 由服务用户创建或预置为 `10030:10030`、权限 `0700`，与 HTTP 账号文件目录和 CLI/MCP 目录分开。管理扩展的 HTTP 账本已指向 `/data/http/auth.json`。如果原实例和 CLI/MCP 共用账号目录，先停止旧服务，保持原文件备份，再按已有账号迁移流程建立独立的 HTTP 账本。
 
