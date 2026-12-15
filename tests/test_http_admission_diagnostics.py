@@ -41,14 +41,17 @@ def test_http_busy_snapshot_explains_filtered_rows_without_disclosing_accounts(c
     app.state.generate = dispatcher.generate
     try:
         with TestClient(app) as client:
-            response = client.post("/v1/images/generations", headers={**HEADERS, REQUEST_ID_HEADER: RID.upper()},
+            response = client.post("/v2/images/generations", headers={**HEADERS, REQUEST_ID_HEADER: RID.upper()},
                                    json={"prompt": "private prompt"})
     finally:
         dispatcher.close()
     assert response.status_code == 429
     assert response.headers["Retry-After"] == "10"
-    assert response.json() == {"error": {"param": None, "code": "server_busy", "type": "invalid_request_error",
-                                         "message": "Image workers or eligible accounts are busy."}}
+    assert response.json() == {
+        "error": {"param": None, "code": "server_busy", "type": "invalid_request_error",
+                  "message": "Image workers or eligible accounts are busy."},
+        "summary": {"outcome": "failed", "requested_images": 1, "response_images": 0, "reason": "server_busy"},
+    }
     messages = [r.getMessage() for r in caplog.records if r.name == "cgimg.http_capacity"]
     assert len(messages) == 1
     event = json.loads(messages[0])
@@ -73,10 +76,10 @@ def test_busy_edit_validation_excludes_unread_accounts_and_untrusted_request_id(
     monkeypatch.setattr(http_api, "read_edit_request", hold_validation)
     app = http_api.create_app(KEY)
     with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as callers:
-        first = callers.submit(client.post, "/v1/images/edits", headers=HEADERS)
+        first = callers.submit(client.post, "/v2/images/edits", headers=HEADERS)
         try:
             assert entered.wait(5)
-            response = client.post("/v1/images/edits", headers={**HEADERS, REQUEST_ID_HEADER: "secret-private-id"})
+            response = client.post("/v2/images/edits", headers={**HEADERS, REQUEST_ID_HEADER: "secret-private-id"})
         finally:
             finish.set()
         assert first.result(timeout=5).status_code == 400
@@ -115,7 +118,7 @@ def test_configured_empty_quota_pool_is_ready_but_rejects_dispatch(tmp_path, mon
     with TestClient(http_api.create_app(KEY)) as client:
         ready = client.get("/readyz", headers=HEADERS)
         assert ready.status_code == 200 and ready.json()["accounts"] == 0
-        response = client.post("/v1/images/generations", json={"prompt": "tree"}, headers=HEADERS)
+        response = client.post("/v2/images/generations", json={"prompt": "tree"}, headers=HEADERS)
         assert response.status_code == 429 and response.json()["error"]["code"] == "server_busy"
     admission, = [json.loads(record.getMessage()) for record in caplog.records
                   if record.name == "cgimg.http_capacity"]
@@ -235,7 +238,7 @@ def test_dispatch_and_maintenance_claim_different_accounts(tmp_path, monkeypatch
     monkeypatch.setattr(http_managed, "claim_generation", claim_with_race)
     monkeypatch.setattr(http_dispatch, "run_managed", generate_with_fixture)
     with TestClient(http_api.create_app(KEY)) as client:
-        response = client.post("/v1/images/generations", json={"prompt": "tree"},
+        response = client.post("/v2/images/generations", json={"prompt": "tree"},
                                headers={**HEADERS, REQUEST_ID_HEADER: RID})
     assert response.status_code == 200
     events = [json.loads(record.getMessage()) for record in caplog.records

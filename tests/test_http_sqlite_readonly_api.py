@@ -24,7 +24,7 @@ def acceptance(tmp_path, monkeypatch):
            "CGIMG_HTTP_SQLITE_BATCH_ID": ledger.identity.batch_id,
            "CGIMG_HTTP_ACCOUNT_DIR": str(tmp_path / "staging-json"),
            "CGIMG_SOURCE_INSTANCE": "auth-test", "CGIMG_TARGET_INSTANCE": "image-test",
-           "CGIMG_HTTP_MAINTENANCE_ENABLED": "1", "CGIMG_ENABLE_IMAGE_API_V2": "1"}
+           "CGIMG_HTTP_MAINTENANCE_ENABLED": "1"}
     for name, value in {"CGIMG_API_KEY_FILE": KEY.encode(),
                         "CGIMG_MANAGEMENT_KEY_FILE": b"m" * 32,
                         "CGIMG_MANAGEMENT_DIGEST_KEY_FILE": DIGEST}.items():
@@ -68,13 +68,12 @@ def test_factory_reads_sqlite_and_rejects_all_business_writes(acceptance, monkey
         ready_response = client.get("/readyz", headers=HEADERS)
         assert ready_response.status_code == 503
         assert ready_response.json()["error"]["code"] == "service_maintenance"
-        for version in (1, 2):
-            assert client.get(f"/v{version}/models", headers=HEADERS).status_code == 200
-            for route in ("generate", "edit"):
-                assert post(client, version, route, headers={}).status_code == 401
-                response = post(client, version, route, stream=True)
-                assert response.status_code == 503
-                assert response.json()["error"]["code"] == "service_maintenance"
+        assert client.get("/v2/models", headers=HEADERS).status_code == 200
+        for route in ("generate", "edit"):
+            assert post(client, route, headers={}).status_code == 401
+            response = post(client, route, stream=True)
+            assert response.status_code == 503
+            assert response.json()["error"]["code"] == "service_maintenance"
 
         denied = client.put(PUT, headers=management_headers, content="not JSON")
         assert denied.status_code == 503 and denied.json() == {"code": "service_maintenance"}

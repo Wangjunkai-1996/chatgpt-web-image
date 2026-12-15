@@ -1,4 +1,4 @@
-"""Compare v1 partial responses and retained diagnostics for migration evaluation."""
+"""Exercise v2 partial responses and retained diagnostics for each stop reason."""
 import json
 import time
 from types import SimpleNamespace
@@ -24,7 +24,7 @@ SCENARIOS = {
 
 @pytest.mark.parametrize("route", ["generate", "edit"])
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
-def test_v1_partial_reason_stays_in_retained_diagnostics(route, stream, make_dispatcher, monkeypatch, tmp_path):
+def test_v2_partial_reason_matches_retained_diagnostics(route, stream, make_dispatcher, monkeypatch, tmp_path):
     archive = tmp_path / "events"
     monkeypatch.setenv("CGIMG_IMAGE_EVENT_LOG_DIR", str(archive))
     monkeypatch.setenv("CGIMG_TASK_TIMEOUT", "30")
@@ -36,7 +36,7 @@ def test_v1_partial_reason_stays_in_retained_diagnostics(route, stream, make_dis
     app.state.accounts = lambda: [object()]
     png = completed_image()
     worker_image = png if stream else {"b64_json": png["b64_json"]}
-    responses = []
+    headers_by_reason = []
 
     with TestClient(app) as client:
         for request_id, reason in SCENARIOS.items():
@@ -57,25 +57,25 @@ def test_v1_partial_reason_stays_in_retained_diagnostics(route, stream, make_dis
                 response = edit(client, headers=headers,
                                 fields={"prompt": PROMPT, "n": 4, "stream": str(stream).lower()})
             else:
-                response = client.post("/v1/images/generations", headers=headers,
+                response = client.post("/v2/images/generations", headers=headers,
                                        json={"model": "gpt-image-2", "prompt": PROMPT, "n": 4, "stream": stream})
-            responses.append(response)
+            headers_by_reason.append({name: value for name, value in response.headers.items()
+                                      if name != "content-length"})
             assert len(calls) == (2 if reason == "no_eligible_accounts" else 3)
             assert not any(dispatcher.activity().values())
-
-    capacity, timeout = responses
-    assert capacity.content == timeout.content
-    assert capacity.headers == timeout.headers
-    for response in responses:
-        assert response.status_code == 200
-        assert "retry-after" not in response.headers
-        if stream:
-            event_type = "image_edit.completed" if route == "edit" else "image_generation.completed"
-            assert_completed(response, event_type, [png, png])
-            payloads = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
-            assert [event["created_at"] for event in payloads] == [CREATED, CREATED]
-        else:
-            assert response.json() == {"created": CREATED, "data": [worker_image, worker_image]}
+            assert response.status_code == 200
+            assert "retry-after" not in response.headers
+            wire_reason = "capacity" if reason == "no_eligible_accounts" else "result_timeout"
+            summary = {"outcome": "partial", "requested_images": 4, "response_images": 2, "reason": wire_reason}
+            if stream:
+                event_type = "image_edit.completed" if route == "edit" else "image_generation.completed"
+                assert_completed(response, event_type, [png, png], summary=summary)
+                payloads = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+                assert [event["created_at"] for event in payloads if event["type"] == event_type] == [CREATED, CREATED]
+            else:
+                assert response.json() == {"created": CREATED, "data": [worker_image, worker_image], "summary": summary}
+    capacity, timeout = headers_by_reason
+    assert capacity == timeout
 
     raw = (archive / "events.jsonl").read_text()
     assert all(secret not in raw for secret in (PROMPT, KEY, "token-0", "user-0@example.test", png["b64_json"]))

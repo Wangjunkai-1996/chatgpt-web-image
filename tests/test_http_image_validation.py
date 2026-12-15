@@ -10,7 +10,7 @@ from tests.test_http_edits import HEADERS, api, picture, post as post_edit
 def post_image(client, endpoint, fields):
     if endpoint == "edits":
         return post_edit(client, fields=fields)
-    return client.post("/v1/images/generations", headers=HEADERS, json={"prompt": "Draw", **fields})
+    return client.post("/v2/images/generations", headers=HEADERS, json={"prompt": "Draw", **fields})
 
 
 @pytest.mark.parametrize("endpoint", ["generations", "edits"])

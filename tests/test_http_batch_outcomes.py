@@ -18,6 +18,8 @@ DEADLINE = (dispatch.RequestDeadlineExceeded, 504, "image_request_timeout")
 POLL = (dispatch.ImageResultError, 502, "image_request_timeout")
 MISSING = (dispatch.ImageResultError, 502, "image_result_missing")
 MIXED = "mixed_worker_errors"
+PARTIAL_REASONS = {"worker_failed": "unknown", "submit_failed": "processing_failed", MIXED: "mixed",
+                   "request_deadline": "request_deadline", "result_poll_timeout": "result_timeout"}
 
 
 def image(color, stream):
@@ -137,13 +139,15 @@ def test_batch_outcome(api, make_dispatcher, monkeypatch, caplog, route, stream,
     else:
         status, code = 200, None
         assert actual == expected
+        batch_summary = {"outcome": "partial" if stop else "complete", "requested_images": count,
+                         "response_images": len(expected), "reason": PARTIAL_REASONS[stop] if stop else None}
         if stream:
             event = "image_edit.completed" if route == "edit" else "image_generation.completed"
-            assert_completed(response, event, expected)
+            assert_completed(response, event, expected, summary=batch_summary)
         else:
             body = response.json()
             assert response.status_code == 200 and type(body["created"]) is int
-            assert body == {"created": body["created"], "data": expected}
+            assert body == {"created": body["created"], "data": expected, "summary": batch_summary}
 
     summary = admission(caplog)
     assert ("stop_reason" in summary) == (stop is not None)

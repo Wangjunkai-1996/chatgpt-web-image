@@ -15,7 +15,7 @@ from tests.test_http_api import HEADERS, KEY, api
 from tests.test_http_edits import post as edit
 from tests.test_http_image_sse import completed_image
 
-GENERATE = "/v1/images/generations"
+GENERATE = "/v2/images/generations"
 
 
 def results(caplog):
@@ -47,9 +47,9 @@ def test_only_authenticated_image_responses_log_and_use_public_errors(api, caplo
     assert client.post(GENERATE, json={"prompt": "tree"}).status_code == 401
     assert client.post(GENERATE, headers={**HEADERS, "Content-Type": "application/json"},
                        content=b"{").status_code == 400
-    assert client.get("/v1/models", headers=HEADERS).status_code == 200
+    assert client.get("/v2/models", headers=HEADERS).status_code == 200
     assert client.post(GENERATE, headers=HEADERS, json={"n": 0}).status_code == 400
-    assert client.post("/v1/images/edits", headers=HEADERS, json={"prompt": "tree"}).status_code == 400
+    assert client.post("/v2/images/edits", headers=HEADERS, json={"prompt": "tree"}).status_code == 400
     app.state.generate = lambda _: [{"b64_json": "private worker response"}]
     assert edit(client, headers={**HEADERS, REQUEST_ID_HEADER: "private id"},
                 fields={"stream": "true", "n": 2}).status_code == 502

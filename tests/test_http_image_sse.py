@@ -1,4 +1,4 @@
-"""Public image stream contracts with in-process workers and ASGI transport."""
+"""Private v2 image stream contracts with in-process workers and ASGI transport."""
 import asyncio
 import base64
 import io
@@ -21,17 +21,16 @@ def completed_image(fmt="png", color="red"):
     return {"b64_json": base64.b64encode(raw).decode("ascii"), "size": "4x4", "output_format": fmt}
 
 
-def assert_completed(response, event_type, images, *, summary=None):
+def assert_completed(response, event_type, images, *, summary):
     assert response.status_code == 200
     assert response.headers["content-type"].split(";")[0] == "text/event-stream"
     assert "no-cache" in response.headers["cache-control"]
     blocks = response.content.replace(b"\r\n", b"\n").decode().split("\n\n")
     assert blocks[-2:] == ["data: [DONE]", ""]
-    if summary is not None:
-        event, data = blocks.pop(-3).splitlines()
-        assert event == "event: image_batch.completed"
-        assert data.startswith("data: ")
-        assert json.loads(data[6:]) == {"type": "image_batch.completed", "summary": summary}
+    event, data = blocks.pop(-3).splitlines()
+    assert event == "event: image_batch.completed"
+    assert data.startswith("data: ")
+    assert json.loads(data[6:]) == {"type": "image_batch.completed", "summary": summary}
     assert len(blocks) == len(images) + 2
     for block, image in zip(blocks, images):
         event, data = block.splitlines()
@@ -62,24 +61,28 @@ def test_sse_delivers_one_event_per_finished_image(api, route, fmt, count):
     if route == "edit":
         response = edit(client, headers=HEADERS, fields={"model": "gpt-image-2.6-flare", "stream": "true",
                                                          "partial_images": "0", "output_format": fmt})
-        assert_completed(response, "image_edit.completed", images)
+        assert_completed(response, "image_edit.completed", images, summary={
+            "outcome": "complete", "requested_images": 1, "response_images": 1, "reason": None,
+        })
     else:
         fields = {"partial_images": 0} if count == 4 else {}
         response = post(client, stream=True, n=4, **fields)
-        assert_completed(response, "image_generation.completed", images)
+        assert_completed(response, "image_generation.completed", images, summary={
+            "outcome": "complete" if count == 4 else "partial", "requested_images": 4,
+            "response_images": count, "reason": None if count == 4 else "unknown",
+        })
     assert len(calls) == 1
     assert calls[0].stream is True
 
 
-@pytest.mark.parametrize("version", [1, 2])
-def test_png_spanning_transport_chunks_remains_one_sse_event(version):
+def test_png_spanning_transport_chunks_remains_one_sse_event():
     pixels = random.Random(7).randbytes(256 * 256 * 3)
     buffer = io.BytesIO()
     Image.frombytes("RGB", (256, 256), pixels).save(buffer, format="PNG", compress_level=0)
     encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
     assert len(encoded) > 256 * 1024 and "+" in encoded and "/" in encoded and encoded.endswith("=")
     result = {"size": "256x256", "output_format": "png", "b64_json": encoded}
-    app = create_app(KEY, enable_v2=True)
+    app = create_app(KEY)
     app.state.accounts = lambda: [object()]
     app.state.generate = lambda payload: [result]
     chunk_sizes = []
@@ -93,11 +96,11 @@ def test_png_spanning_transport_chunks_remains_one_sse_event(version):
         await app(scope, receive, observe)
 
     with TestClient(observed_app) as client:
-        response = client.post(f"/v{version}/images/generations", headers=HEADERS,
+        response = client.post("/v2/images/generations", headers=HEADERS,
                                json={"prompt": "local", "stream": True})
     assert max(chunk_sizes) < len(encoded)
     summary = {"outcome": "complete", "requested_images": 1, "response_images": 1, "reason": None}
-    assert_completed(response, "image_generation.completed", [result], summary=summary if version == 2 else None)
+    assert_completed(response, "image_generation.completed", [result], summary=summary)
 
 
 @pytest.mark.parametrize("route", ["generation", "edit"])
@@ -132,12 +135,11 @@ def test_entire_batch_is_checked_before_sending_stream_headers(api, broken):
 
 
 @pytest.mark.parametrize("disconnect_after", [1, 2])
-@pytest.mark.parametrize("version", [1, 2])
-def test_late_headers_and_disconnect_under_backpressure(disconnect_after, version, caplog):
+def test_late_headers_and_disconnect_under_backpressure(disconnect_after, caplog):
     caplog.set_level("INFO", logger="uvicorn.error")
 
     async def exercise():
-        app = create_app(KEY, enable_v2=True)
+        app = create_app(KEY)
         app.state.accounts = lambda: [object()]
         started, stopped_reading = asyncio.Event(), asyncio.Event()
         finish_generation = threading.Event()
@@ -152,10 +154,10 @@ def test_late_headers_and_disconnect_under_backpressure(disconnect_after, versio
 
         app.state.generate = generate
         incoming = asyncio.Queue()
-        payload = {"prompt": "local", "stream": True, "n": 4 if version == 2 else 2}
+        payload = {"prompt": "local", "stream": True, "n": 4}
         await incoming.put({"type": "http.request", "body": json.dumps(payload).encode()})
         scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "method": "POST",
-                 "path": f"/v{version}/images/generations", "query_string": b"",
+                 "path": "/v2/images/generations", "query_string": b"",
                  "headers": [(b"authorization", HEADERS["Authorization"].encode()),
                              (b"content-type", b"application/json")]}
         statuses, body = [], bytearray()
@@ -185,7 +187,7 @@ def test_late_headers_and_disconnect_under_backpressure(disconnect_after, versio
                 await incoming.put({"type": "http.disconnect"})
                 await request
             assert len(calls) == 1
-            row = app.state.protocol_stats.snapshot()["routes"][f"v{version}.generate"]
+            row = app.state.protocol_stats.snapshot()["routes"]["v2.generate"]
             assert row["outcomes"] == {"disconnect": 1}
             assert sum(r.getMessage().startswith('{"event":"image_request_result"') for r in caplog.records) == 1
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:

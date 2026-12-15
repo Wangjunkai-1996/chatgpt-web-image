@@ -47,7 +47,7 @@ def test_128_http_requests_keep_health_responsive_and_reject_overflow():
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
                 async def generate():
-                    return await client.post("/v1/images/generations", headers=HEADERS,
+                    return await client.post("/v2/images/generations", headers=HEADERS,
                                              json={"prompt": "local test", "n": 1})
 
                 requests = [asyncio.create_task(generate()) for _ in range(128)]
@@ -60,7 +60,7 @@ def test_128_http_requests_keep_health_responsive_and_reject_overflow():
                     health = await asyncio.wait_for(client.get("/healthz"), 2)
                     assert time.monotonic() - started < 2
                     assert health.status_code == 200 and health.json() == {"status": "ok"}
-                    models = await asyncio.wait_for(client.get("/v1/models", headers=HEADERS), 2)
+                    models = await asyncio.wait_for(client.get("/v2/models", headers=HEADERS), 2)
                     assert models.status_code == 200
                     overflow = await asyncio.wait_for(generate(), 2)
                     assert overflow.status_code == 429
@@ -160,7 +160,7 @@ def test_initial_wait_preserves_health_and_shared_deadline(monkeypatch, caplog, 
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
                 async def generate(index):
                     headers = {**HEADERS, REQUEST_ID_HEADER: request_ids[index]}
-                    return await client.post("/v1/images/generations", headers=headers,
+                    return await client.post("/v2/images/generations", headers=headers,
                                              json={"prompt": "local test", "n": 1})
 
                 async def ready():

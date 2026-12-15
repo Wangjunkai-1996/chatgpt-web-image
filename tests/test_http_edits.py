@@ -40,7 +40,7 @@ def post(client, *, images=None, fields=None, extra=(), headers=HEADERS):
     values = {"model": "gpt-image-2.5-sunburst", "prompt": "Edit these references", **(fields or {})}
     parts = [(key, (None, str(value))) for key, value in values.items()]
     parts += images if images is not None else [("image", ("reference.png", picture(), "image/png"))]
-    return client.post("/v1/images/edits", headers=headers, files=[*parts, *extra])
+    return client.post("/v2/images/edits", headers=headers, files=[*parts, *extra])
 
 
 @pytest.mark.parametrize("field,count", [("image", 1), ("image", 8), ("image[]", 2)])
@@ -187,13 +187,13 @@ def test_upload_resources_are_bounded(api, monkeypatch, limit, value, count, sta
 def test_authentication_and_json_edits_rejection(api):
     _, client, seen = api
     assert post(client, fields={"stream": "true"}, headers={}).status_code == 401
-    assert client.post("/v1/images/edits", headers=HEADERS, json={"prompt": "edit", "image": "https://invalid.test/a"}).status_code == 400
+    assert client.post("/v2/images/edits", headers=HEADERS, json={"prompt": "edit", "image": "https://invalid.test/a"}).status_code == 400
     assert seen == []
 
 
 def test_generations_cannot_accept_internal_references(api):
     _, client, seen = api
-    response = client.post("/v1/images/generations", headers=HEADERS,
+    response = client.post("/v2/images/generations", headers=HEADERS,
                            json={"prompt": "edit", "reference_images": ["data:image/png;base64,aA=="]})
     assert response.status_code == 400
     assert seen == []
@@ -234,7 +234,7 @@ def test_spooled_uploads_close_on_success_and_incomplete_multipart(api, monkeypa
             b'Content-Type: image/png\r\n\r\n' + picture())
     if not truncated:
         body += b'\r\n--boundary--\r\n'
-    response = client.post("/v1/images/edits", headers={**HEADERS, "Content-Type": "multipart/form-data; boundary=boundary"}, content=body)
+    response = client.post("/v2/images/edits", headers={**HEADERS, "Content-Type": "multipart/form-data; boundary=boundary"}, content=body)
     assert response.status_code == (400 if truncated else 200)
     assert bool(seen) is not truncated
     assert parsed[0]._files_to_close_on_error

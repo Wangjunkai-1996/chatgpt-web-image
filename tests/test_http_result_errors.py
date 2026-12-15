@@ -1,4 +1,4 @@
-"""Lock the public v1 error contract before any image stream starts."""
+"""Lock the private v2 error contract before any image stream starts."""
 import pytest
 
 from cgimg.http_image_trace import ImageResultError, RESULT_ERROR_CODES
@@ -15,7 +15,7 @@ EXPECTED = {
     "local_file_required": (
         422, "image_local_file_required", "invalid_request_error", "prompt",
         "The upstream needs a local file or project to fulfill the prompt. "
-        "Describe the image directly, upload a reference image through /v1/images/edits, "
+        "Describe the image directly, upload a reference image through the image edits endpoint, "
         "or run the local project and save its output on your device.",
     ),
     "text_only_response": (
@@ -67,7 +67,10 @@ def _assert_failure(api, caplog, route, stream, reason, expected):
     assert response.status_code == status
     assert response.headers["content-type"] == "application/json"
     assert {"retry-after", "www-authenticate", "param"}.isdisjoint(response.headers)
-    assert response.json() == {"error": {"type": kind, "code": code, "param": param, "message": message}}
+    assert response.json() == {
+        "error": {"type": kind, "code": code, "param": param, "message": message},
+        "summary": {"outcome": "failed", "requested_images": 1, "response_images": 0, "reason": code},
+    }
 
     event, = results(caplog)
     assert event.pop("duration_ms") >= 0

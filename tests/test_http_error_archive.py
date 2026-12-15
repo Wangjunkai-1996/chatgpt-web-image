@@ -16,7 +16,7 @@ from cgimg.http_image_trace import ImageResultError, REQUEST_ID_HEADER
 from tests.test_http_api import HEADERS, KEY
 from tests.test_http_dispatch import accounts
 
-PATH = "/v1/images/generations"
+PATH = "/v2/images/generations"
 RID = "70f719c3-f06d-4f60-b06d-4f69c9c670fc"
 
 
@@ -85,7 +85,7 @@ def test_clean_success_excluded_and_retry_history_survives_restart(tmp_path, mon
         assert client.post(PATH, json={"prompt": "private", "n": 2}, headers=HEADERS).status_code == 200
     with TestClient(create_app(KEY)) as client:
         assert client.post(PATH, json={"prompt": "private", "size": "bad"}, headers=HEADERS).status_code == 400
-        assert client.post("/v1/images/edits", json={}, headers=HEADERS).status_code == 400
+        assert client.post("/v2/images/edits", json={}, headers=HEADERS).status_code == 400
         assert client.post(PATH, json={"prompt": "private"}).status_code == 401
     summary = report(directory)
     assert summary["totals"] == {"failed": 2, "partial": 1, "recovered": 1, "no_result": 0}

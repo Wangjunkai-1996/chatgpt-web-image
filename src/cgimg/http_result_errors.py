@@ -22,7 +22,7 @@ RESULT_ERRORS = {
     "local_file_required": ResultErrorSpec(
         422, "image_local_file_required",
         "The upstream needs a local file or project to fulfill the prompt. "
-        "Describe the image directly, upload a reference image through /v1/images/edits, "
+        "Describe the image directly, upload a reference image through the image edits endpoint, "
         "or run the local project and save its output on your device.",
         param="prompt",
     ),

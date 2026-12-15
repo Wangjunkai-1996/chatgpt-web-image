@@ -1,9 +1,10 @@
-"""Verify private HTTP routes independently of image business events."""
+"""Verify retired v1 paths remain visible to the protocol counters."""
 import pytest
 from fastapi.testclient import TestClient
 
 from cgimg import http_api
-from tests.test_http_api import HEADERS, IMAGE, KEY, MODELS
+from tests.test_http_api import HEADERS, IMAGE, KEY
+from tests.test_http_edits import picture
 from tests.test_http_image_v2 import post
 from tests.test_http_protocol_window import check
 from tests.test_http_request_logging import results
@@ -15,96 +16,77 @@ def isolate_http_events(monkeypatch):
 
 
 def test_early_requests_are_visible_without_dispatch_or_image_events(caplog):
-    app = http_api.create_app(KEY, enable_v2=True)
+    app = http_api.create_app(KEY)
     app.state.generate = lambda _: pytest.fail("unexpected dispatch")
     caplog.set_level("INFO", logger="uvicorn.error")
     with TestClient(app) as client:
-        assert client.get("/v1/models", headers=HEADERS).status_code == 200
-        assert post(client, 2, "generate", headers={}).status_code == 401
+        assert client.get("/v2/models", headers=HEADERS).status_code == 200
+        assert post(client, "generate", headers={}).status_code == 401
         assert client.post("/v2/images/generations", content=b"{",
                            headers={**HEADERS, "Content-Type": "application/json"}).status_code == 400
         assert client.get("/healthz").status_code == 200
     counts = app.state.protocol_stats.snapshot()["routes"]
-    assert counts["v1.models"]["outcomes"] == {"2xx": 1}
+    assert counts["v2.models"]["outcomes"] == {"2xx": 1}
     assert counts["v2.generate"]["outcomes"] == {"4xx": 2}
     assert sum(row["entered"] for row in counts.values()) == 3
     assert all(row["finished"] == row["entered"] and row["in_flight"] == 0 for row in counts.values())
     assert results(caplog) == []
 
 
-@pytest.mark.parametrize("versions", [(1,), (1, 2), (2,)])
-def test_route_matrix(versions, monkeypatch, caplog):
-    calls = []
-    app = http_api.create_app(KEY, enable_v1=1 in versions, enable_v2=2 in versions)
-    app.state.accounts = lambda: [object()]
-    app.state.generate = lambda payload: calls.append(payload.n) or [IMAGE]
-    read = http_api.read_edit_request
-    uploads = []
+@pytest.mark.parametrize("legacy_env", [None, ("1", "0")], ids=["defaults", "old-switches"])
+def test_factory_retains_v1_counters_without_registering_legacy_routes(tmp_path, monkeypatch, caplog, legacy_env):
+    key = tmp_path / "synthetic"
+    key.write_text(KEY, encoding="ascii")
+    monkeypatch.setenv("CGIMG_API_KEY_FILE", str(key))
+    monkeypatch.setenv("CGIMG_HTTP_ACCOUNT_BACKEND", "json")
+    monkeypatch.delenv("CGIMG_HTTP_RELEASE_STATE", raising=False)
+    monkeypatch.setattr(http_api.http_management_api.Settings, "from_env", lambda: None)
+    for index, name in enumerate(("CGIMG_ENABLE_IMAGE_API_V1", "CGIMG_ENABLE_IMAGE_API_V2")):
+        if legacy_env is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, legacy_env[index])
 
-    async def record_upload(request, model):
-        uploads.append(request.url.path)
-        return await read(request, model)
+    def unexpected(*_args):
+        pytest.fail("retired route reached the upload reader or dispatch")
 
-    monkeypatch.setattr(http_api, "read_edit_request", record_upload)
+    app = http_api.application()
+    app.state.generate = unexpected
+    monkeypatch.setattr(http_api, "read_edit_request", unexpected)
     caplog.set_level("INFO", logger="uvicorn.error")
     with TestClient(app, follow_redirects=False) as client:
-        for version in (1, 2):
-            models = client.get(f"/v{version}/models", headers=HEADERS)
-            generate = post(client, version, "generate", count=1)
-            edit = post(client, version, "edit", count=1)
-            enabled = version in versions
-            for operation, response in zip(("models", "generate", "edit"), (models, generate, edit)):
-                assert response.status_code == (200 if enabled else 404)
-                assert ("summary" in response.json()) == (enabled and version == 2 and operation != "models")
-                row = app.state.protocol_stats.snapshot()["routes"][f"v{version}.{operation}"]
-                assert row["outcomes"] == {("2xx" if enabled else "404"): 1}
-            if enabled:
-                assert [item["id"] for item in models.json()["data"]] == MODELS
-                assert generate.json()["data"] == edit.json()["data"] == [IMAGE]
-    assert uploads == [f"/v{version}/images/edits" for version in versions]
-    assert len(calls) == len(results(caplog)) == len(versions) * 2
+        legacy = {
+            "models": client.get("/v1/models", headers=HEADERS),
+            "generate": client.post("/v1/images/generations", headers=HEADERS, json={"prompt": "tree"}),
+            "edit": client.post("/v1/images/edits", headers=HEADERS, data={"prompt": "edit"},
+                                files={"image": ("ref.png", picture(), "image/png")}),
+        }
+        assert all(response.status_code == 404 and "summary" not in response.json()
+                   for response in legacy.values())
+        assert client.get("/v2/models", headers=HEADERS).status_code == 200
+    counts = app.state.protocol_stats.snapshot()["routes"]
+    for operation in legacy:
+        assert counts[f"v1.{operation}"] == {
+            "entered": 1, "finished": 1, "in_flight": 0, "outcomes": {"404": 1},
+        }
+    assert results(caplog) == []
 
 
-def test_disable_and_restore_with_real_protocol_reports(caplog):
-    """Audit each app lifetime separately, including a rejected legacy request."""
+@pytest.mark.parametrize("legacy", [False, True])
+def test_protocol_window_reports_rejected_legacy_traffic(caplog, legacy):
     caplog.set_level("INFO", logger="uvicorn.error")
-    for enabled, legacy_status in ((True, 200), (False, None), (False, 404), (True, 200)):
-        caplog.clear()
-        calls = []
-        app = http_api.create_app(KEY, enable_v1=enabled, enable_v2=True)
-        app.state.accounts = lambda: [object()]
-        app.state.generate = lambda payload: calls.append(payload.n) or [IMAGE]
-        with TestClient(app, follow_redirects=False) as client:
-            for operation in ("generate", "edit"):
-                assert post(client, 2, operation, count=1).json()["data"] == [IMAGE]
-            if legacy_status:
-                assert post(client, 1, "generate", count=1).status_code == legacy_status
+    calls = []
+    app = http_api.create_app(KEY)
+    app.state.accounts = lambda: [object()]
+    app.state.generate = lambda payload: calls.append(payload.n) or [IMAGE]
+    with TestClient(app, follow_redirects=False) as client:
+        for operation in ("generate", "edit"):
+            assert post(client, operation, count=1).json()["data"] == [IMAGE]
+        if legacy:
+            assert client.post("/v1/images/generations", headers=HEADERS, json={"prompt": "tree"}).status_code == 404
 
-        assert calls == [1] * (3 if enabled else 2)
-        report = check(*caplog.messages, exit_code=int(legacy_status is not None))
-        assert report["status"] == ("v1_observed" if legacy_status else "window_checked")
-        assert report["entered"]["v1.generate"] == int(legacy_status is not None)
-        assert report["v2_new_2xx_min"] == 2
-
-
-def test_no_protocol_rejected_before_dispatcher(monkeypatch):
-    monkeypatch.setattr(http_api, "Dispatcher", lambda **kw: pytest.fail("dispatcher was allocated"))
-    with pytest.raises(RuntimeError, match="at least one"):
-        http_api.create_app(KEY, enable_v1=False, enable_v2=False)
-
-
-def test_factory_disable_restore_and_bad_configuration(tmp_path, monkeypatch):
-    key = tmp_path / "synthetic"
-    key.write_text(KEY)
-    monkeypatch.setenv("CGIMG_API_KEY_FILE", str(key))
-    monkeypatch.setattr(http_api.http_management_api.Settings, "from_env", lambda: None)
-    monkeypatch.setenv("CGIMG_ENABLE_IMAGE_API_V2", "1")
-    for value in ("0", "1"):
-        monkeypatch.setenv("CGIMG_ENABLE_IMAGE_API_V1", value)
-        with TestClient(http_api.application()) as client:
-            assert client.get("/v1/models", headers=HEADERS).status_code == (404 if value == "0" else 200)
-            assert client.get("/v2/models", headers=HEADERS).status_code == 200
-    for value in ("", "off", " 0"):
-        monkeypatch.setenv("CGIMG_ENABLE_IMAGE_API_V1", value)
-        with pytest.raises(RuntimeError, match="CGIMG_ENABLE_IMAGE_API_V1"):
-            http_api.application()
+    assert calls == [1, 1]
+    report = check(*caplog.messages, exit_code=int(legacy))
+    assert report["status"] == ("v1_observed" if legacy else "window_checked")
+    assert report["entered"]["v1.generate"] == int(legacy)
+    assert report["v2_new_2xx_min"] == 2

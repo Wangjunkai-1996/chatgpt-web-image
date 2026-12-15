@@ -133,11 +133,13 @@ def test_capacity_before_or_after_an_image(api, make_dispatcher, monkeypatch, ca
     else:
         assert response.status_code == 200 and "retry-after" not in response.headers
         assert event["outcome"] == "partial" and event["response_images"] == 1
+        summary = {"outcome": "partial", "requested_images": 2, "response_images": 1, "reason": "capacity"}
         if stream:
             name = "image_edit.completed" if route == "edit" else "image_generation.completed"
-            assert_completed(response, name, [item])
+            assert_completed(response, name, [item], summary=summary)
         else:
             assert response.json()["data"] == [item]
+            assert response.json()["summary"] == summary
 
 
 @pytest.mark.parametrize("scenario", ["rejected", "partial", "quota_rejected"])

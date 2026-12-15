@@ -34,11 +34,10 @@ class Gate:
             self.active -= 1
 
 
-@pytest.mark.parametrize("version", [1, 2])
 @pytest.mark.parametrize("route", ["generate", "edit"])
-def test_image_maintenance_rejects_after_authentication_before_work(version, route, monkeypatch, caplog):
+def test_image_maintenance_rejects_after_authentication_before_work(route, monkeypatch, caplog):
     gate = Gate(accepting=False)
-    app = http_api.create_app(KEY, enable_v2=True, release_gate=gate)
+    app = http_api.create_app(KEY, release_gate=gate)
     app.state.generate = lambda _: pytest.fail("maintenance request reached dispatch")
 
     async def unexpected_upload(*_args):
@@ -47,21 +46,18 @@ def test_image_maintenance_rejects_after_authentication_before_work(version, rou
     monkeypatch.setattr(http_api, "read_edit_request", unexpected_upload)
     caplog.set_level("INFO", logger="uvicorn.error")
     client = TestClient(app)
-    assert post(client, version, route, headers={}).status_code == 401
-    assert client.get(f"/v{version}/models", headers=HEADERS).status_code == 200
+    assert post(client, route, headers={}).status_code == 401
+    assert client.get("/v2/models", headers=HEADERS).status_code == 200
     assert client.get("/healthz").status_code == 200
     assert gate.checks == 0
 
-    response = post(client, version, route, stream=True)
+    response = post(client, route, stream=True)
     assert response.status_code == 503
     assert response.headers["content-type"] == "application/json"
     body = response.json()
     assert body["error"]["code"] == "service_maintenance"
-    if version == 2:
-        assert body["summary"] == {"outcome": "failed", "requested_images": None,
-                                   "response_images": 0, "reason": "service_maintenance"}
-    else:
-        assert set(body) == {"error"}
+    assert body["summary"] == {"outcome": "failed", "requested_images": None,
+                               "response_images": 0, "reason": "service_maintenance"}
     event, = [json.loads(record.getMessage()) for record in caplog.records
               if record.getMessage().startswith('{"event":"image_request_result"')]
     assert (event["http_status"], event["error_code"]) == (503, "service_maintenance")
@@ -106,7 +102,7 @@ def test_admitted_edit_leaves_on_upload_disconnect():
         app = http_api.create_app(KEY, release_gate=gate)
         app.state.accounts = lambda: [object()]
         app.state.generate = lambda _: pytest.fail("disconnected edit reached dispatch")
-        path = "/v1/images/edits"
+        path = "/v2/images/edits"
         scope = {"type": "http", "method": "POST", "path": path, "query_string": b"", "headers": [
             (b"authorization", HEADERS["Authorization"].encode()),
             (b"content-type", b"multipart/form-data; boundary=boundary"),
@@ -146,7 +142,7 @@ def test_admitted_request_stays_active_during_send(delivery):
         await incoming.put({"type": "http.request", "body": json.dumps({
             "prompt": "Synthetic image", "stream": delivery != "json",
         }).encode()})
-        path = "/v1/images/generations"
+        path = "/v2/images/generations"
         scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "method": "POST",
                  "path": path, "query_string": b"", "headers": [
                      (b"authorization", HEADERS["Authorization"].encode()), (b"content-type", b"application/json"),

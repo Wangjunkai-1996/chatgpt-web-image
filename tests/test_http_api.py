@@ -28,7 +28,7 @@ def api():
 
 def post(client, **fields):
     return client.post(
-        "/v1/images/generations", headers=HEADERS,
+        "/v2/images/generations", headers=HEADERS,
         json={"model": "gpt-image-2", "prompt": "Draw a tree", **fields},
     )
 
@@ -43,7 +43,7 @@ def assert_error(response, status):
 def test_health_and_authenticated_models(api):
     _, client = api
     assert client.get("/healthz").json()["status"] == "ok"
-    response = client.get("/v1/models", headers=HEADERS)
+    response = client.get("/v2/models", headers=HEADERS)
     assert response.status_code == 200
     assert [model["id"] for model in response.json()["data"]] == MODELS
 
@@ -62,9 +62,9 @@ def test_api_requires_bearer_without_running_engine(api, authorization):
     app, client = api
     app.state.generate = lambda payload: pytest.fail("unauthorized generation")
     headers = {} if authorization is None else {"Authorization": authorization}
-    for path in ("/v1/models", "/readyz"):
+    for path in ("/v2/models", "/readyz"):
         assert_error(client.get(path, headers=headers), 401)
-    assert_error(client.post("/v1/images/generations", headers=headers,
+    assert_error(client.post("/v2/images/generations", headers=headers,
                              json={"prompt": "Draw a tree"}), 401)
 
 
@@ -103,7 +103,7 @@ def test_invalid_requests_fail_before_engine(api, fields):
 
 def test_invalid_json_uses_openai_error_shape(api):
     _, client = api
-    response = client.post("/v1/images/generations", headers=HEADERS,
+    response = client.post("/v2/images/generations", headers=HEADERS,
                            content="{not json")
     assert_error(response, 400)
 

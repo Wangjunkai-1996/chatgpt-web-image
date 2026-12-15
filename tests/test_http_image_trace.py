@@ -28,7 +28,7 @@ def test_request_id_does_not_enter_worker_body_or_http_response(api, editing, he
     if editing:
         response = edit(client, headers=headers)
     else:
-        response = client.post("/v1/images/generations", headers=headers, json={"prompt": "generate"})
+        response = client.post("/v2/images/generations", headers=headers, json={"prompt": "generate"})
     payload, = seen
     assert payload._sub2api_request_id == (REQUEST_ID if header == REQUEST_ID.upper() else None)
     assert response.status_code == 502
@@ -123,7 +123,7 @@ def test_empty_worker_result_returns_safe_http_error(api, monkeypatch, caplog, r
     if route == "edit":
         response = edit(client, headers=headers, fields={"stream": "true"})
     else:
-        response = client.post("/v1/images/generations", headers=headers,
+        response = client.post("/v2/images/generations", headers=headers,
                                json={"prompt": "private prompt", "stream": route == "stream"})
     assert response.status_code == status
     assert response.headers["content-type"] == "application/json"

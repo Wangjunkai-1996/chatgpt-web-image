@@ -31,11 +31,11 @@ def test_routes_run_the_local_model(monkeypatch, edit):
     app.state.generate = http_generate.generate_images
     with TestClient(app) as client:
         if edit:
-            response = client.post("/v1/images/edits", headers=headers,
+            response = client.post("/v2/images/edits", headers=headers,
                                    data={"prompt": "Edit", "size": "96x96", "upscale": "true"},
                                    files={"image": ("reference.png", raw, "image/png")})
         else:
-            response = client.post("/v1/images/generations", headers=headers, json={"prompt": "Draw", "upscale": True})
+            response = client.post("/v2/images/generations", headers=headers, json={"prompt": "Draw", "upscale": True})
     assert response.status_code == 200
     data = response.json()["data"][0]["b64_json"]
     with Image.open(io.BytesIO(base64.b64decode(data))) as image:

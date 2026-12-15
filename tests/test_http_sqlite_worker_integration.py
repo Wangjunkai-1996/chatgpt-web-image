@@ -176,7 +176,7 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
         client.headers['X-KKai-Image-Request-Id'] = correlation
         ready = client.get("/readyz", headers=HEADERS)
         assert ready.status_code == 200 and ready.json()["accounts"] == (2 if mode == "replacement" else 1)
-        response = (client.post('/v1/images/edits', headers=HEADERS,
+        response = (client.post('/v2/images/edits', headers=HEADERS,
                                 data={'model': 'gpt-image-2', 'prompt': 'Make the image red'},
                                 files={'image': ('reference.png', image_bytes(), 'image/png')})
                     if mode == 'edit' else post(client))

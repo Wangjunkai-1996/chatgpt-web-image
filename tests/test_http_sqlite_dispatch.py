@@ -245,7 +245,7 @@ def test_batch_preserves_delivery_when_sibling_claim_fails(guarded, monkeypatch,
     monkeypatch.setenv("CGIMG_IMAGE_EVENT_LOG_DIR", str(event_directory))
     dispatcher = http_dispatch.Dispatcher(sqlite_ledger=guarded, run_claimed=run)
     monkeypatch.setattr(http_api, "Dispatcher", lambda **_: dispatcher)
-    with TestClient(http_api.create_app(KEY, enable_v2=True)) as client:
+    with TestClient(http_api.create_app(KEY)) as client:
         response = client.post("/v2/images/generations", headers=HEADERS, json={"prompt": "fixture", "n": 2})
     assert response.status_code == 200
     assert response.json()["data"] == [IMAGE]

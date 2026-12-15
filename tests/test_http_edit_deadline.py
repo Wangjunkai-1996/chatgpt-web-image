@@ -7,15 +7,13 @@ from starlette.requests import ClientDisconnect
 
 from cgimg import http_edits
 from tests.test_http_api import HEADERS, IMAGE, api
-from tests.test_http_image_v2 import api as dual_api
 from tests.test_http_edits import picture, post as edit
 from tests.test_http_request_deadline import clock
 
 
 @pytest.mark.parametrize("disconnect", [False, True], ids=["deadline", "disconnect"])
-@pytest.mark.parametrize("version", [1, 2])
-def test_edit_ends_incomplete_upload_and_releases_spool_and_slot(dual_api, monkeypatch, caplog, disconnect, version):
-    app, client = dual_api
+def test_edit_ends_incomplete_upload_and_releases_spool_and_slot(api, monkeypatch, caplog, disconnect):
+    app, client = api
     calls, parsed, messages = [], [], []
     app.state.generate = lambda payload: calls.append(payload) or [IMAGE]
     monkeypatch.setenv("CGIMG_TASK_TIMEOUT", "1")
@@ -31,7 +29,7 @@ def test_edit_ends_incomplete_upload_and_releases_spool_and_slot(dual_api, monke
     monkeypatch.setattr(http_edits, "_EditMultipartParser", TrackingParser)
     part = (b'--boundary\r\nContent-Disposition: form-data; name="image"; filename="ref.png"\r\n'
             b'Content-Type: image/png\r\n\r\n' + picture())
-    scope = {"type": "http", "method": "POST", "path": f"/v{version}/images/edits", "query_string": b"",
+    scope = {"type": "http", "method": "POST", "path": "/v2/images/edits", "query_string": b"",
              "headers": [(b"authorization", HEADERS["Authorization"].encode()),
                          (b"content-type", b"multipart/form-data; boundary=boundary")]}
 
@@ -63,7 +61,7 @@ def test_edit_ends_incomplete_upload_and_releases_spool_and_slot(dual_api, monke
         assert b"retry-after" not in dict(start["headers"])
         assert json.loads(body["body"])["error"]["code"] == "image_request_timeout"
     assert calls == []
-    counts = app.state.protocol_stats.snapshot()["routes"][f"v{version}.edit"]
+    counts = app.state.protocol_stats.snapshot()["routes"]["v2.edit"]
     assert counts["outcomes"] == {("disconnect" if disconnect else "5xx"): 1}
     assert all(file.closed for file in parsed[0]._files_to_close_on_error)
     results = [json.loads(record.getMessage()) for record in caplog.records

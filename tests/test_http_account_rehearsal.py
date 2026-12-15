@@ -53,11 +53,11 @@ def _assert_service(env, key, *, readonly):
                             raise AssertionError(proc.stderr.read().decode())
                         if time.monotonic() >= deadline:
                             raise
-                assert _request(server, key, "/v1/models")[0] == 200
+                assert _request(server, key, "/v2/models")[0] == 200
                 status, response = _request(server, key, "/readyz")
                 if readonly:
                     assert status == 503 and response["error"]["code"] == "service_maintenance"
-                    status, response = _request(server, key, "/v1/images/generations", b'{"prompt":"synthetic"}')
+                    status, response = _request(server, key, "/v2/images/generations", b'{"prompt":"synthetic"}')
                     assert status == 503 and response["error"]["code"] == "service_maintenance"
                 else:
                     assert status == 200 and response["accounts"] == 1

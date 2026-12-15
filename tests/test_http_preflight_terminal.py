@@ -90,7 +90,7 @@ def test_preflight_reselection(tmp_path, monkeypatch, backend, balance, fallback
     try:
         assert len(store.load_dispatch_accounts()) == 2
         with TestClient(app) as client:
-            response = client.post("/v1/images/generations", headers={"Authorization": "Bearer " + key},
+            response = client.post("/v2/images/generations", headers={"Authorization": "Bearer " + key},
                                    json={"prompt": "Synthetic test", "n": 1})
     finally:
         dispatcher.close()

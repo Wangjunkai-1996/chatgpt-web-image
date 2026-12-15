@@ -30,7 +30,7 @@ from cgimg.http_image_stream import completed_image_response
 from cgimg.http_image_summary import completed_summary, failed_summary
 from cgimg.http_image_trace import ImageResultError, REQUEST_ID_HEADER, request_id
 from cgimg.http_image_validation import ImageOptionError, ImageQuality, ImageStream, invalid_image_fields, safe_field_name
-from cgimg.http_protocol_stats import IMAGE_ROUTES, MODEL_ROUTES, ProtocolStats
+from cgimg.http_protocol_stats import IMAGE_ROUTES, MODELS_PATH, ProtocolStats
 from cgimg.http_release_control import ReleaseControl, service_gate
 from cgimg.http_result_errors import GENERATION_FAILED, RESULT_ERRORS, ResultErrorSpec
 from cgimg.http_sqlite_candidates import dispatch_readiness
@@ -39,7 +39,7 @@ from cgimg.http_sqlite_recovery import recover_sqlite_instance
 from cgimg.sizes import HTTP_SIZE_PRESETS, resolve_size
 from cgimg.super_resolution import SuperResolutionError
 
-def _image_route(request: Request) -> tuple[str, int] | None:
+def _image_route(request: Request) -> str | None:
     return IMAGE_ROUTES.get(getattr(request.scope.get("route"), "path", None))
 
 
@@ -151,14 +151,11 @@ def _track_release_requests(app):
 
 def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch_concurrency: int = 4,
                admission_wait_secs: int = 0, batch_two_canary_percent: int = 0,
-               enable_v1: bool = True, enable_v2: bool = False, release_gate=None, local_release_control: bool = False,
+               release_gate=None, local_release_control: bool = False,
                maintenance_enabled: bool = True, sqlite_reader: SqliteLedger | None = None,
                sqlite_writer: SqliteLedger | None = None) -> FastAPI:
     if len(api_key) < 24:
         raise RuntimeError("CGIMG_API_KEY_FILE must contain a key of at least 24 characters")
-    enabled = {1: enable_v1, 2: enable_v2}
-    if not any(enabled.values()):
-        raise RuntimeError("Enable at least one private image API version")
     if sqlite_reader is not None and release_gate is not None:
         raise RuntimeError("SQLite acceptance cannot start the JSON release controller")
     if sqlite_writer is not None:
@@ -236,12 +233,10 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         if not secrets.compare_digest(actual, expected):
             raise failure(401, "invalid_api_key", "Invalid API key.",
                           **{"WWW-Authenticate": "Bearer"})
-        if image_route := _image_route(request):
-            route, version = image_route
+        if route := _image_route(request):
             started = request.state.image_started_at = time.monotonic()
             request.state.image_deadline = started + int(os.environ.get("CGIMG_TASK_TIMEOUT", "900"))
             request.state.image_route = route
-            request.state.image_version = version
             request.state.image_request_id = request_id(request.headers.get(REQUEST_ID_HEADER))
             request.state.image_case = ImageCase()
             with bind_case(request.state.image_case):
@@ -269,7 +264,7 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         kind = "server_error" if exc.status_code >= 500 else "invalid_request_error"
         error_code = detail.get("code", "http_error")
         body = {"error": {"param": None, **detail, "type": kind}}
-        if (route := _image_route(request)) is not None and route[1] == 2:
+        if _image_route(request) is not None:
             body["summary"] = failed_summary(getattr(request.state, "image_requested", None), error_code)
         response = JSONResponse(body, status_code=exc.status_code, headers=exc.headers)
         # Dependency cleanup can run before the exception handler prepares the response.
@@ -315,6 +310,7 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
                 "admission_wait_secs": dispatcher.admission_wait_secs,
                 "note": "Local account presence only; upstream quota is not probed."}
 
+    @app.get(MODELS_PATH, dependencies=[Depends(authenticate)])
     async def models():
         return {"object": "list", "data": [{"id": model, "object": "model",
                 "created": 0, "owned_by": "chatgpt-web-image"} for model in IMPLEMENTED_WEB_MODELS]}
@@ -326,26 +322,20 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         request.state.image_requested = payload.n
         request.state.image_stage = "dispatch"
         response = None
-        summary = None
-        if request.state.image_version == 2:
-            payload._dispatch_outcome = DispatchOutcome()
+        outcome = payload._dispatch_outcome = DispatchOutcome()
         try:
             if app.state.accounts is not read_dispatch_pool and not app.state.accounts():
                 raise NoAccountsConfigured()
             data = app.state.generate(payload)[:payload.n]
             request.state.image_stage = "response"
             if data:
-                if payload._dispatch_outcome is not None:
-                    summary = completed_summary(payload.n, len(data), payload._dispatch_outcome.stop_reason)
+                summary = completed_summary(payload.n, len(data), outcome.stop_reason)
                 if payload.stream:
                     event = "image_edit.completed" if isinstance(payload, ImageEditRequest) else "image_generation.completed"
                     response = completed_image_response(data, event, payload.output_format, summary=summary)
                 else:
                     # Encode image base64 in this worker thread, keeping the event loop free.
-                    body = {"created": int(time.time()), "data": data}
-                    if summary is not None:
-                        body["summary"] = summary
-                    response = JSONResponse(body)
+                    response = JSONResponse({"created": int(time.time()), "data": data, "summary": summary})
         except NoAccountsConfigured:
             raise failure(503, "upstream_not_configured", "Import a ChatGPT account first.") from None
         except LedgerUnavailable:
@@ -402,13 +392,9 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
                                     reference_failure=getattr(request.state, "image_reference_failure", None))
         return await anyio.to_thread.run_sync(generate, payload, request)
 
-    for path, (route, version) in IMAGE_ROUTES.items():
-        if enabled[version]:
-            handler = edit if route == "edit" else generate
-            app.add_api_route(path, handler, methods=["POST"], dependencies=[Depends(authenticate)])
-    for path, version in MODEL_ROUTES.items():
-        if enabled[version]:
-            app.add_api_route(path, models, methods=["GET"], dependencies=[Depends(authenticate)])
+    for path, route in IMAGE_ROUTES.items():
+        handler = edit if route == "edit" else generate
+        app.add_api_route(path, handler, methods=["POST"], dependencies=[Depends(authenticate)])
 
     if management:
         query = partial(http_sqlite_readonly.query, sqlite_store) if sqlite_store is not None else None
@@ -420,9 +406,6 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
 
 def application() -> FastAPI:
     """Uvicorn factory; keep the gateway key outside the image and environment."""
-    v1 = os.environ.get("CGIMG_ENABLE_IMAGE_API_V1", "1")
-    if v1 not in ("0", "1"):
-        raise RuntimeError("CGIMG_ENABLE_IMAGE_API_V1 must be 0 or 1")
     key_path = os.environ.get("CGIMG_API_KEY_FILE", "/run/secrets/cgimg_api_key")
     backend = configured_backend()
     ledger = http_sqlite_readonly.configured_ledger(backend)
@@ -431,7 +414,6 @@ def application() -> FastAPI:
                       batch_concurrency=int(os.environ.get("CGIMG_BATCH_CONCURRENCY", "1")),
                       batch_two_canary_percent=int(os.environ.get("CGIMG_BATCH_TWO_CANARY_PERCENT", "0")),
                       admission_wait_secs=int(os.environ.get("CGIMG_ADMISSION_WAIT_SECS", "0")),
-                      enable_v1=v1 == "1", enable_v2=os.environ.get("CGIMG_ENABLE_IMAGE_API_V2") == "1",
                       management=http_management_api.Settings.from_env(),
                       release_gate=service_gate() if backend == JSON else None, local_release_control=True,
                       sqlite_reader=ledger if backend == SQLITE_READONLY else None,

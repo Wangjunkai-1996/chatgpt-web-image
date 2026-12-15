@@ -11,14 +11,18 @@ from starlette.routing import get_route_path
 
 
 IMAGE_ROUTES = {
-    "/v1/images/generations": ("generate", 1),
-    "/v1/images/edits": ("edit", 1),
-    "/v2/images/generations": ("generate", 2),
-    "/v2/images/edits": ("edit", 2),
+    "/v2/images/generations": "generate",
+    "/v2/images/edits": "edit",
 }
-MODEL_ROUTES = {"/v1/models": 1, "/v2/models": 2}
-_LABELS = {path: f"v{version}.{operation}" for path, (operation, version) in IMAGE_ROUTES.items()}
-_LABELS.update({path: f"v{version}.models" for path, version in MODEL_ROUTES.items()})
+MODELS_PATH = "/v2/models"
+_LABELS = {
+    # Retired routes are still counted when they reach the app.
+    "/v1/images/generations": "v1.generate",
+    "/v1/images/edits": "v1.edit",
+    "/v1/models": "v1.models",
+    **{path: f"v2.{operation}" for path, operation in IMAGE_ROUTES.items()},
+    MODELS_PATH: "v2.models",
+}
 _INTERVAL = 60
 _log = logging.getLogger("uvicorn.error")
 
