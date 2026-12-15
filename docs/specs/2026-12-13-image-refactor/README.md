@@ -6,8 +6,8 @@
 - **第二阶段（步骤 3）**　[图片与演示文稿交付](delivery.md)已通过分项回归，源码已推送至 `fork/main` 的 `3c04ed1`，尚未发布。合并点 `77fd0a2` 同时包含第一阶段修订。HTTP 的 GIF 验收与 MCP、CLI 的客户端升级分别处理。严格校验 MCP 输出字段的客户端需先接受可选的 `missing_slides`。
 - **第三阶段（步骤 4）**　[批次判定与公开错误](batch.md)已推送至 `fork/codex/phase3-batch-errors` 的 `b5705bb`。154 个批次样例在第二阶段与重构后均通过。保留 v1 已知响应，修复未知结果原因触发的二次异常。
 - **第四阶段（步骤 5）**　[开发入口、同步与依赖](maintenance.md)已推送至 `fork/codex/phase4-maintenance` 的 `42d19e2`。工程指南独立提交，同步脚本在临时仓库验证恢复，启动依赖在 macOS 与禁网 Linux 容器验证。
-- **第五阶段（步骤 6）**　图服和 Sub2API [完成双版联调](api-migration.md#双版适配与离线联调)。仓库默认只开 v1，sys1 已有内部 v2 调用记录。真实交付与最终计费仍需逐笔核对。
-- **第六阶段（步骤 7）**　[内部 v1 退役](api-migration.md#sys1-内部-v1-退役计划)已完成两端本地统计、离线契约验证和可逆停用演练。sys1 仍保留内部 v1，网关公开 `/v1` 不变。步骤 7 的五个阶段和本次结果见[实现与学习记录](api-retirement-implementation.md)。
+- **第五阶段（步骤 6）**　图服和 Sub2API 先完成[双版联调](api-migration.md#双版适配与离线联调)，随后用 sys1 的自然请求确认内部 v2 的生成、编辑及网关结算关联。
+- **第六阶段（步骤 7）**　sys1 图服已下线三个内部 v1 入口，Sub2API 图片网关已删除内部 v1 转发。客户端走 Sub2API 的公开 `/v1`。五个阶段的实现、发布及验收缺口见[实现与学习记录](api-retirement-implementation.md)。
 
 **内部 v1 退役开发文档**　[五阶段总册与学习路线](api-retirement-development.md) · [图服 HTTP](api-retirement-http.md) · [网关与调用方](api-retirement-gateway.md) · [测试与计费](api-retirement-testing.md)
 

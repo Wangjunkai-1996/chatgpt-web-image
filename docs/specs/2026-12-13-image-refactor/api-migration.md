@@ -2,7 +2,7 @@
 
 [返回开发目录](README.md) · [步骤 4 批次判定](batch.md) · [内部 v1 退役开发总册](api-retirement-development.md)
 
-**2026 年 12 月 15 日评估时，sys1 已启用内部 v2，仍保留内部 v1。** 步骤 6 保留早期试用决策和双版协议，步骤 7 说明[内部 v1 退役计划](#sys1-内部-v1-退役计划)。网关对外继续使用现有公开接口。
+**2026 年 12 月 15 日，sys1 图服已停用内部 v1。** 步骤 6 记录早期试用和双版协议，步骤 7 保留[内部 v1 退役计划](#sys1-内部-v1-退役计划)。客户端使用 Sub2API 的公开 `/v1`。实际发布及核对结果见[实现与学习记录](api-retirement-implementation.md)。
 
 ## 步骤 6 · 先验证收益
 
@@ -171,7 +171,7 @@ data: [DONE]
 
 ### sys1 内部 v1 退役计划
 
-2026 年 12 月 15 日评估。[实现与学习记录](api-retirement-implementation.md)列出了本地完成项与上线前缺口。范围限于图服私网的 `GET /v1/models`、`POST /v1/images/generations`、`POST /v1/images/edits`。客户端继续访问网关公开的 `/v1`，无需改 SDK 或请求格式。SQLite 存储退役工作与协议版本独立。
+这份计划保留 2026 年 12 月 15 日切换前的基线和门禁。范围限于图服私网的 `GET /v1/models`、`POST /v1/images/generations`、`POST /v1/images/edits`。客户端访问网关公开的 `/v1`，可以沿用现有 SDK 和请求格式。SQLite 存储退役工作与协议版本独立。
 
 各阶段的代码阅读顺序、反例、验收记录和回退决定见[五阶段开发总册](api-retirement-development.md)。按角色查阅[图服 HTTP](api-retirement-http.md)、[网关与调用方](api-retirement-gateway.md)及[测试与计费](api-retirement-testing.md)。
 
