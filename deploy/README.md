@@ -12,10 +12,10 @@
 | --- | --- |
 | 名称 | `chatgpt-web-image` |
 | 平台 / 类型 | OpenAI / API Key（内部值 `apikey`） |
-| Base URL | `http://chatgpt-web-image:8080/v1（按服务在共享网络中的实际名称调整）` |
+| Base URL | `http://kkai-chatgpt-web-image:8080/v2`（按服务在共享网络中的实际名称调整） |
 | API Key | 部署目录下 `secrets/api-key` 的文件内容 |
 | 并发 | `128`（与服务 `CGIMG_MAX_CONCURRENCY` 一致） |
-| 模型映射 / 白名单 | `GET /v1/models` 返回的正式型号按同名映射；包含 Image 2、2.5、2.6 |
+| 模型映射 / 白名单 | `GET /v2/models` 返回的正式型号按同名映射；包含 Image 2、2.5、2.6 |
 | 透传 / 账号代理 | 关闭 / 不设置代理（服务同机内网） |
 | 分组 | 选择启用图片生成的目标 OpenAI 分组 |
 
@@ -25,7 +25,7 @@
 ssh deploy-host.example 'cd /opt/chatgpt-web-image && sudo cat secrets/api-key'
 ```
 
-HTTP 支持 `GET /v1/models`、`POST /v1/images/generations` 和 `POST /v1/images/edits`，需要 Bearer Key。
+图服内部 HTTP 支持 `GET /v2/models`、`POST /v2/images/generations` 和 `POST /v2/images/edits`，需要 Bearer Key。客户端通过 Sub2API 使用公开的 `/v1`。
 生成参数：`prompt`、`n=1..4`、`size=auto/比例/WxH`、
 `quality` 支持 `auto`、`low`、`medium`、`high`。所有型号的生成和编辑都接受别名
 `standard`（按 `auto` 处理）和 `max`（按 `high` 处理）。
@@ -105,7 +105,7 @@ GIF 保留原始动画，显式请求 GIF 超分返回 400。
 并借用第二张图的色彩和光影。
 
 ```sh
-curl "$IMAGE_API_BASE/v1/images/edits" \
+curl "$IMAGE_API_BASE/v2/images/edits" \
   -H "Authorization: Bearer $IMAGE_API_KEY" \
   -F 'model=gpt-image-2' \
   -F 'prompt=图 1 为商品主体，图 2 仅提供色彩和光影。请生成一张商品海报。' \
@@ -118,19 +118,19 @@ curl "$IMAGE_API_BASE/v1/images/edits" \
 JSON 请求使用布尔值 `true`，编辑表单使用文本 `true`。直连请求示例：
 
 ```sh
-curl -N "$IMAGE_API_BASE/v1/images/generations" \
+curl -N "$IMAGE_API_BASE/v2/images/generations" \
   -H "Authorization: Bearer $IMAGE_API_KEY" \
   -H 'Content-Type: application/json' \
   -d '{"model":"gpt-image-2","prompt":"A red bicycle","stream":true}'
 
-curl -N "$IMAGE_API_BASE/v1/images/edits" \
+curl -N "$IMAGE_API_BASE/v2/images/edits" \
   -H "Authorization: Bearer $IMAGE_API_KEY" \
   -F 'prompt=把车身改成蓝色' -F 'image[]=@bicycle.png' -F 'stream=true'
 ```
 
 生成返回 `image_generation.completed`，编辑返回 `image_edit.completed`。每个事件的
 `data` 行含一张完整图片的 `b64_json`、实际 `size`、`output_format` 和 Unix 秒 `created_at`，
-最后一条为 `data: [DONE]`。客户端应按 SSE 空行组装事件，一个网络数据块可能只含部分图片。
+直连时，结束前会收到 `image_batch.completed`，最后一条为 `data: [DONE]`。客户端应按 SSE 空行组装事件，一个网络数据块可能只含部分图片。
 当前只提供最终成图，`partial_images` 可省略或传 0，正数返回 400。
 
 图服在本批生成结束并确认有成图后才发送响应头，等待期间没有图服心跳。

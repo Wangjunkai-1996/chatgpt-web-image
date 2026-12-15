@@ -7,7 +7,7 @@ on this repo. `CLAUDE.md` just points here. Read this before editing.
 
 `chatgpt-web-image` generates images through the **ChatGPT web backend**. The
 `cgimg` CLI and `cgimg-mcp` stdio server also assemble full-bleed PowerPoint decks.
-The private HTTP service exposes OpenAI-compatible Images v1 routes. See the
+The private HTTP service exposes Images v2 routes for Sub2API. See the
 [engineering entry points](#engineering-entry-points) for each surface.
 
 > Disclaimer: this reverse-engineers ChatGPT's web backend and violates OpenAI's
@@ -123,7 +123,7 @@ Rules (important):
 
 Tests can construct `create_app(...)` directly and replace generation with local fixtures. Both `create_app(...)` and `Dispatcher(...)` default to four slots and four-way batch concurrency. Uvicorn calls `application()`, which defaults to four slots and serial batches when the environment does not override them. The image starts one Uvicorn worker. Dispatch slots and the HTTP blocking-thread limiter are process-local. Keep the worker count at one and check the deployed Compose settings for effective limits. [Console scripts](pyproject.toml) · [Dockerfile](Dockerfile) · [Compose](deploy/compose.yml) · [Deployment checks](deploy/README.md#定向验证)
 
-The current HTTP image contract uses `/v1/models`, `/v1/images/generations`, and `/v1/images/edits`. Generation and edits share JSON and SSE response handling. The v2 proposal is a design document. [HTTP usage](deploy/README.md#sub2api-配置) · [v2 proposal](docs/specs/2026-12-13-image-refactor/api-migration.md)
+The private HTTP image contract uses `/v2/models`, `/v2/images/generations`, and `/v2/images/edits`. Generation and edits share JSON and SSE response handling. Client requests to Sub2API continue to use its public `/v1`. [HTTP usage](deploy/README.md#sub2api-配置) · [Protocol design](docs/specs/2026-12-13-image-refactor/api-migration.md)
 
 ### Offline development checks
 
