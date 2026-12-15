@@ -12,7 +12,7 @@ from curl_cffi import CurlOpt
 
 from cgimg import http_diagnostics as diag, http_managed as managed
 from cgimg.http_accounts import _unique_object
-from cgimg.http_image_trace import ImageResultError
+from cgimg.http_image_trace import ImageResultError, request_id
 from cgimg.http_managed_schema import _uuid
 from cgimg.http_upstream_errors import transport_code
 
@@ -274,6 +274,10 @@ def install_hooks(backend, work, *, sqlite_worker=False):
                 work.mark_submit(expected.removeprefix("Bearer "))
             else:
                 managed.mark_submit(work)
+            if work.purpose == "generate":
+                work.upstream_submit_trace_id = request_id(headers.get("x-oai-turn-trace-id"))
+                if work.upstream_submit_trace_id:
+                    diag.checkpoint_stream(work)
             match kwargs.get("json"):
                 case {"messages": [{"id": message_id, "author": {"role": "user"}}]} if _uuid(message_id):
                     work.submitted_message_id = message_id

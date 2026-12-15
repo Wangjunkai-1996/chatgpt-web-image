@@ -148,10 +148,15 @@ def checkpoint_poll(work):
             _write(fd, data, _POLL_OFFSET)
 
 
+def _stream_snapshot(work):
+    return safe_stream({**getattr(work, "upstream_evidence", {}),
+                        "submit_trace_id": getattr(work, "upstream_submit_trace_id", None)})
+
+
 def checkpoint_stream(work):
     fd = getattr(work, "diagnostic_fd", None)
     if fd is not None and getattr(work, "diagnostic_child", False):
-        evidence = safe_stream(getattr(work, "upstream_evidence", None))
+        evidence = _stream_snapshot(work)
         data = json.dumps(evidence, separators=(",", ":")).encode("ascii") + b"\n"
         if len(data) <= _STREAM_BYTES:
             _write(fd, data, _STREAM_OFFSET)
@@ -321,7 +326,7 @@ def capture(work, exc, *, stage=None, code=None, status=None, terminal_reason=No
         timing(work, "stage_" + work.diagnostic_stage, time.monotonic() - started)
         work.diagnostic_stage_started = None
     record = {"stage": stage, "code": code if code in CODES else "worker_failed", "observed_at": _observed_at()}
-    if upstream := safe_stream(getattr(work, "upstream_evidence", None)):
+    if upstream := _stream_snapshot(work):
         record["upstream"] = upstream
     if terminal_reason is not None:
         record["terminal_reason"] = terminal_reason

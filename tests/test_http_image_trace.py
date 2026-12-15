@@ -150,6 +150,27 @@ def test_observations_reset_between_legacy_conversations():
                                       "saw_conversation": False, "saw_image_ref": False, "tool_invoked": False}
 
 
+def test_stream_error_fields_only_keep_recognized_upstream_details():
+    from cgimg.http_image_evidence import safe_stream
+
+    frames = [
+        {"message": {"author": {"role": "user"}, "metadata": {"is_error": True, "error_code": "timeout"}}},
+        {"type": "error", "error": {"code": "private-code", "type": "private-type", "message": "private body"}},
+        {"type": "error", "code": "internal_error", "error_type": "server_error"},
+        {"v": {"error": {"code": "upstream_error", "type": "private-type"}}},
+    ]
+    conversation = SimpleNamespace(conversation_events=lambda _: ({"raw": frame} for frame in frames))
+    work = SimpleNamespace(purpose="generate")
+    with observe_conversation(conversation, work):
+        list(conversation.conversation_events(object()))
+    evidence = safe_stream(work.upstream_evidence)
+    assert evidence["stream_error"] is True
+    assert evidence["stream_error_code"] == "internal_error"
+    assert evidence["stream_error_type"] == "server_error"
+    assert "private" not in json.dumps(evidence)
+    assert safe_stream({"stream_error_code": "private-code", "stream_error_type": []}) == {}
+
+
 @pytest.mark.parametrize("state", ["done", "eof", "hard_timeout", "read_error", "stopped"])
 def test_stream_observations_distinguish_hard_timeout_and_last_event(monkeypatch, state):
     from cgimg import http_image_trace, http_upstream_transport

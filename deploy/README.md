@@ -306,7 +306,11 @@ jq -cs --arg rid "$REQUEST_ID" 'map(select(.sub2api_request_id == $rid)) | sort_
 结合 `active_workers`、`max_workers` 区分槽位占满、账号占用、额度不足或冷却。
 没有合法网关 UUID 的请求仍可按本地 `case_id` 排查。
 
-`upstream` 记录事件流标记、终态和计时。`poll` 汇总轮询与补查的成功读取次数 `reads`、
+`upstream` 记录事件流标记、终态和计时。结构化错误事件和带明确错误标记的助手或工具消息
+还可提供 `stream_error_code` 和 `stream_error_type`。两项分别保留首次识别出的白名单值，
+用于核对只在事件流里出现的错误。错误证据变更时立即写入子进程诊断记录。
+`submit_trace_id` 是生图提交时发给上游的追踪 UUID，可用于按次核对上游记录。
+`poll` 汇总轮询与补查的成功读取次数 `reads`、
 读取失败次数 `read_errors`、可关联原请求的次数 `matched_reads`、最后一次读取的轮次与状态、
 当前轮次图片引用数 `candidates`、结果解析采用的引用数 `accepted`、补查阶段 `recovery`。
 `task_error_seen` 和 `task_image_seen` 表示同一会话的任务列表曾出现对应信号，不能证明属于本次提交。

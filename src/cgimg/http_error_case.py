@@ -40,7 +40,7 @@ _FINDINGS = {
     "image_request_timeout": ("图服报告请求超时", "对照调度和工作进程记录定位超时阶段。"),
     "image_result_missing": ("未获得可交付的图片", "检查流结束标志、图片引用、轮询与补查结果。"),
     "image_upstream_turn_error": ("连续两次确认上游本轮已出错结束，未返回图片",
-                                  "先查 poll.turn_code 和 turn_type，再按 notice_hint 和 notice_fingerprint 比对同类错误。"),
+                                  "核对 poll.turn_code、poll.turn_type 和 upstream.stream_error_code、upstream.stream_error_type，再比对文案分类与指纹。"),
     "request_deadline": ("请求共享时间预算耗尽", "按批次对照等位、已完成的尝试及剩余时间。"),
     "worker_timeout": ("图服工作进程超过时限", "检查进程最后阶段和未完成的读取或处理。"),
     "mixed_worker_errors": ("同批出现多种错误", "按 attempt_id 分别核对失败阶段和终止原因。"),
@@ -55,7 +55,7 @@ _FINDINGS = {
     "local_processing_error": ("本地图片处理出错", "核对校验、放大和编码耗时及异常位置。"),
     "incomplete_stream": ("事件流中途结束", "核对最后一次读取和流传输异常。"),
     "empty_stream": ("未收到有效事件", "检查上游响应和首条事件读取。"),
-    "stream_error": ("事件流中出现错误", "核对工具调用前后的异常和状态码。"),
+    "stream_error": ("事件流中出现错误", "核对 upstream.stream_error_code、upstream.stream_error_type 和 HTTP 状态码。"),
     "upstream_timeout": ("上游交互超时", "核对失败阶段和该阶段的耗时、重试记录。"),
     "upstream_429": ("上游返回限流状态", "按失败阶段核对 HTTP 状态和额度证据。"),
     "upstream_5xx": ("上游返回服务端错误", "按失败阶段和状态码检查同时段的异常。"),
@@ -123,14 +123,21 @@ def _turn_details(failures):
     hints = {"policy": "文案含审核相关字样，未匹配已知拒绝规则", "quota": "文案提到额度",
              "busy": "文案提到服务繁忙", "rate_limit": "文案提到限流", "timeout": "文案提到超时",
              "empty": "没有可识别的错误文案", "unknown": "文案未命中已知类别", "echo": "疑似回显输入"}
-    polls = [f["poll"] for f in failures if f.get("poll", {}).get("turn_check") == "confirmed"]
-    if len(polls) != 1:
+    confirmed = [f for f in failures if not rejected_attempt(f) and f.get("poll", {}).get("turn_check") == "confirmed"]
+    if len(confirmed) != 1:
         return ""
-    poll = polls[0]
+    failure = confirmed[0]
+    poll = failure["poll"]
     details = []
-    for key, label in (("turn_code", "子码"), ("turn_type", "类型")):
-        if value := poll.get(key):
-            details.append(f"上游{label}为 {value}" if value != "other" else f"上游{label}未列入白名单")
+    recognized = False
+    for source, evidence, prefix in (("轮询", poll, "turn"), ("事件流", failure.get("upstream", {}), "stream_error")):
+        for field, label in (("code", "子码"), ("type", "类型")):
+            if value := evidence.get(f"{prefix}_{field}"):
+                recognized |= value != "other"
+                detail = f"为 {value}" if value != "other" else "未列入白名单"
+                details.append(f"{source}错误{label}{detail}")
+    if not recognized:
+        details.append("轮询和事件流均未采集到可识别的错误子码或类型")
     if hint := hints.get(poll.get("notice_hint")):
         details.append(hint)
     return "".join("，" + detail for detail in details)

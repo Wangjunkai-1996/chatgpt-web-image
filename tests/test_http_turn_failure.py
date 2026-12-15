@@ -10,7 +10,7 @@ from cgimg.http_error_archive import ImageCase, bind_case
 from cgimg.http_error_report import report
 from cgimg.http_event_log import image_event_log
 from cgimg.http_image_evidence import safe_poll
-from cgimg.http_image_trace import ImageResultError
+from cgimg.http_image_trace import ImageResultError, observe_conversation
 from cgimg.http_poll_trace import observe_reads
 from cgimg.http_turn_failure import check_empty_turn
 
@@ -110,3 +110,37 @@ def test_confirmed_error_survives_worker_channel_and_case_report(tmp_path):
     assert poll["notice_hint"] == "policy" and len(poll["notice_fingerprint"]) == 16
     assert "policy_match" not in poll and poll["reads"] == 2
     assert safe_poll({key: "private-value" for key in poll}) == {}
+
+
+def test_stream_only_error_details_survive_confirmed_turn_archive(tmp_path):
+    from services.protocol.conversation import iter_conversation_payloads
+
+    work, reply, doc = _submission()
+    reply["content"] = "private-unclassified-notice"
+    error_event = {"conversation_id": "private-id", "v": {"message": {
+        "author": {"role": "assistant"},
+        "metadata": {"is_error": True, "error": {"code": "internal_error", "type": "server_error",
+                                               "message": "private-stream-message"}},
+    }}}
+    conversation = SimpleNamespace(
+        conversation_events=lambda _: iter_conversation_payloads(iter([json.dumps(error_event), "[DONE]"])))
+    backend = SimpleNamespace(_get_conversation=lambda _: doc)
+    observe_reads(backend, work)
+    parent = SimpleNamespace(purpose="generate")
+    case = ImageCase()
+    with image_event_log(str(tmp_path)), bind_case(case), diag.channel(parent):
+        work.diagnostic_fd = parent.diagnostic_fd
+        with observe_conversation(conversation, work):
+            list(conversation.conversation_events(backend))
+        with pytest.raises(ImageResultError) as error:
+            for _ in range(2):
+                check_empty_turn(work, backend._get_conversation("private-id"), "private-id")
+        diag.capture(work, error.value, stage="poll", code="no_image", terminal_reason=error.value.reason)
+        diag.failure({}, "no_image", parent)
+    diagnosis = report(tmp_path, case_id=case.id)["diagnosis"]
+    failure = diagnosis["failures"][0]
+    assert diagnosis["reason"] == "image_upstream_turn_error"
+    assert "turn_code" not in failure["poll"]
+    assert failure["upstream"]["stream_error_code"] == "internal_error"
+    assert failure["upstream"]["stream_error_type"] == "server_error"
+    assert "private-" not in (tmp_path / "errors.jsonl").read_text()

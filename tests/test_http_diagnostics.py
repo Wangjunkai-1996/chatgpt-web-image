@@ -59,11 +59,15 @@ def test_stream_checkpoint_survives_signal_exit_in_error_archive(tmp_path, new_c
 import os, signal, sys
 from types import SimpleNamespace
 from cgimg import http_diagnostics as diag
+from cgimg import http_image_trace, http_upstream_transport
 from cgimg.http_image_trace import observe_conversation
 from cgimg.http_upstream_transport import install_hooks
 
+http_image_trace.time = http_upstream_transport.time = SimpleNamespace(monotonic=lambda: 10.0)
+
 def read(response, hard_cap_secs):
     yield {"file_ids": ["private-output-id"], "raw": {"conversation_id": "private-session-id"}}
+    yield {"raw": {"v": {"error": {"code": "internal_error", "type": "server_error", "message": "private-error"}}}}
     if sys.argv[1] == "False":
         os.kill(os.getpid(), signal.SIGKILL)
 
@@ -96,9 +100,11 @@ with observe_conversation(conversation, work):
     assert evidence["saw_done"] is False
     if new_conversation:
         assert "stream_state" not in evidence and evidence["saw_image_ref"] is False
+        assert "stream_error_code" not in evidence
     else:
         assert evidence["stream_state"] == "reading"
-        assert evidence["stream_events"] == 1 and evidence["stream_limit_ms"] == 120_000
+        assert evidence["stream_events"] == 2 and evidence["stream_limit_ms"] == 120_000
+        assert evidence["stream_error_code"] == "internal_error" and evidence["stream_error_type"] == "server_error"
         assert evidence["saw_image_ref"] is True and evidence["first_ref_ms"] == evidence["last_event_ms"]
     assert "private-" not in archive
 

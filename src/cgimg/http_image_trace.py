@@ -10,6 +10,7 @@ REQUEST_ID_ENV = "CGIMG_SUB2API_REQUEST_ID"
 WORKER_DEADLINE_ENV = "CGIMG_WORKER_DEADLINE"
 _UUID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}", re.I | re.ASCII)
 RESULT_ERROR_CODES = {reason: spec.code for reason, spec in RESULT_ERRORS.items()}
+_STREAM_ERROR_FIELDS = ("stream_error", "stream_error_code", "stream_error_type")
 _IMAGE_QUOTA_REPLY = re.compile(
     r"你的套餐目前额度不足，暂时无法创建图像，不过\s*"
     r"(?:今天|明天|后天)?\s*[0-9]{1,2}:[0-9]{2}\s*后\s*会有更多额度可用。"
@@ -44,6 +45,7 @@ def observe_conversation(conversation, work):
         return
 
     from cgimg import http_diagnostics as diag
+    from cgimg.http_turn_evidence import turn_evidence
     from services.openai_backend_api import ImageStreamHardTimeoutError
 
     original = conversation.conversation_events
@@ -55,8 +57,10 @@ def observe_conversation(conversation, work):
                                              "moderation_blocked": False, "saw_conversation": False,
                                              "saw_image_ref": False}
         work.stream_conversation_id = None
-        had_stream = getattr(work, "stream_read_started", None) is not None
+        had_stream = (getattr(work, "stream_read_started", None) is not None
+                      or getattr(work, "upstream_submit_trace_id", None) is not None)
         work.stream_read_started = None
+        work.upstream_submit_trace_id = None
         if had_stream:
             diag.checkpoint_stream(work)
         last_checkpoint_ms = 0
@@ -69,10 +73,20 @@ def observe_conversation(conversation, work):
                 evidence.update(stream_state=state, stream_elapsed_ms=elapsed_ms())
                 diag.checkpoint_stream(work)
 
+        def record_error_fields(frame):
+            fields = turn_evidence(frame, codes_only=True)
+            if frame.get("type") == "error" and "turn_code" not in fields:
+                fields.update(turn_evidence({"error_code": frame.get("code")}, codes_only=True))
+            for field, value in fields.items():
+                key = field.replace("turn_", "stream_error_", 1)
+                if evidence.get(key, "other") == "other":
+                    evidence[key] = value
+
         def record_event(event):
             nonlocal last_checkpoint_ms
             done = event.get("done") is True
             had_ref = evidence["saw_image_ref"]
+            previous_error = tuple(evidence.get(key) for key in _STREAM_ERROR_FIELDS)
             evidence["saw_event"] |= not done
             evidence["saw_done"] |= done
             evidence["moderation_blocked"] |= event.get("blocked") is True
@@ -82,9 +96,19 @@ def observe_conversation(conversation, work):
             raw = event.get("raw")
             if isinstance(raw, dict):
                 value = raw.get("v")
-                if any(isinstance(frame, dict) and (frame.get("type") == "error" or frame.get("error"))
-                       for frame in (raw, value)):
-                    evidence["stream_error"] = True
+                for frame in (raw, value):
+                    if not isinstance(frame, dict):
+                        continue
+                    if frame.get("type") == "error" or frame.get("error"):
+                        evidence["stream_error"] = True
+                        record_error_fields(frame)
+                    message = frame.get("message")
+                    if not isinstance(message, dict):
+                        continue
+                    author, metadata = message.get("author"), message.get("metadata")
+                    if (isinstance(author, dict) and author.get("role") in ("assistant", "tool")
+                            and isinstance(metadata, dict) and metadata.get("is_error") is True):
+                        record_error_fields(message)
                 nested_id = value.get("conversation_id") if isinstance(value, dict) else None
                 for identifier in (raw.get("conversation_id"), nested_id):
                     if isinstance(identifier, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", identifier):
@@ -111,7 +135,8 @@ def observe_conversation(conversation, work):
             evidence["stream_events"] += 1
             evidence.setdefault("first_event_ms", elapsed)
             evidence["last_event_ms"] = evidence["stream_elapsed_ms"] = elapsed
-            if evidence["stream_events"] == 1 or new_ref or elapsed - last_checkpoint_ms >= 1000:
+            new_error = previous_error != tuple(evidence.get(key) for key in _STREAM_ERROR_FIELDS)
+            if new_error or new_ref or evidence["stream_events"] == 1 or elapsed - last_checkpoint_ms >= 1000:
                 diag.checkpoint_stream(work)
                 last_checkpoint_ms = elapsed
 

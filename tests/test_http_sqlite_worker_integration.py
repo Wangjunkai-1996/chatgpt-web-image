@@ -40,6 +40,7 @@ from services.openai_backend_api import OpenAIBackendAPI
 from services.protocol import conversation
 
 mode = os.environ['CGIMG_TEST_UPSTREAM']
+submitted_user = {'id': '79426548-427d-42b7-9533-10da43efa958', 'author': {'role': 'user'}}
 
 def local_request(self, method, url, **kwargs):
     if url == 'https://auth.openai.com/oauth/token':
@@ -83,7 +84,6 @@ def local_outputs(backend, request):
     if mode == 'edit':
         assert len(request.images) == 1 and request.images[0].startswith('data:image/png;base64,')
     assert backend.find_conversation_by_prompt('fixture', 0) == ''
-    backend.session.request('POST', 'https://chatgpt.com/backend-api/f/conversation')
     list(conversation.conversation_events(backend, request))
     if mode == 'turn-error':
         backend._poll_image_results('fixture')
@@ -92,7 +92,14 @@ def local_outputs(backend, request):
     ])
 
 def local_events(backend, request):
+    trace = 'private-invalid-trace' if mode == 'rejected' else os.environ['CGIMG_TEST_SUBMIT_TRACE'].upper()
+    backend.session.request('POST', 'https://chatgpt.com/backend-api/f/conversation',
+                            headers={'X-Oai-Turn-Trace-Id': trace}, json={'messages': [submitted_user]})
     yield {'raw': {'conversation_id': 'other' if mode == 'unbound' else 'fixture'}}
+    if mode == 'turn-error':
+        error = {'code': 'internal_error', 'type': 'server_error', 'message': 'private-stream-body'}
+        message = {'author': {'role': 'assistant'}, 'metadata': {'is_error': True, 'error': error}}
+        yield {'raw': {'conversation_id': 'fixture', 'v': {'message': message}}}
 
 if mode == 'local-failure':
     http_generate.checked_image = fail_after_validation
@@ -180,6 +187,8 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
     parent_pythonpath = os.environ.get("PYTHONPATH")
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, [str(tmp_path), parent_pythonpath])))
     monkeypatch.setenv("CGIMG_TEST_UPSTREAM", mode)
+    submit_trace = str(uuid4())
+    monkeypatch.setenv("CGIMG_TEST_SUBMIT_TRACE", submit_trace)
     monkeypatch.setenv("CGIMG_HTTP_ACCOUNT_BACKEND", "json")
     events = tmp_path / "events"
     monkeypatch.setenv("CGIMG_IMAGE_EVENT_LOG_DIR", str(events))
@@ -209,9 +218,10 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
                                 data={'model': 'gpt-image-2', 'prompt': 'Make the image red'},
                                 files={'image': ('reference.png', image_bytes(), 'image/png')})
                     if mode in ('edit', 'turn-error') else post(client))
+    assert response.status_code == status, response.text
+    assert submit_trace not in response.text
     if delivery or mode == "replacement":
         assert response.json()["data"][0]["b64_json"] == image
-    assert response.status_code == status, response.text
     if mode in ("rejected", "zero"):
         assert response.json()["error"]["code"] == "image_upstream_quota_exhausted"
     if mode == "blocked-write":
@@ -229,13 +239,24 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
         assert failure["exit_code"] == 0
         assert failure["poll"]["turn_check"] == "confirmed"
         assert failure["poll"]["turn_code"] == "internal_server_error"
+        assert failure["upstream"]["submit_trace_id"] == submit_trace
+        assert failure["upstream"]["stream_error_code"] == "internal_error"
+        assert failure["upstream"]["stream_error_type"] == "server_error"
         assert "internal_server_error" in case["diagnosis"]["conclusion"]
-        assert "synthetic-access" not in (events / "errors.jsonl").read_text()
-        assert "Make the image red" not in (events / "errors.jsonl").read_text()
+        archive = (events / "errors.jsonl").read_text()
+        assert "synthetic-access" not in archive
+        assert "Make the image red" not in archive
+        assert "private-stream-body" not in archive
+    if mode == "crash":
+        case_id, = report(events, gateway_id=correlation)["case_ids"]
+        failure, = report(events, case_id=case_id)["diagnosis"]["failures"]
+        assert failure["upstream"]["submit_trace_id"] == submit_trace
     if mode == "rejected":
         case_id, = report(events, gateway_id=correlation)["case_ids"]
         failure, = report(events, case_id=case_id)["diagnosis"]["failures"]
         assert failure["rejected_at_submission"] and failure["http_status"] == 429
+        assert "submit_trace_id" not in failure.get("upstream", {})
+        assert "private-invalid-trace" not in (events / "errors.jsonl").read_text()
     refresh_proof_failures = {
         "refresh-mismatch": ("identity", "identity_mismatch", None),
         "refresh-ordinary-mismatch": ("identity", "identity_mismatch", None),

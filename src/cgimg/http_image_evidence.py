@@ -1,5 +1,5 @@
-"""Closed vocabulary for private image diagnostics. Never keep response text or identifiers."""
-from cgimg.http_image_trace import RESULT_ERROR_CODES
+"""Closed vocabulary for private image diagnostics and the submission trace UUID."""
+from cgimg.http_image_trace import RESULT_ERROR_CODES, request_id
 from cgimg.http_managed_schema import OBSERVATION_CODES, OBSERVATION_STAGES
 from cgimg.http_turn_evidence import (
     BRANCH_ERROR_FIELDS, POLL_STATUSES, TURN_DETAIL_COUNTS, TURN_DETAIL_STATUS, TURN_VALUES, valid_notice_fingerprint,
@@ -64,8 +64,14 @@ def safe_stream(value):
     if not isinstance(value, dict):
         return {}
     result = {key: value[key] for key in _STREAM if type(value.get(key)) is bool}
+    if trace_id := request_id(value.get("submit_trace_id")):
+        result["submit_trace_id"] = trace_id
     if value.get("stream_state") in _STREAM_STATES:
         result["stream_state"] = value["stream_state"]
+    for field in ("code", "type"):
+        key = "stream_error_" + field
+        if isinstance(item := value.get(key), str) and item in TURN_VALUES["turn_" + field]:
+            result[key] = item
     for key in _STREAM_NUMBERS:
         if type(number := value.get(key)) is int and 0 <= number < 86_400_000:
             result[key] = number

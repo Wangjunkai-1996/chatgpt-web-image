@@ -68,6 +68,26 @@ def test_unverified_poll_and_missing_timings_are_not_inferred_by_proximity(tmp_p
     assert diagnosis["poll_retries"][0]["http_status"] == 502
 
 
+@pytest.mark.parametrize("upstream, expected", [
+    ({"stream_error_code": "internal_error", "stream_error_type": "server_error"},
+     ("事件流错误子码为 internal_error", "事件流错误类型为 server_error")),
+    ({}, ("轮询和事件流均未采集到可识别的错误子码或类型",)),
+])
+def test_confirmed_turn_report_explains_stream_evidence_or_its_absence(tmp_path, upstream, expected):
+    reason = "image_upstream_turn_error"
+    write(tmp_path / "errors.jsonl",
+          event("a", 2, "image_worker_failure", attempt_id=FIRST, stage="identity", code="upstream_401",
+                pre_submission_rejected=True, upstream={"stream_error_code": "timeout"}),
+          event("a", 1, "image_worker_failure", attempt_id=SECOND, stage="poll", code=reason,
+                upstream=upstream, poll={"turn_check": "confirmed", "notice_hint": "unknown"}),
+          event("a", 0, "image_request_result", outcome="failed", http_status=502, error_code=reason))
+    diagnosis = report(tmp_path, case_id=CASE)["diagnosis"]
+    assert diagnosis["reason"] == reason
+    assert all(message in diagnosis["conclusion"] for message in expected)
+    assert "文案未命中已知类别" in diagnosis["conclusion"]
+    assert "timeout" not in diagnosis["conclusion"]
+
+
 @pytest.mark.parametrize("stage, reason, message", [
     ("response", "response_failed", "构造响应"),
     ("validate", "invalid_request", "请求校验"),
