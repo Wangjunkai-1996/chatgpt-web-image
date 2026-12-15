@@ -1,6 +1,7 @@
 """Exercise SQLite acceptance through the real HTTP factory and a temporary ledger."""
 from contextlib import closing
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -86,8 +87,11 @@ def test_factory_reads_sqlite_and_rejects_all_business_writes(acceptance, monkey
         }
         page = "/internal/accounts?source_instance=auth-test&limit=1&after_account_id="
         result = client.get(page + "0", headers=management_headers).json()
+        revision = result.pop("snapshot_revision")
+        assert re.fullmatch("[0-9a-f]{64}", revision)
         assert result == {"target_instance": "image-test", "rows": [expected], "next_after_account_id": 7}
         following = client.get(page + "7", headers=management_headers).json()
+        assert following.pop("snapshot_revision") == revision
         assert following["rows"][0]["state"] == "paused" and following["next_after_account_id"] is None
         assert ledger.path.read_bytes() == original_sqlite
 

@@ -61,6 +61,12 @@ def _current_receipt(row, rows, now, aliases_to_reasons, *, held_aliases=None):
     return result
 
 
+def snapshot_revision(source, receipts):
+    payload = json.dumps(["cgimg-managed-snapshot-v1", source, receipts], sort_keys=True,
+                         ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
 def query(source, account=None, after=0, limit=100):
     from cgimg.http_capacity import dispatch_lease_reasons
 
@@ -69,13 +75,16 @@ def query(source, account=None, after=0, limit=100):
         rows = store._read_all(migrate=False)
         now = time.time()
     aliases = dispatch_lease_reasons(rows, now)
-    source_rows = [row for row in rows if M in row and row[M]["source_instance"] == source]
+    source_rows = sorted((row for row in rows if M in row and row[M]["source_instance"] == source),
+                         key=lambda row: row[M]["account_id"])
     if account is not None:
         row = next((row for row in source_rows if row[M]["account_id"] == account), None)
         return {"row": _current_receipt(row, rows, now, aliases) if row else None}
-    page = sorted((row for row in source_rows if row[M]["account_id"] > after), key=lambda row: row[M]["account_id"])
-    return {"rows": [_current_receipt(row, rows, now, aliases) for row in page[:limit]],
-            "next_after_account_id": page[limit - 1][M]["account_id"] if len(page) > limit else None}
+    receipts = [_current_receipt(row, rows, now, aliases) for row in source_rows]
+    page = [(row, receipt) for row, receipt in zip(source_rows, receipts) if row[M]["account_id"] > after]
+    return {"rows": [receipt for _, receipt in page[:limit]],
+            "next_after_account_id": page[limit - 1][0][M]["account_id"] if len(page) > limit else None,
+            "snapshot_revision": snapshot_revision(source, receipts)}
 
 
 def _digest(source, account, command, key):

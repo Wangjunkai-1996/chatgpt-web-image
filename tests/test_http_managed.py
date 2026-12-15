@@ -1,5 +1,6 @@
 """Synthetic coverage for private receipts and generation lease barriers."""
 import json
+import re
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -97,8 +98,12 @@ def test_private_receipt_queries_use_read_only_snapshot(tmp_path):
         assert response.status_code == 200
         assert response.headers["cache-control"] == "no-store"
     assert point.json() == {"target_instance": "image-test", "row": first}
-    assert first_page.json() == {"target_instance": "image-test", "rows": [first], "next_after_account_id": 7}
-    assert last_page.json() == {"target_instance": "image-test", "rows": [second], "next_after_account_id": None}
+    first_body, last_body = first_page.json(), last_page.json()
+    revision = first_body.pop("snapshot_revision")
+    assert revision == last_body.pop("snapshot_revision")
+    assert re.fullmatch("[0-9a-f]{64}", revision)
+    assert first_body == {"target_instance": "image-test", "rows": [first], "next_after_account_id": 7}
+    assert last_body == {"target_instance": "image-test", "rows": [second], "next_after_account_id": None}
     assert account_file.read_bytes() == content
     assert list(tmp_path.iterdir()) == [account_file]
 

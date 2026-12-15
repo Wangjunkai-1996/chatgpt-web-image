@@ -4,7 +4,7 @@ from pathlib import Path
 import time
 
 from cgimg.http_account_backend import JSON, SQLITE
-from cgimg.http_managed import _current_receipt
+from cgimg.http_managed import _current_receipt, snapshot_revision
 from cgimg.http_managed_schema import M, nonblank
 from cgimg.http_release import STATE_ENV
 from cgimg.http_sqlite_ledger import LedgerIdentity, SqliteLedger, _decode_account
@@ -57,15 +57,15 @@ def query(ledger, source, account=None, after=0, limit=100):
             """, (source, account)).fetchall()
         else:
             raw = db.execute("""
-                SELECT id, payload FROM accounts WHERE source_instance = ? AND source_account_id > ?
-                ORDER BY source_account_id LIMIT ?
-            """, (source, after, limit + 1)).fetchall()
-        selected = raw[:limit]
-        held = _held_alias_reasons(db, tuple(identifier for identifier, _ in selected))
+                SELECT id, payload FROM accounts WHERE source_instance = ? ORDER BY source_account_id
+            """, (source,)).fetchall()
+        held = _held_alias_reasons(db, tuple(identifier for identifier, _ in raw))
         now = time.time()
-    page = [_decode_account(payload, identifier) for identifier, payload in selected]
-    receipts = [_current_receipt(row, (), now, {}, held_aliases=held) for row in page]
+    rows = [_decode_account(payload, identifier) for identifier, payload in raw]
+    receipts = [_current_receipt(row, (), now, {}, held_aliases=held) for row in rows]
     if account is not None:
         return {"row": receipts[0] if receipts else None}
-    return {"rows": receipts,
-            "next_after_account_id": page[-1][M]["account_id"] if len(raw) > limit else None}
+    page = [(row, receipt) for row, receipt in zip(rows, receipts) if row[M]["account_id"] > after]
+    return {"rows": [receipt for _, receipt in page[:limit]],
+            "next_after_account_id": page[limit - 1][0][M]["account_id"] if len(page) > limit else None,
+            "snapshot_revision": snapshot_revision(source, receipts)}
