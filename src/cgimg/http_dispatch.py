@@ -128,6 +128,15 @@ def run_managed(work, payload=None, timeout=240, *, sqlite=None):
             except PendingExit as exc:
                 # Save ownership before either diagnostic context can fail on exit.
                 pending = exc
+            finally:
+                # The SQLite ledger may retain an attempt without settling it.
+                # Archive worker evidence here while the diagnostic channel is open.
+                outcome = getattr(work, "image_outcome", None)
+                if sqlite is not None and outcome not in (None, "success"):
+                    try:
+                        diag.failure({}, outcome, work, getattr(work, "image_exit_code", None))
+                    except Exception:
+                        logging.getLogger(__name__).warning("image_worker_diagnostic_report_failed")
     except Exception:
         if pending is None:
             raise
@@ -160,6 +169,7 @@ def _finish_managed(work, failure, exit_code):
 
 def _finish_sqlite(ledger, attempt, work, failure, exit_code):
     work.image_outcome = failure or "success"
+    work.image_exit_code = exit_code
     work.image_lease = "retained"
     status = generation_status(ledger, attempt)
     if status is None or status.outcome is not None:
@@ -197,7 +207,7 @@ def _finish_sqlite(ledger, attempt, work, failure, exit_code):
                                              delivered=False, failure_code="lease_revoked", work=work)):
                 raise LedgerUnavailable("SQLite generation settlement was rejected")
             delivered = False
-    work.image_lease = "released"
+    work.image_lease = "quota_rejected" if outcome == "rejected" else "released"
     if failure is None and not delivered:
         work.image_outcome = "lease_revoked"
         raise RuntimeError("SQLite generation was revoked")

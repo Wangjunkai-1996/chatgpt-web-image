@@ -28,7 +28,22 @@ _PROOF_ISSUES = {
     "paid_plan": ("plan_paid", "plan", "web_accounts"),
     "deactivated_workspace": ("workspace_issue", "plan", "web_accounts"),
 }
-_AUTH_ENDPOINTS = {endpoint: stage for stage, endpoint in _QUOTA_READS.values()}
+_PROOF_ENDPOINTS = {endpoint: stage for stage, endpoint in _QUOTA_READS.values()}
+
+
+def _http_issue(endpoint, status):
+    if not isinstance(endpoint, str) or endpoint not in _PROOF_ENDPOINTS or type(status) is not int:
+        return None
+    stage = _PROOF_ENDPOINTS[endpoint]
+    if status == 401:
+        return UpstreamIssue("auth_invalid", stage, endpoint, "upstream_401", status)
+    if status == 403:
+        return UpstreamIssue("transient", stage, endpoint, "upstream_403", status)
+    if status == 429:
+        return UpstreamIssue("rate_limit", stage, endpoint, "upstream_429", status)
+    if 500 <= status <= 599:
+        return UpstreamIssue("transient", stage, endpoint, "upstream_5xx", status)
+    return None
 
 
 def inspect_quota(access_token, expected_identity, deadline):
@@ -53,8 +68,8 @@ def inspect_quota(access_token, expected_identity, deadline):
                 raise TimeoutError("SQLite quota worker deadline expired")
             kwargs.update(allow_redirects=False, verify=True, timeout=min(kwargs.get("timeout") or remaining, remaining))
             response = request(method, url, **kwargs)
-            if response.status_code == 401:
-                raise UpstreamIssue("auth_invalid", *route, "upstream_401", 401)
+            if issue := _http_issue(route[1], response.status_code):
+                raise issue
             return response
 
         backend.session.request = read_only_request
@@ -87,10 +102,16 @@ def worker_main(inspect=inspect_quota, args=None):
             raise
         if details is not None and details[0] == issue.kind:
             print(json.dumps({"code": issue.code}))
-        elif issue.kind == "auth_invalid" and issue.code == "upstream_401" and issue.endpoint in _AUTH_ENDPOINTS:
-            print(json.dumps({"code": issue.code, "endpoint": issue.endpoint}))
         else:
-            raise
+            http_issue = _http_issue(issue.endpoint, issue.status)
+            if http_issue is None or (issue.kind, issue.stage, issue.code) != (
+                http_issue.kind, http_issue.stage, http_issue.code
+            ):
+                raise
+            evidence = {"code": http_issue.code, "endpoint": http_issue.endpoint}
+            if http_issue.status != 401:
+                evidence["status"] = http_issue.status
+            print(json.dumps(evidence))
         return
     if not isinstance(proof, Proof) or time.monotonic() >= deadline:
         raise ValueError("Invalid SQLite quota worker result")
@@ -106,6 +127,10 @@ def _read_proof(stdout):
         if result.keys() == {"code"} and code in _PROOF_ISSUES:
             return UpstreamIssue(*_PROOF_ISSUES[code], code)
         if result.keys() == {"code", "endpoint"} and code == "upstream_401":
-            endpoint = result["endpoint"]
-            return UpstreamIssue("auth_invalid", _AUTH_ENDPOINTS[endpoint], endpoint, code, 401)
+            if issue := _http_issue(result["endpoint"], 401):
+                return issue
+        if result.keys() == {"code", "endpoint", "status"}:
+            issue = _http_issue(result["endpoint"], result["status"])
+            if issue is not None and issue.status != 401 and issue.code == code:
+                return issue
     return Proof(**result)

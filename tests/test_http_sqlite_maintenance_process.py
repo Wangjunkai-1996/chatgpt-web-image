@@ -13,6 +13,7 @@ from cgimg.http_managed_schema import M, timestamp
 from cgimg.http_release import worker_options
 from cgimg.http_sqlite_ledger import LedgerUnavailable
 from cgimg.http_sqlite_maintenance import claim_quota_recheck
+from cgimg.http_sqlite_maintenance_proof import _read_proof
 from tests.test_http_sqlite_permit import _replace, stores
 from tests.test_http_sqlite_usage import scenario
 
@@ -77,6 +78,10 @@ def request(self, method, url, **kwargs):
         return SimpleNamespace(status_code=302, headers={'Location': 'https://untrusted.invalid/'})
     if mode == 'auth_invalid':
         return SimpleNamespace(status_code=401)
+    if mode.startswith('http_'):
+        _, target, status = mode.split('_')
+        if name == target:
+            return SimpleNamespace(status_code=int(status), text='private-upstream-body')
     return SimpleNamespace(status_code=200, json=lambda: payload)
 
 account_service.get_account = forbidden
@@ -136,6 +141,44 @@ def test_real_proof_reader_through_offline_subprocess(runtime, tmp_path, caplog,
     assert (updated["observation"] and updated["observation"]["code"]) == observation
     assert "synthetic-access" not in caplog.text
     assert "wrong-user" not in caplog.text
+
+
+@pytest.mark.parametrize(("target", "status", "code", "stage", "endpoint", "requests"), [
+    ("me", 403, "upstream_403", "identity", "web_me", ["me"]),
+    ("plan", 503, "upstream_5xx", "plan", "web_accounts", ["me", "plan"]),
+    ("quota", 429, "upstream_429", "quota", "web_conversation_init", ["me", "plan", "quota"]),
+])
+def test_upstream_http_failure_keeps_safe_account_evidence(
+    runtime, tmp_path, caplog, target, status, code, stage, endpoint, requests,
+):
+    gate, ledger, row = runtime
+    calls = tmp_path / "upstream-calls"
+    command = [*_python(_FAKE_UPSTREAM), str(calls), f"http_{target}_{status}"]
+    with gate.instance():
+        assert not runner.run_quota_recheck(ledger, command, timeout=5)
+        assert claim_quota_recheck(ledger) is None
+    assert calls.read_text().splitlines() == requests
+    updated = ledger.get_account(row[ID_FIELD])[M]
+    observation = updated["observation"]
+    assert (observation["code"], observation["source_endpoint"], observation["stage"],
+            observation["http_status"]) == (code, endpoint, stage, status)
+    assert updated["state"] == "quota_wait"
+    assert updated["next_check_at"] > timestamp()
+    assert (updated["quota_remaining"], updated["usage_revision"]) == (3, 90)
+    assert f"reason={code} endpoint={endpoint} http_status={status}" in caplog.text
+    assert "private-upstream-body" not in caplog.text
+    assert "synthetic-access" not in caplog.text
+
+
+@pytest.mark.parametrize("response", [
+    b'{"code":"upstream_429","endpoint":"web_me","status":503}',
+    b'{"code":"upstream_429","endpoint":"web_me","status":429.0}',
+    b'{"code":"upstream_429","endpoint":"https://untrusted.invalid/","status":429}',
+    b'{"code":"upstream_429","endpoint":"web_me","status":429,"body":"private"}',
+])
+def test_quota_worker_rejects_invalid_http_evidence(response):
+    with pytest.raises((ValueError, TypeError)):
+        _read_proof(response)
 
 
 @pytest.mark.parametrize(("operation", "expected_reason"), [

@@ -48,6 +48,8 @@ _EXCEPTIONS = {
     "RequestException", "ProxyError", "HTTPError", "IncompleteRead", "ChunkedEncodingError", "OSError",
     "FileNotFoundError", "PermissionError", "MemoryError", "LookupError", "RuntimeError", "KeyError",
     "ValueError", "TypeError", "AttributeError", "JSONDecodeError", "UnicodeError", "ValidationError",
+    "LedgerBusy", "LedgerUnavailable", "WriteDenied", "RequestDeadlineExceeded",
+    "DatabaseError", "IntegrityError", "OperationalError",
 }
 _ENUMS = {
     "cohort": {"ineligible", "batch_two", "control"},

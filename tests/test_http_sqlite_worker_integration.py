@@ -12,6 +12,7 @@ from cgimg import http_managed_usage
 from cgimg import http_dispatch
 from cgimg.http_accounts import ID_FIELD, _path
 from cgimg.http_api import create_app
+from cgimg.http_error_report import report
 from cgimg.http_managed_schema import M
 from cgimg.http_sqlite_generation import (
     GenerationAttempt, block_generation_submission, finish_generation, generation_status, pending_generations,
@@ -31,7 +32,8 @@ from types import SimpleNamespace
 
 import cgimg._vendor_path
 from cgimg.http_generate import checked_image
-from cgimg import http_generate
+from cgimg import http_diagnostics as diag, http_generate, http_upstream
+from cgimg.http_image_trace import ImageResultError
 from cgimg.super_resolution import SuperResolutionError
 from curl_cffi.requests import Session
 from services.openai_backend_api import OpenAIBackendAPI
@@ -57,6 +59,9 @@ def local_request(self, method, url, **kwargs):
         else:
             assert 'ordinary' not in mode
             assert url.startswith('https://chatgpt.com/backend-api/accounts/check/')
+            if mode == 'refresh-plan-unavailable':
+                return SimpleNamespace(status_code=503, text=json.dumps({
+                    'error': {'message': 'private refresh response'}}))
             body = {'accounts': {'default': {'account': {'account_id': 'personal', 'plan_type': 'free'}}}}
         return SimpleNamespace(status_code=200, json=lambda: body)
     assert method == 'POST' and url == 'https://chatgpt.com/backend-api/f/conversation'
@@ -80,6 +85,8 @@ def local_outputs(backend, request):
     assert backend.find_conversation_by_prompt('fixture', 0) == ''
     backend.session.request('POST', 'https://chatgpt.com/backend-api/f/conversation')
     list(conversation.conversation_events(backend, request))
+    if mode == 'turn-error':
+        backend._poll_image_results('fixture')
     yield SimpleNamespace(kind='result', text=None, conversation_id='fixture', data=[
         {'b64_json': os.environ['CGIMG_TEST_IMAGE']},
     ])
@@ -89,6 +96,24 @@ def local_events(backend, request):
 
 if mode == 'local-failure':
     http_generate.checked_image = fail_after_validation
+
+if mode == 'turn-error':
+    original_backend = http_upstream._new_backend
+
+    def backend_with_failed_poll(token, work):
+        backend = original_backend(token, work)
+
+        def failed_poll(_conversation_id, *_args, **_kwargs):
+            diag.enter(work, 'poll')
+            work.poll_evidence = {'reads': 2, 'matched_reads': 2, 'turn_check': 'confirmed',
+                                  'turn_code': 'internal_server_error', 'notice_hint': 'busy'}
+            diag.checkpoint_poll(work)
+            raise ImageResultError('image_upstream_turn_error')
+
+        backend._poll_image_results = failed_poll
+        return backend
+
+    http_upstream._new_backend = backend_with_failed_poll
 
 if mode in ('zero', 'replacement'):
     OpenAIBackendAPI._get_me = lambda self: {'id': 'synthetic-id', 'email': 'synthetic@example.test'}
@@ -111,12 +136,14 @@ conversation.conversation_events = local_events
     ("zero", "not_sent", 0, False, 502),
     ("blocked-write", "not_sent", 0, False, 503),
     ("crash", None, 1, None, 502),
+    ("turn-error", None, 1, None, 502),
     ("unbound", None, 1, None, 502),
     ("revoked", "used", 1, False, 502),
     ("replacement", "not_sent", 1, False, 200),
     ("refresh-success", "used", 1, True, 200),
     ("refresh-timeout", None, 0, None, 502),
     ("refresh-mismatch", None, 0, None, 502),
+    ("refresh-plan-unavailable", None, 0, None, 502),
     ("refresh-ordinary-success", "used", 1, True, 200),
     ("refresh-ordinary-mismatch", None, 0, None, 502),
 ])
@@ -154,6 +181,8 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, [str(tmp_path), parent_pythonpath])))
     monkeypatch.setenv("CGIMG_TEST_UPSTREAM", mode)
     monkeypatch.setenv("CGIMG_HTTP_ACCOUNT_BACKEND", "json")
+    events = tmp_path / "events"
+    monkeypatch.setenv("CGIMG_IMAGE_EVENT_LOG_DIR", str(events))
     send_log = tmp_path / "sends"
     refresh_log = tmp_path / "refreshes"
     monkeypatch.setenv("CGIMG_TEST_SENDS", str(send_log))
@@ -179,7 +208,7 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
         response = (client.post('/v2/images/edits', headers=HEADERS,
                                 data={'model': 'gpt-image-2', 'prompt': 'Make the image red'},
                                 files={'image': ('reference.png', image_bytes(), 'image/png')})
-                    if mode == 'edit' else post(client))
+                    if mode in ('edit', 'turn-error') else post(client))
     if delivery or mode == "replacement":
         assert response.json()["data"][0]["b64_json"] == image
     assert response.status_code == status, response.text
@@ -187,6 +216,39 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
         assert response.json()["error"]["code"] == "image_upstream_quota_exhausted"
     if mode == "blocked-write":
         assert response.json()["error"]["code"] == "account_store_unavailable"
+        case_id, = report(events, gateway_id=correlation)["case_ids"]
+        failure, = report(events, case_id=case_id)["diagnosis"]["failures"]
+        assert failure["exception"] == "LedgerUnavailable"
+        assert failure["location"][0] == "http_sqlite_ledger.py"
+    if mode == "turn-error":
+        assert response.json()["error"]["code"] == "image_upstream_turn_error"
+        case_id, = report(events, gateway_id=correlation)["case_ids"]
+        case = report(events, case_id=case_id)
+        failure, = case["diagnosis"]["failures"]
+        assert failure["stage"] == "poll" and failure["code"] == "image_upstream_turn_error"
+        assert failure["exit_code"] == 0
+        assert failure["poll"]["turn_check"] == "confirmed"
+        assert failure["poll"]["turn_code"] == "internal_server_error"
+        assert "internal_server_error" in case["diagnosis"]["conclusion"]
+        assert "synthetic-access" not in (events / "errors.jsonl").read_text()
+        assert "Make the image red" not in (events / "errors.jsonl").read_text()
+    if mode == "rejected":
+        case_id, = report(events, gateway_id=correlation)["case_ids"]
+        failure, = report(events, case_id=case_id)["diagnosis"]["failures"]
+        assert failure["rejected_at_submission"] and failure["http_status"] == 429
+    refresh_proof_failures = {
+        "refresh-mismatch": ("identity", "identity_mismatch", None),
+        "refresh-ordinary-mismatch": ("identity", "identity_mismatch", None),
+        "refresh-plan-unavailable": ("plan", "upstream_5xx", 503),
+    }
+    if mode in refresh_proof_failures:
+        case_id, = report(events, gateway_id=correlation)["case_ids"]
+        failure, = report(events, case_id=case_id)["diagnosis"]["failures"]
+        assert (failure["stage"], failure["code"], failure.get("http_status")) == refresh_proof_failures[mode]
+        archive = (events / "errors.jsonl").read_text()
+        assert "private refresh response" not in archive and "different-user" not in archive
+    if mode == "delivered":
+        assert report(events)["archive"]["files"] == 0
     assert (send_log.read_text().splitlines() if send_log.exists() else []) == ["send"] * sends
     assert (refresh_log.read_text().splitlines() if refresh_log.exists() else []) == (
         ["refresh"] if mode.startswith("refresh-") else [])

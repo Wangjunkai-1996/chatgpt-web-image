@@ -19,7 +19,11 @@ _log = logging.getLogger(__name__)
 
 
 def _handle_failure(ledger, work, failure, issue=None):
-    _log.warning("sqlite_quota_worker_failed reason=%s", failure)
+    if issue is not None and issue.status is not None:
+        _log.warning("sqlite_quota_worker_failed reason=%s endpoint=%s http_status=%d",
+                     failure, issue.endpoint, issue.status)
+    else:
+        _log.warning("sqlite_quota_worker_failed reason=%s", failure)
     if not fail_quota_recheck(ledger, work, worker_exited=True, issue=issue):
         release_quota_recheck(ledger, work, worker_exited=True)
 

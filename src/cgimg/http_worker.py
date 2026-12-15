@@ -61,6 +61,7 @@ def main():
 
 def _sqlite_generation():
     from cgimg import http_diagnostics as diag
+    from cgimg.http_managed_outcome import UpstreamIssue
     from cgimg.http_sqlite_generation import GenerationAttempt
     from cgimg.http_sqlite_ledger import LedgerIdentity
     from cgimg.http_sqlite_worker import SqliteTransportWork, open_sqlite_worker
@@ -80,6 +81,8 @@ def _sqlite_generation():
             work = SimpleNamespace(purpose="generate")
             diag.attach(work)
             diag.capture(work, exc, code="worker_start_failed")
+        elif isinstance(exc, UpstreamIssue):
+            diag.capture(work, exc, stage=exc.stage, code=exc.code, status=exc.status)
         else:
             diag.capture(work, exc)
         raise
