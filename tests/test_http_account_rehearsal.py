@@ -69,6 +69,7 @@ def _assert_service(env, key, *, readonly):
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         proc.wait(timeout=5)
+                        raise
 
 
 def _exercise_account_modes(tmp_path):
@@ -121,6 +122,29 @@ def test_round_trip_and_start_all_account_modes():
     # Release control binds an AF_UNIX socket, whose path has a small OS limit.
     with TemporaryDirectory(prefix="cgimg-image-", dir="/tmp") as directory:
         _exercise_account_modes(Path(directory))
+
+
+def test_service_check_fails_when_shutdown_needs_sigkill(monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    import pytest
+
+    listener = Mock()
+    listener.getsockname.return_value = ("127.0.0.1", 12345)
+    proc = Mock()
+    proc.poll.return_value = None
+    proc.wait.side_effect = [subprocess.TimeoutExpired("uvicorn", 5), -9]
+    monkeypatch.setattr(socket, "socket", lambda: listener)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: nullcontext(proc))
+    monkeypatch.setitem(globals(), "_request", lambda *args: (200, {"accounts": 1}))
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        _assert_service({}, "synthetic-key", readonly=False)
+
+    proc.terminate.assert_called_once_with()
+    proc.kill.assert_called_once_with()
+    assert proc.wait.call_count == 2
 
 
 if __name__ == "__main__":

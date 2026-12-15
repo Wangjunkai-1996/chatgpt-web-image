@@ -40,13 +40,19 @@ go test -mod=readonly -tags unit ./internal/handler -run '^(TestPrivateImageProt
 CGIMG_HTTP_FIXTURES="$d/stage5-v2-fixtures.json" go test -mod=readonly ./internal/service -run '^TestPrivateImageProtocolPythonContract$' -count=1 -timeout=30s -v
 ```
 
-图服阶段 5 的两组定向测试分别通过 320 项和 396 项。第二组另有一个失败。在独立归档出的改动前源码中，用同一个虚拟环境和同一个用例重现了失败，保留这项缺口。
+图服阶段 5 的两组定向测试分别通过 320 项和 396 项。第二组当时另有一个失败，在独立归档出的改动前源码中也能重现。
 
 ```sh
 .venv/bin/python -B -m pytest -q -p no:cacheprovider --tb=short tests/test_http_api{,_retirement,_migration}.py tests/test_http_image_v2.py tests/test_http_{protocol_stats,protocol_window,image_sse,edits,edit_deadline,result_errors,request_logging,release_admission}.py
 .venv/bin/python -B -m pytest -q -p no:cacheprovider --tb=short tests/test_http_{account_rehearsal,admission_diagnostics,admission_stop,batch_outcomes,capacity,error_archive,image_trace,image_validation,preflight_terminal,sqlite_dispatch,sqlite_readonly_api,sqlite_worker_integration,upscale}.py
 # 在改动前源码归档目录中，repo_directory 指向当前图服 checkout
 PYTHONPATH="$archive_directory/src:$archive_directory" "$repo_directory/.venv/bin/python" -B -m pytest -q -p no:cacheprovider --tb=short tests/test_http_error_archive.py::test_channel_links_attempts_without_mistaking_an_early_rejection_for_a_timeout
+```
+
+后续自测修正了该用例。每次模拟尝试使用独立的对象，与调度器一致，继续断言同次尝试的事件共用 ID、不同尝试的 ID 独立。原定向结果保留，错误归档与诊断两组用例复测共 19 项通过。
+
+```sh
+.venv/bin/python -B -m pytest -q -p no:cacheprovider tests/test_http_error_archive.py tests/test_http_diagnostics.py
 ```
 
 ## 从负例读协议边界

@@ -55,6 +55,24 @@ def test_overlay_logo_keeps_base_size(tmp_path):
     assert im.size == (1672, 941)  # base size unchanged
 
 
+def test_overlay_tall_logo_preserves_entire_mark_and_margin(tmp_path):
+    base_path = tmp_path / "base.png"
+    logo_path = tmp_path / "logo.png"
+    out = tmp_path / "branded.png"
+    base = Image.new("RGB", (320, 180), "white")
+    base.save(base_path)
+    logo = Image.new("RGBA", (24, 120), "red")
+    logo.paste("green", (0, 108, 24, 120))
+    logo.save(logo_path)
+
+    overlay_logo(str(base_path), str(logo_path), str(out), position="bottom-right")
+
+    with Image.open(out) as result:
+        assert ImageChops.difference(result, base).getbbox() == (278, 10, 310, 170)
+        assert result.getpixel((290, 15)) == (255, 0, 0)
+        assert result.getpixel((290, 165)) == (0, 128, 0)
+
+
 def test_overlay_bad_position(tmp_path):
     base = Image.new("RGB", (100, 100), (0,0,0)); bp = tmp_path / "b.png"; base.save(bp)
     logo = Image.new("RGBA", (10, 10), (255,0,0,255)); lp = tmp_path / "l.png"; logo.save(lp)

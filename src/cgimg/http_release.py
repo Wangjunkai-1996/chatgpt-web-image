@@ -86,10 +86,11 @@ class ReleaseGate:
                 return {"mode": "frozen", "revision": None, **self._counts}
 
     @contextmanager
-    def enter(self, kind="requests"):
+    def enter(self, kind="requests", *, wait=True):
         accepted = False
         try:
-            with self._locked(fcntl.LOCK_SH), self._counts_lock:
+            mode = fcntl.LOCK_SH if wait else fcntl.LOCK_SH | fcntl.LOCK_NB
+            with self._locked(mode), self._counts_lock:
                 if self._read().get("mode") == "running" and self.ledger.is_file():
                     self._counts[kind] += 1
                     accepted = True

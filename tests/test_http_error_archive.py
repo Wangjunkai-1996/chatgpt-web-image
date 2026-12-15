@@ -131,7 +131,8 @@ def test_channel_links_attempts_without_mistaking_an_early_rejection_for_a_timeo
             child = SimpleNamespace(purpose="generate", diagnostic_fd=parent.diagnostic_fd, diagnostic_child=True)
             diag.capture(child, None, stage="identity", code="upstream_401", status=401)
             diag.failure({}, "worker_failed", child)
-        parent.image_lease, parent.image_outcome = "released", "worker_failed"
+        parent = SimpleNamespace(purpose="generate", image_route="generate", image_format="png",
+                                 image_upscale="disabled", image_lease="released", image_outcome="worker_failed")
         with diag.channel(parent):
             child = SimpleNamespace(purpose="generate", diagnostic_fd=parent.diagnostic_fd, diagnostic_child=True)
             diag.poll_retry(child, "upstream_5xx", 502)

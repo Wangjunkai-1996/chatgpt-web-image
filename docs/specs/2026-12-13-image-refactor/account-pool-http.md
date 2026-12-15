@@ -1,6 +1,6 @@
 # 账号池 HTTP 接口、停写与回归
 
-2026 年 12 月 14 日 · 源码基线 `0f2cdec` · 开发规格，待实现
+开发规格基线为 2026 年 12 月 14 日的 `0f2cdec`。下方路由表已对齐私网 v2，后续章节保留原设计。实施结果见[开发总览](account-pool-development.md)，部署用法见[部署指南](../../../deploy/README.md#http-账号池配置)。
 
 [开发总览](account-pool-development.md) · [调度和进程](account-pool-runtime.md) · [存储和迁移](account-pool-storage.md) · [分批上线](account-pool-rollout.md)
 
@@ -8,11 +8,11 @@
 
 | 入口 | 必须保留的行为 | 现有定向覆盖 |
 | --- | --- | --- |
-| `GET /v1/models`、可选的 `GET /v2/models` | 同一模型目录和 Bearer 鉴权，响应无图片摘要。`CGIMG_ENABLE_IMAGE_API_V2=1` 才挂载三条 v2 路由。模型查询没有派发和账本副作用。 | [HTTP API](../../../tests/test_http_api.py#L43) · [v2 路由](../../../tests/test_http_image_v2.py#L143) |
-| `POST /v1/images/generations`、可选的 v2 同名入口 | 保留非空提示词、模型、`n=1…4`、比例和尺寸预设、画质映射、`b64_json`、`user` 以及未知字段校验。覆盖 PNG、JPEG、WebP、GIF 和静态超分。GIF 的模型、帧数、帧延时和像素上限按原规则校验。 | [参数、格式和部分交付](../../../tests/test_http_api.py#L87) · [模型与大小定义](../../../src/cgimg/http_api.py#L47) |
-| `POST /v1/images/edits`、可选的 v2 同名入口 | 仅接收 multipart 的 `image`、`image[]`，混用时保留顺序。1–8 张单帧 PNG、JPEG 或 WebP。校验文件大小、像素、文件类型、重复字段、截断、解码和安全的错误参数名。维持独立上传验证槽，关闭所有临时文件，上传时限计入同一整单截止。 | [上传解析和清理](../../../src/cgimg/http_edits.py#L133) · [编辑参数](../../../tests/test_http_edits.py) · [编辑时限](../../../tests/test_http_edit_deadline.py) |
-| 普通 JSON 响应 | 同一派发返回的已确认图片按收集顺序交付，实际图片数不超过 `n`。完整和部分结果沿用 HTTP 200，v1 使用 `created`、`data`，v2 附同次派发的 `summary`。零图沿用既有失败映射。 | [共用响应](../../../src/cgimg/http_api.py#L246) · [双版对照](../../../tests/test_http_image_v2.py#L45) · [生成续批](../../../tests/test_http_admission_stop.py#L89) |
-| `stream=true` | 仅返回完成的图。分别使用 `image_generation.completed` 和 `image_edit.completed`，每张一事件。v2 在逐图事件后加一条 `image_batch.completed`，完整发送以一次 `[DONE]` 收尾。发头前验证整批。零图或预检失败仍返回 JSON。发头后断连保留已发送的数据，禁止补造完成事件。 | [SSE 序列化](../../../src/cgimg/http_image_stream.py#L17) · [逐图事件和断连](../../../tests/test_http_image_sse.py) · [双版早期失败](../../../tests/test_http_image_v2.py#L103) |
+| `GET /v2/models` | 使用 Bearer 鉴权，响应不含图片摘要，查询不派发任务或修改账本。 | [模型目录](../../../tests/test_http_api.py#L43) · [退役路由检查](../../../tests/test_http_api_retirement.py#L36) |
+| `POST /v2/images/generations` | 校验非空提示词、模型、`n=1…4`、比例和尺寸预设、画质映射、`b64_json`、`user` 以及未知字段。支持 PNG、JPEG、WebP、GIF 和静态超分。GIF 的模型、帧数、帧延时和像素上限按原规则校验。 | [参数、格式和部分交付](../../../tests/test_http_api.py#L87) · [模型与大小定义](../../../src/cgimg/http_api.py#L47) |
+| `POST /v2/images/edits` | 仅接收 multipart 的 `image`、`image[]`，混用时保留顺序。1–8 张单帧 PNG、JPEG 或 WebP。校验文件大小、像素、文件类型、重复字段、截断、解码和安全的错误参数名。维持独立上传验证槽，关闭所有临时文件，上传时限计入同一整单截止。 | [上传解析和清理](../../../src/cgimg/http_edits.py#L133) · [编辑参数](../../../tests/test_http_edits.py) · [编辑时限](../../../tests/test_http_edit_deadline.py) |
+| 普通 JSON 响应 | 同一派发返回的已确认图片按收集顺序交付，实际图片数不超过 `n`。完整和部分结果返回 HTTP 200，包含 `created`、`data` 及同次派发的 `summary`。零图沿用既有失败映射。 | [共用响应](../../../src/cgimg/http_api.py#L318) · [v2 结果](../../../tests/test_http_image_v2.py#L45) · [生成续批](../../../tests/test_http_admission_stop.py#L89) |
+| `stream=true` | 仅返回完成的图。分别使用 `image_generation.completed` 和 `image_edit.completed`，每张一事件。逐图事件后有一条 `image_batch.completed`，完整发送以一次 `[DONE]` 收尾。发头前验证整批。零图或预检失败仍返回 JSON。发头后断连保留已发送的数据，禁止补造完成事件。 | [SSE 序列化](../../../src/cgimg/http_image_stream.py#L17) · [逐图事件和断连](../../../tests/test_http_image_sse.py) |
 | `GET /healthz`、`GET /readyz` | 健康探针反映进程。受保护的就绪查询返回本地配置状态、可用量和派发计数。账号已配置但暂时无可用量时继续返回配置状态。完全未配置时继续返回 `503 upstream_not_configured`。 | [探针](../../../src/cgimg/http_api.py#L221) · [验证配置、只读和去重](../../../tests/test_http_admission_diagnostics.py#L112) |
 | `PUT /internal/accounts/{source_instance}/{account_id}` | 维持独立管理鉴权、来源/目标授权、请求限制和原响应。覆盖启用类 `enroll`、`reauthorize`、`resume`，暂停类 `operator_pause`、`plan_unconfirmed`，移除类 `operator_remove`、`plan_paid`、`official_terminal`、`source_deleted`，含永久终态。精确重放返回 200，新版本接受返回 202，旧版本、同版本不同命令、冲突身份等返回原 409 代码。 | [管理路由](../../../src/cgimg/http_management_api.py#L97) · [命令规则](../../../src/cgimg/http_managed_schema.py#L19) · [幂等与撤销](../../../src/cgimg/http_managed.py#L80) · [管理用例](../../../tests/test_http_managed.py) |
 | `GET /internal/accounts` | 保持来源校验、点查缺失的 `row=null`、按 `account_id` 升序的游标分页和 `next_after_account_id`。回执维持现有状态、版本、用量及观察字段。分页条件只限制回执列表，计算占用原因要关联跨页、跨来源和普通账号的冲突。点查与分页均保留 `Cache-Control: no-store`。 | [参数与响应](../../../src/cgimg/http_management_api.py#L131) · [回执计算](../../../src/cgimg/http_managed.py#L29) |

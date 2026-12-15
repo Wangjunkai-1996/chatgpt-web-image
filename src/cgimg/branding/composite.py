@@ -28,7 +28,7 @@ def overlay_logo(base_path: str, logo_path: str, out_path: str,
                  margin: float = 0.03) -> str:
     """Composite `logo_path` onto `base_path` in a corner; save PNG to out_path.
 
-    - logo WIDTH becomes scale * base_width (aspect ratio preserved)
+    - logo width targets scale * base_width, capped to fit the padded canvas
     - margin * base_width padding from the edges
     - logo alpha used as the paste mask so transparency is respected
     Returns out_path. Raises ValueError on an unknown position.
@@ -41,13 +41,13 @@ def overlay_logo(base_path: str, logo_path: str, out_path: str,
 
     base_w, base_h = base.size
 
-    # Resize logo to target width, keeping its aspect ratio.
-    target_w = max(1, int(round(scale * base_w)))
-    ratio = target_w / logo.width
-    target_h = max(1, int(round(logo.height * ratio)))
+    pad = max(0, min(round(margin * base_w), (min(base_w, base_h) - 1) // 2))
+    width_limit = min(max(1, round(scale * base_w)), base_w - 2 * pad)
+    ratio = min(width_limit / logo.width, (base_h - 2 * pad) / logo.height)
+    target_w = max(1, round(logo.width * ratio))
+    target_h = max(1, round(logo.height * ratio))
     logo = logo.resize((target_w, target_h), Image.LANCZOS)
 
-    pad = int(round(margin * base_w))
     x, y = _paste_xy(position, base_w, base_h, target_w, target_h, pad)
 
     # Alpha-composite: paste the logo using its own alpha channel as the mask.

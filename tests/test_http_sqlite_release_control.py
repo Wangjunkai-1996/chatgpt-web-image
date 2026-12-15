@@ -1,5 +1,6 @@
 """Exercise the explicit SQLite runtime's drain, freeze and recovery offline."""
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import json
 import subprocess
 import sys
@@ -9,7 +10,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from cgimg import http_api
+from cgimg import http_api, http_management_api
 from cgimg.http_accounts import ID_FIELD
 from cgimg.http_release import WriteDenied, maintenance_claim
 from cgimg.http_sqlite_generation import claim_generation, pending_generations, record_submit_intent
@@ -32,6 +33,28 @@ def sqlite_release(release_env):
     flags = ("--sqlite-dir", str(writer.path.parent), "--ledger-id", original.identity.ledger_id,
              "--batch", original.identity.batch_id, "--schema-version", str(original.identity.version))
     return writer, state, flags
+
+
+def test_http_admission_does_not_wait_for_permit_lock(sqlite_release):
+    writer, _, _ = sqlite_release
+    gate = writer._write_gate
+    settings = http_management_api.Settings("m" * 32, "source", "target", None)
+    app = http_api.create_app(KEY, sqlite_writer=writer, management=settings, maintenance_enabled=False)
+    app.state.generate = lambda _: [dict(IMAGE)]
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=3) as pool:
+        with gate._locked(fcntl.LOCK_EX):
+            image = pool.submit(post, client)
+            management = pool.submit(client.put, "/internal/accounts/source/1",
+                                     headers={"Authorization": "Bearer " + settings.key})
+            health = pool.submit(client.get, "/healthz")
+            image_response = image.result(timeout=2)
+            management_response = management.result(timeout=2)
+            assert image_response.status_code == management_response.status_code == 503
+            assert image_response.json()["error"]["code"] == "service_maintenance"
+            assert management_response.json() == {"code": "service_maintenance"}
+            assert health.result(timeout=2).status_code == 200
+        assert gate.snapshot()["requests"] == 0
+        assert post(client).status_code == 200
 
 
 def test_drain_waits_for_admitted_requests_and_maintenance(sqlite_release):

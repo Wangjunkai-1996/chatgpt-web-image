@@ -2,7 +2,7 @@
 
 [五阶段总册](api-retirement-development.md) · [图服 HTTP](api-retirement-http.md) · [测试与计费](api-retirement-testing.md)
 
-**2026 年 12 月 15 日，Sub2API 本地提交 `a971341d2`，尚未上线。** 本地已接入四处出站统计，公开响应测试已能脱离内部 v1 样本运行。运行代码仍支持内部双版。该提交基于 `352709d61e`，本地曾临时合入文本修复 `ea2f50833c` 验证兼容性，随后取消临时合并。文本分支未改动。[实现记录](api-retirement-implementation.md)区分两次验证的结果。
+**2026 年 12 月 15 日，图片网关 `d4b5e793e` 已退役内部 v1，继续提供公开 `/v1`。** 下文关于四处出站统计的示例来自过渡提交 `a971341d2`。[实现记录](api-retirement-implementation.md)保留过渡期和最终版本的验收结果。
 
 ## 阶段 1 至 2 · 从实际发出请求的位置查漏
 
@@ -34,8 +34,8 @@
 | 输入方式 | 覆盖范围 |
 |---|---|
 | 未设置 `CGIMG_HTTP_FIXTURES` | 读取 `testdata/private_image_v2.json` 的 16 条冻结输入，仅验证网关 |
-| [图服导出器](../../../tests/export_image_http_fixtures.py)加 `--v2-only` | 在进程内关闭内部 v1，导出 16 条 v2 输入。生成和编辑各 3 组 JSON、5 组 SSE |
-| 图服导出器使用默认参数 | 导出双版共 32 条。旧版 SSE 只对照公开正文，不经过旧版网关转发 |
+| 当前[图服导出器](../../../tests/export_image_http_fixtures.py) | 无需参数，导出 16 条 v2 输入。生成和编辑各 3 组 JSON、5 组 SSE |
+| 过渡提交 `7a32c20` 的图服导出器 | 默认导出双版共 32 条，`--v2-only` 导出 16 条。旧版 SSE 只对照公开正文 |
 
 **请求 4 张，返回 2 张。** 分别注入 `capacity` 和 `result_timeout`，检查公开 JSON 正文相同且 `ImageCount=2`。摘要数量冲突时保留已校验图片并报告异常。丢失响应、意外 404 或矛盾的 429 摘要都不能触发跨版本重放。
 
@@ -43,11 +43,11 @@
 
 **合成计量。** 每组 v2 的 16 条样本中，10 条经过转发并执行 `openai_images_private_v2_billing_test.go` 的 `checkPrivateImageBilling`。按测试单价 0.01，交付 2 张的金额为 0.02。第二次提交相同用量任务时，由替身返回重复结果，断言结算命令一致、缓存扣减仍只有一次。这里只重复用量任务，图片请求没有重发。真实数据库事务与最终账单仍待核对。
 
-**剩余证据。** 本地契约已解除对内部 v1 输入的依赖。主备版本能否独立使用 v2、调用方是否全部覆盖、实际交付与最终结算是否一致仍待验证。保留内部 v1 分支及公开 v1 兼容测试。
+实际切换后，主备网关均支持内部 v2，公开 v1 兼容测试继续保留。服务端交付与 Sub2API 用量的抽样核对，以及客户端实收和 NewAPI 净扣费的证据边界，见[最终验收](api-retirement-implementation.md#最终镜像与网关)。
 
 ## 定向验证
 
-从图服根目录执行，`SUB2_BACKEND` 指向目标工作树的 `backend` 绝对路径。使用本地 Go 1.27.5 和已缓存依赖。以下示例验证仅启用 v2 的合成样本。
+从图服根目录执行，`SUB2_BACKEND` 指向目标工作树的 `backend` 绝对路径。使用本地 Go 1.27.5 和已缓存依赖。以下命令复验最终版本的 v2 合成样本。
 
 ```sh
 (
@@ -57,14 +57,13 @@
   fixture_file=$(mktemp)
   trap 'rm -f "$fixture_file"' EXIT
   export CGIMG_HTTP_FIXTURES="$fixture_file"
-  .venv/bin/python -B -m tests.export_image_http_fixtures --v2-only > "$fixture_file"
+  .venv/bin/python -B -m tests.export_image_http_fixtures > "$fixture_file"
   cd "$SUB2_BACKEND"
   export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOVCS='*:off' GOFLAGS='' GOWORK=off
-  go test -mod=readonly ./internal/service -run '^(TestPrivateImageHTTP.*|TestPrivateImageProtocol.*|TestAccountTestService_OpenAIImageAPIKey(UsesConfiguredV1BaseURL|OmitsUnsupportedResponseFormat)|TestForwardOpenAIImages_ActualOutputCountIndependentOfBillingSwitch|TestOpenAIGatewayServiceRecordUsage_ChannelImageBillingUsesImageCountAndSharedMultiplier)$' -count=1 -timeout=45s -v
-  go test -mod=readonly -tags unit ./internal/handler -run '^(TestPrivateImageProtocolNoReplayAcrossVersions|TestOpenAIGatewayHandlerImages_WebImageReplayBoundary)$' -count=1 -timeout=35s -v
+  go test -mod=readonly ./internal/service -run '^TestPrivateImageProtocolPythonContract$' -count=1 -timeout=30s -v
 )
 ```
 
-最终定向验证通过 14 个服务层和 2 个处理器顶层用例。复验仅 v2 的跨仓契约时，还要核对 `external=true, fixtures=16` 及 10 个 `billing` 子用例。零匹配、跳过或仅使用冻结输入均不能作为当次跨仓验证通过的证据。
+复验时核对 `external=true, fixtures=16` 以及 10 个 `billing` 子用例。服务层与处理器的其他定向命令见[实现记录](api-retirement-implementation.md#最终镜像与网关)。
 
 整包验证中有 20 项失败在基线上复现，另遇超时。整包未通过，以上定向结果只覆盖所列行为。

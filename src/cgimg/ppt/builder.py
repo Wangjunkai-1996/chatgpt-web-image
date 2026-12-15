@@ -1,7 +1,12 @@
 """Assemble image files into a full-bleed PPTX. Image aspect should match the
 slide aspect (16:9 -> 1672x941 images) for edge-to-edge with no bars/crop."""
 from __future__ import annotations
+from contextlib import suppress
 import os
+from pathlib import Path
+from shutil import copymode
+from tempfile import TemporaryDirectory
+
 from pptx import Presentation
 from pptx.util import Inches
 
@@ -37,7 +42,12 @@ def build_pptx(image_paths: list[str], out_path: str, aspect: str = "16:9") -> s
         slide = prs.slides.add_slide(blank)
         slide.shapes.add_picture(img, 0, 0, prs.slide_width, prs.slide_height)
 
-    out_dir = os.path.dirname(os.path.abspath(out_path))
-    os.makedirs(out_dir, exist_ok=True)
-    prs.save(out_path)
+    destination = Path(out_path).resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent) as staging:
+        staged = Path(staging) / "deck.pptx"
+        prs.save(staged)
+        with suppress(FileNotFoundError):
+            copymode(destination, staged)
+        staged.replace(destination)
     return out_path

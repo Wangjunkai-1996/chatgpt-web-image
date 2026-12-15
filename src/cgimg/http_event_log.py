@@ -70,6 +70,7 @@ _ENUMS = {
     "hold_reason": {"refresh_outcome_unknown", "submission_outcome_unknown", "evidence_conflict",
                     "settlement_not_confirmed"},
     "stop_reason": {"worker_limit", "pool_lock_busy", "no_eligible_accounts", "request_deadline", "no_accounts_configured",
+                    "client_disconnected",
                     "account_store_unavailable", "reservation_failed", "submit_failed", "worker_failed",
                     "mixed_worker_errors", "upscale_failed",
                     "reselection_exhausted", "replacement_shortfall", *RESULT_ERROR_CODES},

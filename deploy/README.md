@@ -3,6 +3,7 @@
 上游来源：`vuhai2002/chatgpt-web-image`，原始提交
 `966aa87f3cf9d6263a25b963fed48f2a78683bd3`。
 内网 HTTP 入口独立于 CLI 和 stdio MCP。默认部署通过共享 Docker 网络访问。参见[工程入口](#工程入口)。
+学习和自测可先用合成输入跑通私网协议，再按需要检查容器与网关。[定向验证](#定向验证)
 
 ## Sub2API 配置
 
@@ -25,7 +26,8 @@
 ssh deploy-host.example 'cd /opt/chatgpt-web-image && sudo cat secrets/api-key'
 ```
 
-图服内部 HTTP 支持 `GET /v2/models`、`POST /v2/images/generations` 和 `POST /v2/images/edits`，需要 Bearer Key。客户端通过 Sub2API 使用公开的 `/v1`。
+图服内部 HTTP 提供 `GET /v2/models`、`POST /v2/images/generations` 和 `POST /v2/images/edits`，均需要 Bearer Key。旧私网 `/v1` 路由返回 404，当前镜像无需 `CGIMG_ENABLE_IMAGE_API_V1` 或 `CGIMG_ENABLE_IMAGE_API_V2`。客户端通过 Sub2API 使用公开的 `/v1`。
+下文直连示例中的 `IMAGE_API_BASE` 只填图服地址，例如 `http://kkai-chatgpt-web-image:8080`。示例已在路径中带 `/v2`，Sub2API 配置表里的 Base URL 则需要带 `/v2`。
 生成参数：`prompt`、`n=1..4`、`size=auto/比例/WxH`、
 `quality` 支持 `auto`、`low`、`medium`、`high`。所有型号的生成和编辑都接受别名
 `standard`（按 `auto` 处理）和 `max`（按 `high` 处理）。
@@ -142,7 +144,8 @@ curl -N "$IMAGE_API_BASE/v2/images/edits" \
 目前不支持遮罩、远程参考图 URL、URL 输出、文字接口或异步 `/images/batches`。
 未知参数返回 400。可以并发提交单张请求，首次派发的等待时间由 `CGIMG_ADMISSION_WAIT_SECS` 控制。
 `n=4` 拆成四个单张任务，默认逐张派发，已经开始的批次可在请求期限内等待本地在跑的任务释放容量。
-多张请求中断时返回已经成功生成的图片，以实际 `data` 数组长度为准。
+连接保持时，批次提前停止会返回已经成功生成的图片，以实际 `data` 数组长度为准。
+图服收到断连信号后结束容量等待并停止派发剩余批次。已派发任务仍按原流程完成收尾。经网关访问时，图服须收到网关转发的断连信号。
 不编造 token usage。托管任务提交后，查询同一任务结果遇到符合条件的瞬时故障时，
 适配器在原截止时间内最多补查一次。生图提交保持一次，429 继续遵循原有处理规则。
 
@@ -165,20 +168,20 @@ AUTH 托管账号在参考图上传或 prepare 阶段发生可信 401，且持�
 GET。摘要密钥缺失时仍可读状态，但写入返回固定错误。公共图片 Key 不能访问
 这些路由，公网代理也不能转发 `/internal/`。
 
-使用 `-f deploy/compose.yml -f deploy/compose.management.yml` 启用该覆盖；基础
-Compose 不映射宿主端口，也不挂载管理密钥。
-首次启用前停服务，将现有普通账号文件备份并迁移到 `data/http/auth.json`。
-保持目录权限 `0700`、文件权限 `0600`，owner 为 `10030:10030`。覆盖配置把托管池与
-CLI/MCP 的 `data/config/cgimg/auth.json` 分开。回退旧镜像时保留托管文件，旧服务只
-加载普通账号备份。启用前先验证一个真实网页授权的个人工作区、Free 套餐、额度、
-出图和刷新轮换。
+使用 `-f deploy/compose.yml -f deploy/compose.management.yml` 启用该覆盖。基础 Compose 不映射宿主端口，也不挂载管理密钥。
+仍使用 JSON 的实例首次启用前，先停服务并备份普通账号文件，再迁移到 `data/http/auth.json`。
+目录设为 `0700`，文件设为 `0600`，所有者为 `10030:10030`。
+使用 SQLite 的实例通过受鉴权的 AUTH 管理入口写入已有账本，存储与回退按[账号池配置](#http-账号池配置)执行。
+启用时可先用一个已授权的账号验证导入、出图和回执。
 
 正常任务结算会将经过 UUID 校验的 `X-KKai-Image-Request-Id` 保存为用量事件中的可选
 `sub2api_request_id`，并通过管理回执返回，便于关联网关请求与账号诊断。
 旧读取端可忽略该字段；当前 AUTH 不展示它。未携带任务上下文的外部取消或重启清理
 不补造请求标识，因此历史事件和这类事件仍可能没有此字段。
 
-## 导入 ChatGPT 账号
+## 导入普通 JSON 账号
+
+以下 `cgimg login` 步骤适用于基础 Compose 的普通 JSON 账号文件。启用了 AUTH 管理覆盖的实例使用托管入口。已迁移到 SQLite 的实例通过管理入口写入账本，复制 `auth.json` 不会导入 SQLite。
 
 账号由用户自行登录。SSH 到部署主机，进入 Compose 文件所在目录。请替换示例主机名和目录：
 
@@ -223,9 +226,9 @@ Dockerfile 根据 `pyproject.toml` 和 `uv.lock` 单独安装锁定依赖。只�
 相应的安装步骤会重新执行。可在 `build.log` 核对 `pip install` 和
 `uv sync --no-install-project` 的 `CACHED` 状态。
 
-SQLite 候选镜像的编译阶段使用固定摘要的官方 SQLite 3.55.0 源码。运行阶段只复制共享库，
-构建时校验应用 Python 实际加载的 SQLite 版本和源代码标识。阶段 2 联合验收时，用精确候选镜像
-和与生产相同类型的本地卷核对 WAL、外键、同步写入、只读打开和一致备份。把验收目录设为
+镜像的编译阶段使用固定摘要的官方 SQLite 3.55.0 源码。运行阶段只复制共享库，
+构建时校验应用 Python 实际加载的 SQLite 版本和源代码标识。需要验证 SQLite 运行库时，用待验镜像
+和与目标部署同类型的本地卷核对 WAL、外键、同步写入、只读打开和一致备份。把验收目录设为
 UID `10030` 可写的私有空目录，并使用镜像的不可变 ID。
 
 ```sh
@@ -238,17 +241,19 @@ docker run --rm --pull=never --network none --read-only --user 10030:10030 \
 完成[容器启动检查](#容器启动检查)后，上传该目录内的归档并校验 SHA-256、镜像身份和源码版本，
 再按下文排空并切换。上传或连接失败后复用同一份已校验的归档。
 
-**已完成迁移的 sys1** 只允许 SQLite 写入。重建时保留现场的两份 Compose 文件及
-`./data/http:/data/http:ro`，后端使用 `${CGIMG_HTTP_ACCOUNT_BACKEND:?sys1 requires an explicit SQLite mode}`。
-检查合并配置和实际挂载，确认正常服务为 `sqlite`，旧目录只读，写入许可仍指向最新账本。
-仓库通用模板允许新安装使用 JSON，不能直接覆盖此实例。见[退役记录](../docs/specs/2026-12-13-image-refactor/account-pool-rollout.md#sys1-旧-json-写入退役)。
+## HTTP 账号池配置
 
-迁移前的阶段 2 兼容版使用 `CGIMG_HTTP_ACCOUNT_BACKEND=json`，三个
-`CGIMG_HTTP_SQLITE_*` 配置均留空。阶段 3 的隔离验收通过后，按[切换操作单](../docs/specs/2026-12-13-image-refactor/account-pool-rollout.md#阶段-3正式切换操作单)
-使用 `sqlite-readonly` 运行只读验收。配置容器内的绝对目录 `CGIMG_HTTP_SQLITE_DIR`，
-并填入导入回执给出的 `CGIMG_HTTP_SQLITE_LEDGER_ID` 和 `CGIMG_HTTP_SQLITE_BATCH_ID`。
-签发持久许可后才将后端设置为 `sqlite`，沿用该批次的 `CGIMG_HTTP_RELEASE_STATE` 绝对路径。
-服务只打开已有账本，核对账本标识、批次、结构版本和写入许可。发布目录内的锁文件须原位保留。
+| `CGIMG_HTTP_ACCOUNT_BACKEND` | 用途 |
+| --- | --- |
+| `json` | 仓库通用 Compose 模板的默认值。基础配置使用 `/data/config/cgimg/auth.json`，AUTH 管理覆盖使用 `/data/http/auth.json`。三个 `CGIMG_HTTP_SQLITE_*` 配置留空。 |
+| `sqlite-readonly` | 用已有账本做只读验收。生成与写操作停用，鉴权的 `/readyz` 正常返回 `503 service_maintenance`。 |
+| `sqlite` | 用已有账本提供服务。启动时核对账本标识、批次、结构和持久写入许可。 |
+
+两种 SQLite 模式都需要容器内的绝对目录 `CGIMG_HTTP_SQLITE_DIR`，以及导入回执中的 `CGIMG_HTTP_SQLITE_LEDGER_ID` 和 `CGIMG_HTTP_SQLITE_BATCH_ID`。
+`sqlite` 还须配置 `CGIMG_HTTP_RELEASE_STATE` 的绝对路径。服务不会自行建库或签发许可，发布锁文件须原位保留。首次迁移按[切换操作单](../docs/specs/2026-12-13-image-refactor/account-pool-rollout.md#阶段-3正式切换操作单)执行。
+
+**已迁移的 sys1** 重建时沿用现场的两份 Compose 文件，保留 `./data/http:/data/http:ro` 和显式后端配置 `${CGIMG_HTTP_ACCOUNT_BACKEND:?sys1 requires an explicit SQLite mode}`。
+检查合并配置与实际挂载，确认常规服务使用 `sqlite`，许可仍指向最新账本。另建自测实例时可使用仓库通用模板。[旧 JSON 写入退役记录](../docs/specs/2026-12-13-image-refactor/account-pool-rollout.md#sys1-旧-json-写入退役)
 
 ## 运维
 
@@ -403,10 +408,11 @@ AI 超分使用独立的跨进程处理槽，显式与自动超分共用限额�
 开始执行前会持久化账号占用期限；正常完成后释放，超时/强制终止/重启则保留到期，
 默认最长 30 分钟，避免结果不确定时重复派发。已经刷新的凭据即时保存，不依赖任务结束。
 不要提高 uvicorn 的 `--workers`：账号排他调度由唯一 HTTP 进程负责。
-健康检查 `/healthz` 只检查进程。受保护的 `/readyz` 只核对本地账号是否存在，
-不会探测上游。该接口也提供本进程的调度计数，其中 `active_image_requests` 包含正在等待
+健康检查 `/healthz` 只检查进程。受保护的 `/readyz` 核对本地账号池和运行状态，不探测上游。
+就绪时也提供本进程的调度计数，其中 `active_image_requests` 包含正在等待
 首次或后续派发的请求，`active_images` 统计已占用的执行槽。排空前先停发新流量，确认
 `active_image_requests` 降到 0。账号为空时 503 属于待配置状态。不要循环探测上游账号。
+发布许可持有独占锁时，新生成、编辑及管理写请求返回 `503 service_maintenance`，`/healthz` 仍可响应。
 容器停止后还要确认日志包含 `Application shutdown complete` 和 `Finished server process`，
 且没有 `image_worker_shutdown_incomplete`。该告警表示本进程内仍有子进程或待收尾任务。
 先暂停发布，确认旧写入者退出并核对账本，再决定是否用保留的精确镜像 ID 回退。仅看就绪探针或请求计数不足以判断旧进程已完整退出。
@@ -420,6 +426,7 @@ sudo docker compose exec -T chatgpt-web-image /app/.venv/bin/python -c 'import j
 回退本次首次部署只需 `sudo docker compose stop chatgpt-web-image`；保留 data/secrets。
 后续升级保留精确镜像 ID 和对应配置。SQLite 开写后，应用回退使用已验收的兼容镜像和同一份最新账本，
 按[回退矩阵](../docs/specs/2026-12-13-image-refactor/account-pool-rollout.md#中止与回退矩阵)核对许可，禁止恢复旧 JSON 覆盖新写入。
+回退的图服和网关也须支持私网 v2。旧双版图服镜像按当次保留的仅 v2 配置恢复。[协议退役记录](../docs/specs/2026-12-13-image-refactor/api-retirement-implementation.md#最终镜像与网关)
 不运行其他应用的 Compose，不修改 Edge 或 Sub2API 蓝绿配置。
 
 ### JSON 账号池的排空与恢复
@@ -460,15 +467,21 @@ cgimg_release_control resume
 
 ### 离线协议回归
 
-从仓库根目录运行。在已准备好的开发环境中，按改动选相关模块。
+从仓库根目录运行。已有开发环境可直接执行。第一条用合成结果检查 v2 模型目录、生成和编辑，以及旧路由返回 404 且未派发。第二条覆盖 multipart、SSE、断连和请求日志。两条均无需账号、容器或真实生图。
 
 ```sh
-uv run --frozen --no-sync pytest -q tests/test_http_api.py tests/test_http_dispatch.py tests/test_http_accounts.py tests/test_http_generate.py
-uv run --frozen --no-sync pytest -q tests/test_http_edits.py tests/test_http_edit_deadline.py tests/test_http_image_sse.py tests/test_http_request_logging.py
+uv run --frozen --no-sync pytest -q tests/test_http_api_retirement.py tests/test_http_image_v2.py
+uv run --frozen --no-sync pytest -q tests/test_http_edits.py tests/test_http_edit_deadline.py tests/test_http_image_sse.py tests/test_http_client_disconnect.py tests/test_http_request_logging.py
 git diff --check
 ```
 
-测试替身覆盖请求参数、调度、响应和日志。批次优先级与错误映射的定向命令见[批次验证记录](../docs/specs/2026-12-13-image-refactor/batch.md#离线验证记录)。
+需要对照网关解析时，用 `.venv/bin/python -B -m tests.export_image_http_fixtures` 导出 16 条 v2 合成响应。批次优先级与错误映射见[批次验证记录](../docs/specs/2026-12-13-image-refactor/batch.md#离线验证记录)。
+
+账号池短测通过私网 v2 验证 JSON 和 SQLite 都能领取账号并交付合成图片。默认输入各覆盖 4 笔请求、6 张图片。这个规模适合检查压测脚本是否跑通。
+
+```sh
+.venv/bin/python -B scripts/account-pool-load.py --profile sustained --groups 1 --backend both --scale 1
+```
 
 ### 容器启动检查
 
@@ -499,4 +512,4 @@ docker run --rm --pull=never --platform linux/amd64 --network none --read-only \
 
 实际限制以部署配置为准。执行槽与 HTTP 阻塞线程限额按进程计数，由部署启动一个 Uvicorn worker。[HTTP 工厂](../src/cgimg/http_api.py) · [调度器](../src/cgimg/http_dispatch.py) · [Compose 配置](compose.yml)
 
-Compose 将宿主 `./data` 挂到 `/data`，将网关密钥文件挂到 `/run/secrets/cgimg_api_key`。HTTP 的账号文件为 `/data/config/cgimg/auth.json`，诊断日志默认写到 `/data/image-events/`。本地 CLI/MCP 在 `APPDATA` 下使用 `cgimg` 目录，未配置时使用 `~/.config/cgimg`。当前 HTTP 图片接口以本页的 v1 路由为准。[Compose 路径](compose.yml) · [配置目录](../src/cgimg/auth/tokens.py) · [v2 候选设计](../docs/specs/2026-12-13-image-refactor/api-migration.md)
+Compose 将宿主 `./data` 挂到 `/data`，从 `/run/secrets/cgimg_api_key` 读取网关密钥。诊断日志默认写到 `/data/image-events/`。HTTP 账号存储见[账号池配置](#http-账号池配置)。本地 CLI/MCP 在 `APPDATA` 下使用 `cgimg` 目录，未配置时使用 `~/.config/cgimg`。[Compose 路径](compose.yml) · [本地配置目录](../src/cgimg/auth/tokens.py)

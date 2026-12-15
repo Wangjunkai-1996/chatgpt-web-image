@@ -24,6 +24,8 @@ Provided **as-is, with no warranty**. You assume all risk. If you are not comfor
 - Works as an MCP server across **Claude Code, Codex, and Antigravity** over stdio.
 - Multi-account, fully local auth - your tokens never leave your machine.
 
+For the private HTTP service, see the [deployment and offline checks guide](deploy/README.md) and the [engineering study notes](docs/specs/2026-12-13-image-refactor/README.md).
+
 ## Requirements
 
 - **[uv](https://docs.astral.sh/uv/)** — handles Python and dependencies (you do **not** need to install Python separately; `uv` fetches Python 3.12 automatically).

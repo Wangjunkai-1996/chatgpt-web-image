@@ -5,7 +5,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from contextvars import copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from hashlib import sha256
@@ -444,6 +444,16 @@ class DispatchOutcome:
     """Optional request state shared by the dispatcher and HTTP adapter."""
 
     stop_reason: str | None = None
+    disconnected: threading.Event = field(default_factory=threading.Event)
+
+
+class _ClientDisconnected(Exception):
+    """The HTTP client disconnected before the next wave was submitted."""
+
+
+def _client_disconnected(payload):
+    outcome = getattr(payload, "_dispatch_outcome", None)
+    return outcome is not None and outcome.disconnected.is_set()
 
 
 class Dispatcher:
@@ -492,6 +502,10 @@ class Dispatcher:
                 "active_image_requests": self._active_requests,
                 "waiting_image_requests": self._waiting_for_admission,
             }
+
+    def wake_waiters(self):
+        with self._lock:
+            self._lock.notify_all()
 
     def _reserve(self, count, rejected_aliases, timings, check_deadline=None):
         with self._lock:
@@ -611,6 +625,8 @@ class Dispatcher:
         sqlite = self._sqlite_ledger is not None
 
         def check_deadline(storage_deadline=float("inf")):
+            if _client_disconnected(payload):
+                raise _ClientDisconnected()
             # Reacquiring the condition can carry us past more than one limit.
             now = time.monotonic()
             if storage_deadline < deadline and now >= storage_deadline:
@@ -730,6 +746,10 @@ class Dispatcher:
     def _submit_batch(self, reservations, payload):
         futures = {}
         with self._lock:
+            if _client_disconnected(payload):
+                for reservation in reservations:
+                    self._release(reservation)
+                raise _ClientDisconnected()
             try:
                 for reservation in reservations:
                     # Executor threads do not inherit the request's error archive context.
@@ -786,6 +806,8 @@ class Dispatcher:
                     reservations = self._reserve_with_wait(
                         limit, excluded_aliases, payload, timings, wait_phase,
                         continuation=self.batch_concurrency == 1 and continuing)
+                except _ClientDisconnected:
+                    raise
                 except Exception as exc:
                     stop_reason = _reservation_stop_reason(exc)
                     if isinstance(exc, CapacityError):
@@ -884,6 +906,9 @@ class Dispatcher:
                     stop_reason = "replacement_shortfall"
                     return data
                 retry_limit = 0
+            return data
+        except _ClientDisconnected:
+            stop_reason = "client_disconnected"
             return data
         except RequestDeadlineExceeded:
             stop_reason = stop_reason or "request_deadline"

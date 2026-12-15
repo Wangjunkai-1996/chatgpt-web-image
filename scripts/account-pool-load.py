@@ -105,16 +105,21 @@ async def load(directory, backend, rows, png, arrivals):
         timings["arrival_delay_ms"].append((started - due) * 1000)
         if route == "readyz":
             response = await client.get("/readyz")
+            response.raise_for_status()
             timings["readiness_ms"].append((time.monotonic() - started) * 1000)
             counts[f"readiness_http_{response.status_code}"] += 1
             return
         correlation = str(UUID(int=sequence + 1))
-        path, headers = f"/v1/images/{route}", {REQUEST_ID_HEADER: correlation}
+        path, headers = f"/v2/images/{route}", {REQUEST_ID_HEADER: correlation}
         if route == "edits":
             response = await client.post(path, headers=headers, data={"prompt": "fixture", "n": n},
                                          files={"image": ("fixture.png", png, "image/png")})
         else:
             response = await client.post(path, headers=headers, json={"prompt": "fixture", "n": n})
+        # Capacity and server failures are benchmark results. Other non-success
+        # statuses indicate that the fixture did not exercise the image API.
+        if response.status_code != 429 and response.status_code < 500:
+            response.raise_for_status()
         timings["single_image_ms" if n == 1 else "multi_image_ms"].append((time.monotonic() - started) * 1000)
         returned = len(response.json().get("data", []))
         counts[f"http_{response.status_code}"] += 1
@@ -196,3 +201,5 @@ if __name__ == "__main__":
                       "source_revision": os.getenv("CGIMG_SOURCE_REVISION"),
                       "sqlite_version": sqlite_version, "sqlite_source_id": source_id,
                       "duration_seconds": round(time.monotonic() - start, 3), "results": results}, indent=2))
+    if any(not result["claim_ms"]["count"] or not result["counts"]["images_returned"] for result in results):
+        raise SystemExit("A benchmark scenario did not exercise image claims and delivery")

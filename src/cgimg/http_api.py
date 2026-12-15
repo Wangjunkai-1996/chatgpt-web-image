@@ -1,6 +1,7 @@
 """Private OpenAI Images gateway with isolated concurrent image workers."""
 from __future__ import annotations
 
+import logging
 import os
 import secrets
 import time
@@ -221,11 +222,14 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
     app.state.generate = dispatcher.generate
     app.state.accounts = read_dispatch_pool
     edit_uploads = anyio.CapacityLimiter(1)
+    disconnect_notifications = anyio.CapacityLimiter(1)
 
     def admit(request: Request):
         if sqlite_reader is not None:
             return False
-        return release_gate is None or request.scope["cgimg.release_exits"].enter_context(release_gate.enter())
+        # A permit update holds the exclusive lock through fsync. Fail closed
+        # during that window so a request cannot block the event loop.
+        return release_gate is None or request.scope["cgimg.release_exits"].enter_context(release_gate.enter(wait=False))
 
     async def authenticate(request: Request):
         actual = request.headers.get("authorization", "").encode()
@@ -315,18 +319,21 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         return {"object": "list", "data": [{"id": model, "object": "model",
                 "created": 0, "owned_by": "chatgpt-web-image"} for model in IMPLEMENTED_WEB_MODELS]}
 
-    def generate(payload: ImageRequest, request: Request):
+    def generate_response(payload: ImageRequest, request: Request):
         request.state.image_case.model = payload.model
         payload._sub2api_request_id = request.state.image_request_id
         payload._deadline = request.state.image_deadline
         request.state.image_requested = payload.n
         request.state.image_stage = "dispatch"
         response = None
-        outcome = payload._dispatch_outcome = DispatchOutcome()
+        outcome = payload._dispatch_outcome
         try:
             if app.state.accounts is not read_dispatch_pool and not app.state.accounts():
                 raise NoAccountsConfigured()
             data = app.state.generate(payload)[:payload.n]
+            if outcome.disconnected.is_set():
+                # The peer is gone. Do not encode results or record a response as prepared.
+                return Response(status_code=204)
             request.state.image_stage = "response"
             if data:
                 summary = completed_summary(payload.n, len(data), outcome.stop_reason)
@@ -364,6 +371,49 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
             raise _result_failure()
         return image_response(request, response, images=len(data))
 
+    async def generate(payload: ImageRequest, request: Request):
+        outcome = payload._dispatch_outcome = DispatchOutcome()
+        response = error = None
+        preparation_finished = False
+
+        async def prepare_response():
+            nonlocal response, error, preparation_finished
+            try:
+                response = await anyio.to_thread.run_sync(generate_response, payload, request)
+            except Exception as exc:
+                # Propagate the original HTTP exception after the task group exits.
+                error = exc
+            finally:
+                preparation_finished = True
+                tasks.cancel_scope.cancel()
+
+        async def stop_dispatch():
+            outcome.disconnected.set()
+            # A queued request can be asleep on the dispatch condition. Wake
+            # it even if all regular blocking-thread slots are occupied.
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(dispatcher.wake_waiters, limiter=disconnect_notifications)
+
+        # Both route handlers have read the body. Release the receive channel before SSE starts.
+        # The task group also joins the non-abandoned worker before release admission can exit.
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(prepare_response)
+            try:
+                while (await request.receive())["type"] != "http.disconnect":
+                    pass
+                await stop_dispatch()
+            except anyio.get_cancelled_exc_class():
+                if not preparation_finished and not outcome.disconnected.is_set():
+                    await stop_dispatch()
+                raise
+            except Exception:
+                logging.getLogger("uvicorn.error").warning("Image request disconnect monitoring failed")
+        if outcome.disconnected.is_set():
+            return Response(status_code=204)
+        if error is not None:
+            raise error
+        return response
+
     async def edit(request: Request):
         try:
             edit_uploads.acquire_nowait()
@@ -390,7 +440,7 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
             diag.edit_upload_timing(request.headers.get(REQUEST_ID_HEADER), started, reference_count,
                                     getattr(request.state, "image_upload_bytes", 0),
                                     reference_failure=getattr(request.state, "image_reference_failure", None))
-        return await anyio.to_thread.run_sync(generate, payload, request)
+        return await generate(payload, request)
 
     for path, route in IMAGE_ROUTES.items():
         handler = edit if route == "edit" else generate

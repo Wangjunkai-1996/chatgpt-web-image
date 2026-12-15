@@ -22,7 +22,7 @@ class Gate:
         self.checks = 0
 
     @contextmanager
-    def enter(self):
+    def enter(self, *, wait=True):
         self.checks += 1
         if not self.accepting:
             yield False

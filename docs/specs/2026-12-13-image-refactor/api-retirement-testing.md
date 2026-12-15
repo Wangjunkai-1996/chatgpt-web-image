@@ -2,7 +2,7 @@
 
 [五阶段总册](api-retirement-development.md) · [图服 HTTP](api-retirement-http.md) · [网关与调用方](api-retirement-gateway.md)
 
-**本地离线回归已覆盖协议、统计及部分计费行为。** 下文以图服 `cb4829b` 和 Sub2API `352709d61e` 为改动前基线。本地提交和测试结果见[实现记录](api-retirement-implementation.md)。真实交付、数据库事务和最终扣费仍需独立核对。
+**本地离线回归已覆盖协议、统计及部分计费行为。** 下文以图服 `cb4829b` 和 Sub2API `352709d61e` 为改动前基线。[实现记录](api-retirement-implementation.md#最终镜像与网关)另有实际请求的图服结果和 Sub2API 用量抽样核对。客户端实收和 NewAPI 最终净扣费缺少独立回执。
 
 ## 先读一个例子
 
@@ -41,8 +41,8 @@ Sub2API 相关文件位于 `backend/internal/service/`。先读 `openai_images_p
 
 | 输入来源 | 日志标识 | 对照范围 |
 |---|---|---|
-| 图服默认导出 | `external=true, fixtures=32` | 双版各 16 条。v1 的 SSE 只核对公开格式，v1 的 JSON 还经过网关转发 |
-| 图服加 `--v2-only` 导出 | `external=true, fixtures=16` | 图服只注册 v2，生成、编辑各 3 条 JSON 和 5 条 SSE，独立校验公开响应 |
+| 当前图服默认导出 | `external=true, fixtures=16` | 生成、编辑各 3 条 JSON 和 5 条 SSE，独立校验公开响应 |
+| 过渡提交 `7a32c20` 默认导出 | `external=true, fixtures=32` | 双版各 16 条。旧版 SSE 只核对公开格式，旧版 JSON 还经过网关转发 |
 | 未设置 `CGIMG_HTTP_FIXTURES` | `external=false, fixtures=16` | 使用 `testdata/private_image_v2.json`，仅验证网关与冻结样本的兼容性。跨仓验收仍需本次导出 |
 
 再读 `openai_images_private_v2_billing_test.go` 的 `checkPrivateImageBilling`。每组 v2 的 16 条中，10 条走完整转发并执行 `billing` 子测试，含生成和编辑的完整 JSON、两种部分交付 JSON、完整与首图后截断的单图 SSE。其余 6 条是多图 SSE 解析器样本。
@@ -70,7 +70,7 @@ Sub2API 相关文件位于 `backend/internal/service/`。先读 `openai_images_p
 
 ## 开发时的定向检查
 
-在图服根目录按改动范围选取。跨仓导出和网关测试见[网关定向验证](api-retirement-gateway.md#定向验证)。仅 v2 验证使用 `.venv/bin/python -B -m tests.export_image_http_fixtures --v2-only` 生成输入。核对日志来源、实际用例名和数量，`SKIP`、`no tests to run` 或缺少指定的输入都不能计为通过。
+在图服根目录按改动范围选取。用 `.venv/bin/python -B -m tests.export_image_http_fixtures` 生成 v2 输入。跨仓导出和网关测试见[网关定向验证](api-retirement-gateway.md#定向验证)。核对日志来源、实际用例名和数量，`SKIP`、`no tests to run` 或缺少指定的输入都不能计为通过。
 
 ```sh
 .venv/bin/python -B -m pytest -q -p no:cacheprovider --tb=short tests/test_http_protocol_stats.py tests/test_http_protocol_window.py tests/test_http_api_retirement.py

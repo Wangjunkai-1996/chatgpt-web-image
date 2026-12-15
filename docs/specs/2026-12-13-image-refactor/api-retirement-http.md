@@ -2,15 +2,15 @@
 
 [五阶段总册](api-retirement-development.md) · [网关与调用方](api-retirement-gateway.md) · [测试与计费](api-retirement-testing.md)
 
-**本地代码已实现入口统计、离线窗口检查和独立的 v1 开关。** 本次未部署，未删除内部 v1。阶段 1 的统计和阶段 4 的开关可以在进程内分别验证。阶段 2、3 的调用方核对和业务对账仍然独立，公开客户端继续使用网关的 `/v1`。
+**当前图服只注册私网 v2。** 三个旧入口返回 404，入口统计仍会计数。网关继续提供公开 `/v1`。双版切换和回退的现场记录见[实现记录](api-retirement-implementation.md)。
 
 ## 从三个请求看统计盲区
 
-先读[进程内测试](../../../tests/test_http_api_retirement.py#L17)。这个测试把调度函数替换为一旦调用就报错的替身，再依次请求三个接口和一次健康检查。先预测下表三列计数，再对照断言。
+先读[进程内测试](../../../tests/test_http_api_retirement.py#L18)。这个测试把调度函数替换为一旦调用就报错的替身，再依次发出三笔业务入口请求和一次健康检查。先预测下表三列计数，再对照断言。
 
 | 独立请求 | 首个响应 | 入口增量 | 图片结果事件增量 | 整批调度增量 |
 |---|---|---|---|---|
-| 已鉴权 `GET /v1/models` | 200 | `v1.models` +1 | 0 | 0 |
+| 已鉴权 `GET /v2/models` | 200 | `v2.models` +1 | 0 | 0 |
 | 未鉴权 `POST /v2/images/generations`，正文合法 | 401 | `v2.generate` +1 | 0 | 0 |
 | 已鉴权 `POST /v2/images/generations`，JSON 不完整 | 400 | `v2.generate` +1 | 0 | 0 |
 | `GET /healthz` | 200 | 0 | 0 | 0 |
@@ -49,9 +49,9 @@
 
 **证据边界**　一次模型查询成功也能让这个数大于零。报告只覆盖首末快照之间，不证明更早或更晚的记录完整，也无法判断调用方身份、三种操作是否都被使用、客户端实收张数或最终计费。即使退出码是 0，也要单独检查失败、断流和在途数，再按[测试与计费分册](api-retirement-testing.md)核对。
 
-## 阶段 4 可逆停用
+## 阶段 4 可逆停用（历史）
 
-[应用工厂](../../../src/cgimg/http_api.py#L152)的两个参数分别是 `enable_v1=True`、`enable_v2=False`。[配置解析](../../../src/cgimg/http_api.py#L421)中，`CGIMG_ENABLE_IMAGE_API_V1` 缺省为 `1`，显式值只接受 `0` 或 `1`。原有 `CGIMG_ENABLE_IMAGE_API_V2` 只有在值为 `1` 时开启。开关在创建应用时生效。
+过渡提交 `7a32c20` 在创建应用时用 `CGIMG_ENABLE_IMAGE_API_V1` 和 `CGIMG_ENABLE_IMAGE_API_V2` 控制路由。历史状态如下，当前部署已移除开关。
 
 | v1 | v2 | 三种操作注册范围 |
 |---|---|---|
@@ -60,17 +60,15 @@
 | 0 | 1 | 只注册 v2，旧路径计数仍在 |
 | 0 | 0 | 初始化调度器前拒绝创建应用 |
 
-[模型与图片注册](../../../src/cgimg/http_api.py#L405)共享启用版本集合，仍使用各自的处理函数。[路由矩阵](../../../tests/test_http_api_retirement.py#L36)关闭自动跟随重定向，检查停用的三条路径首响应均为 404，没有上传读取、调度或图片结果事件。只有启用的 v2 图片响应包含私有摘要。[恢复用例](../../../tests/test_http_api_retirement.py#L96)先创建只开 v2 的应用，再创建双版应用，确认 v1 模型查询从 404 恢复为 200，v2 始终为 200。该测试只验证新应用处理的新请求。
-
-[完整离线演练](../../../tests/test_http_api_retirement.py#L68)把应用实际输出的启动、退出快照交给命令行工具。仅 v2 的窗口内生成和编辑各成功一次。再加入一笔被拒绝的旧请求时，统计仍报告 `v1_observed`。恢复双版后旧请求重新成功，未触发自动补发。
-
 ## 阶段 5 单独删除
 
-内部 v1 代码仍保留。[合成夹具导出器](../../../tests/export_image_http_fixtures.py#L73)已有 `--v2-only` 模式，可用来检查测试对旧输入的依赖。后续清理要保留旧路径 404 负例、模型目录与错误响应的独立断言，并区分[内部编辑提示](../../../src/cgimg/http_result_errors.py#L25)与网关公开的 `/v1/images/edits`。删除条件详见[总册](api-retirement-development.md#哪些证据允许停用)。
+当前[退役回归](../../../tests/test_http_api_retirement.py#L36)核对三条旧路径首响应均为 404，没有读取上传或派发，也没有图片结果事件。预留的旧环境变量无法重新启用这些路由。[窗口用例](../../../tests/test_http_api_retirement.py#L76)用合成结果成功生成和编辑各一次，再验证被拒绝的旧调用仍使统计报告 `v1_observed`。
+
+[合成夹具导出器](../../../tests/export_image_http_fixtures.py)默认输出 16 条 v2 响应。当前部署参数见[部署指南](../../../deploy/README.md#sub2api-配置)。
 
 ## 离线定向检查
 
-从图服根目录执行。第一组覆盖计数、窗口检查和路由矩阵，第二组覆盖两版上传和流式发送。
+从图服根目录执行。第一组覆盖计数、窗口检查和退役路由，第二组覆盖 v2 上传和流式发送。
 
 ```sh
 .venv/bin/python -B -m pytest -q -p no:cacheprovider --tb=short tests/test_http_protocol_stats.py tests/test_http_protocol_window.py tests/test_http_api_retirement.py
