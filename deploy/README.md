@@ -255,6 +255,16 @@ docker run --rm --pull=never --network none --read-only --user 10030:10030 \
 **已迁移的 sys1** 重建时沿用现场的两份 Compose 文件，保留 `./data/http:/data/http:ro` 和显式后端配置 `${CGIMG_HTTP_ACCOUNT_BACKEND:?sys1 requires an explicit SQLite mode}`。
 检查合并配置与实际挂载，确认常规服务使用 `sqlite`，许可仍指向最新账本。另建自测实例时可使用仓库通用模板。[旧 JSON 写入退役记录](../docs/specs/2026-12-13-image-refactor/account-pool-rollout.md#sys1-旧-json-写入退役)
 
+### SQLite v11 到 v12 库存回执切换
+
+v12 增加 AUTH 跨页清单所需的持久库存代次。升级时从已冻结的 v11 备份创建全新账本目录和账本 ID，旧库及其许可保留。不要原地改写当前账本，也不要清理历史占用或额度不确定记录。
+
+先用当前镜像的 `http_release_control drain --sqlite-dir ... --ledger-id ... --batch ... --schema-version 11` 停止新请求和维护领取，再用 `status` 确认 `drain_complete=true`，活动请求、生成槽、子进程、待结算、维护租约、未知租约和未完成刷新均为零。历史生成保护租约、历史占用和额度不确定账号可以保留，它们会随账本复制。随后停止 Compose 服务，确认日志包含正常应用关闭和进程结束，且没有 `image_worker_shutdown_incomplete`。
+
+停服后按排空回执的修订号执行 `http_sqlite_rollback_permit` 的 `--expected-draining-revision` 冻结 v11 许可。使用 SQLite 在线备份 API 复制已停写的账本，校验冻结源与备份摘要相等，再从备份运行 `http_inventory_maintenance sqlite` 准备 v12 候选。用 `http_sqlite_inventory_cutover digest` 分别记录源、备份和候选摘要。只有 `http_sqlite_inventory_cutover authorize` 确认完整性、旧表逐行一致、管理账号库存索引齐全后，才会创建独立的冻结 v12 许可。
+
+确认冻结许可仍匹配候选摘要后，用 `http_sqlite_rollback_permit --expected-frozen-revision ... --expect-state-sha256 ...` 启用 v12 许可，再更新 Compose 环境中的账本目录、账本 ID 与许可路径并启动新镜像。检查 `/healthz`、鉴权 `/readyz`、`/v2/models` 及 AUTH 管理清单。保留旧 v11 镜像、数据库和冻结许可。v12 许可启用后，禁止让 v11 镜像读取 v12 数据；回退到 v11 必须先停写并使用明确的数据转换或恢复方案。
+
 ## 运维
 
 在 Compose 文件所在目录管理服务，并使用与 Sub2API 共享的 Docker 网络。普通部署没有 host port。启用 AUTH 托管交付时，Compose
