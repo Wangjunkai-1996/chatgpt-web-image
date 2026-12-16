@@ -448,9 +448,10 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
 
     if management:
         query = partial(http_sqlite_readonly.query, sqlite_store) if sqlite_store is not None else None
+        statistics = partial(http_sqlite_readonly.statistics, sqlite_store) if sqlite_store is not None else None
         receive = partial(http_sqlite_admin.receive, sqlite_writer) if sqlite_writer is not None else None
         http_management_api.mount(app, management, api_key, http_dispatch.cancel_managed,
-                                  admit=admit, query=query, receive=receive)
+                                  admit=admit, query=query, receive=receive, statistics=statistics)
     return app
 
 

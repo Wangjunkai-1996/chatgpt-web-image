@@ -62,13 +62,17 @@ def validate_command(body):
     required = {"expected_target_instance", "operation_id", "managed_revision",
                 "desired_state", "reason", "permanent"}
     if (not isinstance(body, dict) or not required <= body.keys()
-            or body.keys() - required - {"credentials"}):
+            or body.keys() - required - {"credentials", "expected_inventory_epoch"}):
         raise ProtocolError(422, "invalid_payload")
     target = body["expected_target_instance"]
     if (not isinstance(target, str) or not INSTANCE.fullmatch(target)
             or not _uuid(body["operation_id"]) or not safe_int(body["managed_revision"], 1)
             or type(body["permanent"]) is not bool):
         raise ProtocolError(422, "invalid_payload")
+    if "expected_inventory_epoch" in body:
+        epoch = body["expected_inventory_epoch"]
+        if not isinstance(epoch, str) or not re.fullmatch(r"[0-9a-f]{32}", epoch):
+            raise ProtocolError(422, "invalid_payload")
     state, reason = body["desired_state"], body["reason"]
     if (not isinstance(state, str) or not isinstance(reason, str)
             or reason not in REASONS.get(state, ())
@@ -176,6 +180,7 @@ def receipt(item):
     if item.get("quota_mode") == "unreported":
         result["quota_mode"] = "unreported"
     if item.get("usage_balance_uncertain"):
+        result["quota_uncertain"] = True
         result["quota_remaining"] = None
         result.pop("quota_mode", None)
         if result["state"] == "ready":

@@ -72,7 +72,8 @@ def test_slow_lock_log_failure_preserves_store_error(auth_path, monkeypatch):
 def test_management_snapshot_reads_legacy_file_without_migrating(auth_path):
     legacy = '{"access_token":"synthetic-token"}'
     auth_path.write_text(legacy)
-    assert managed.query("test-source", 42) == {"row": None}
+    with pytest.raises(accounts.StoreUnavailable, match="inventory"):
+        managed.query("test-source", 42)
     assert auth_path.read_text() == legacy
     assert not auth_path.with_suffix(".lock").exists()
 

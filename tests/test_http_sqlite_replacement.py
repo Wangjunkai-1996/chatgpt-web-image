@@ -15,7 +15,7 @@ from cgimg.http_sqlite_ledger import LedgerUnavailable
 from cgimg.http_sqlite_maintenance import claim_quota_recheck, complete_quota_recheck
 from cgimg.http_sqlite_preflight import complete_last_image_preflight
 from cgimg.http_sqlite_refresh import complete_refresh, reserve_refresh
-from tests.test_http_managed import DIGEST, GET, PUT, command, ready
+from tests.test_http_managed import DIGEST, GET, PUT, command, ready, without_as_of
 from tests.test_http_sqlite_admin import _assert_error, api, stores
 
 
@@ -53,7 +53,7 @@ def test_old_image_delivery_settles_before_new_binding_activates(api, debited_fi
     details = accepted.json()["row"]
     assert (details["state"], details["active_revision"], details["accepted_revision"]) == ("draining", 1, 2)
     assert replacement["credentials"]["access_token"] not in accepted.text
-    assert client.put(PUT, json=replacement).json() == client.get(GET).json() == accepted.json()
+    assert without_as_of(client.put(PUT, json=replacement).json()) == without_as_of(client.get(GET).json()) == without_as_of(accepted.json())
     _assert_error(client.put(PUT, json=original), 409, "stale_revision")
     token = row["access_token"]
     assert ledger.get_account(attempt.account_id)["access_token"] == token

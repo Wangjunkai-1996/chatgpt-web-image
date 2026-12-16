@@ -11,6 +11,7 @@ from time import monotonic_ns
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
+from cgimg import http_inventory_sqlite as inventory
 from cgimg.http_account_lock_timing import defer_pool_timings, measure_pool_timing, record_pool_timing
 from cgimg.http_accounts import ID_FIELD, _unique_object
 from cgimg.http_managed_schema import L, _binding_aliases, nonblank, validate_records
@@ -109,12 +110,27 @@ class LedgerIdentity:
     version: int = SCHEMA_VERSION
 
 
+class _LedgerConnection(sqlite3.Connection):
+    inventory_writes = None
+
+    def flush_inventory(self):
+        if self.inventory_writes is not None:
+            try:
+                self.inventory_writes.flush()
+            except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
+                raise LedgerUnavailable("SQLite managed inventory unavailable") from None
+
+
 @contextmanager
 def _connect(path, *, writable):
     mode = "rw" if writable else "ro"
     with closing(sqlite3.connect(
-        f"{path.as_uri()}?mode={mode}", uri=True, isolation_level=None, timeout=0
+        f"{path.as_uri()}?mode={mode}", uri=True, isolation_level=None, timeout=0, factory=_LedgerConnection
     )) as db:
+        if not writable:
+            # SQLite resolves trigger functions before checking the read-only mode.
+            db.create_function("inventory_account_write", 2, lambda *_: None)
+            db.create_function("inventory_dependency_write", 2, lambda *_: None)
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA synchronous=FULL")
         if db.execute("PRAGMA foreign_keys").fetchone() != (1,):
@@ -191,7 +207,10 @@ class SqliteLedger:
                     record_pool_timing("sqlite_ledger", "lock_wait", (monotonic_ns() - started) / 1_000_000)
                     retry_until = None  # Never repeat the caller's work or commit.
                     with _measure_sqlite_phase(operation, "transaction_body"):
+                        if write:
+                            db.inventory_writes = inventory.Writes(db)
                         yield db
+                        db.flush_inventory()
                     # The connection context still rolls back on errors and exits
                     # without another commit once this transaction is closed.
                     with _measure_sqlite_phase(operation, "commit"):
@@ -262,6 +281,7 @@ def initialize_isolated(directory, batch_id):
                 raise LedgerUnavailable("SQLite WAL is unavailable")
             db.executescript(f"BEGIN IMMEDIATE;\n{SCHEMA}\nPRAGMA user_version={SCHEMA_VERSION};")
             db.execute("INSERT INTO ledger VALUES (1, ?, ?)", (identity.ledger_id, identity.batch_id))
+            inventory.initialize(db)
             db.commit()
         for location in (directory, directory.parent):
             fd = os.open(location, os.O_RDONLY | os.O_DIRECTORY)

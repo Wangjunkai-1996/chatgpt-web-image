@@ -20,7 +20,7 @@ from cgimg.http_sqlite_maintenance import claim_quota_recheck, release_quota_rec
 from cgimg.http_sqlite_ledger import LedgerUnavailable, SqliteLedger
 from cgimg.http_sqlite_recovery import recover_sqlite_instance
 from cgimg.http_sqlite_refresh import complete_refresh, reserve_refresh
-from tests.test_http_managed import DIGEST, FAKE_ACCESS, FAKE_REFRESH, GET, PUT, command, ready
+from tests.test_http_managed import DIGEST, FAKE_ACCESS, FAKE_REFRESH, GET, PUT, command, ready, without_as_of
 from tests.test_http_sqlite_permit import _replace, stores
 
 
@@ -66,7 +66,7 @@ def test_sqlite_command_revision_and_replay(api):
     assert ledger.get_account(account_id)[M]["pending"] == body["credentials"]
     replay = client.put(PUT, json=body)
     assert replay.status_code == 200
-    assert replay.json() == accepted.json() == client.get(GET).json()
+    assert without_as_of(replay.json()) == without_as_of(accepted.json()) == without_as_of(client.get(GET).json())
     _assert_error(client.put(PUT, json={**body, "reason": "resume"}), 409, "operation_conflict")
     _assert_error(client.put(PUT, json={**body, "managed_revision": 2}), 409, "operation_conflict")
     with ledger._transaction(write=True) as db:
@@ -90,7 +90,7 @@ def test_delete_wipes_credentials_but_retains_identity_aliases(api):
     assert removed.status_code == 202
     assert removed.json()["row"]["terminal_blocked"] is True
     assert removed.json()["row"]["state"] == "removed"
-    assert client.put(PUT, json=deletion).json() == removed.json()
+    assert without_as_of(client.put(PUT, json=deletion).json()) == without_as_of(removed.json())
     row = ledger.get_account(account_id)
     assert not set(CREDENTIAL_FIELDS) & row.keys()
     expected = {"id:" + account_id, "identity:web-user", "email:sample@example.test"}
@@ -124,7 +124,7 @@ def test_replay_reports_hold_but_new_command_waits_for_release(api, holder_kind)
     replay = client.put(PUT, json=body)
     assert replay.status_code == 200
     assert replay.json()["row"]["dispatch_block_reason"] == hold_reason
-    assert replay.json() == client.get(GET).json()
+    assert without_as_of(replay.json()) == without_as_of(client.get(GET).json())
     paused = command(2, "paused", "operator_pause")
     _assert_error(client.put(PUT, json=paused), 503, "account_store_unavailable")
     assert ledger.get_account(account_id) == source_row
@@ -150,13 +150,21 @@ def test_revoke_fences_own_attempt_until_safe_to_apply_revision(api, stage):
 
     revoke = command(2, "paused", "operator_pause") if stage == "before_submit" else command(
         2, "removed", "source_deleted", permanent=True)
-    before = client.get(GET).json()
-    for _ in range(2):
+    before = without_as_of(client.get(GET).json())
+    before_revision = before["row"].pop("row_revision")
+    for index in range(2):
         _assert_error(client.put(PUT, json=revoke), 503, "account_store_unavailable")
         assert generation_status(ledger, attempt).submission_blocked
         assert pending_generations(ledger) == [attempt]
         assert ledger.get_account(account_id) == original_row
-        assert client.get(GET).json() == before
+        current = without_as_of(client.get(GET).json())
+        revision = current["row"].pop("row_revision")
+        if index == 0:
+            assert revision > before_revision
+            before_revision = revision
+        else:
+            assert revision == before_revision
+        assert current == before
     assert client.put(PUT, json=old_command).status_code == 200
     assert not record_submit_intent(ledger, attempt)
     expected_cancel = [(account_id, attempt.lease_id)] if stage == "before_submit" else []
@@ -179,7 +187,7 @@ def test_revoke_fences_own_attempt_until_safe_to_apply_revision(api, stage):
     assert pending_generations(ledger) == []
     applied = client.get(GET)
     replay = client.put(PUT, json=revoke)
-    assert replay.status_code == 200 and replay.json() == applied.json()
+    assert replay.status_code == 200 and without_as_of(replay.json()) == without_as_of(applied.json())
     row = ledger.get_account(account_id)
     assert row[M]["state"] == revoke["desired_state"] and row[M]["active_revision"] == 2
     assert claim_generation(ledger, account_id, time.time() + 10) is None
@@ -285,7 +293,7 @@ def test_frozen_permit_and_alias_write_failure_leave_account_unchanged(api, stor
     _replace(permit, target, "frozen")
     for pending in (body, deletion):
         _assert_error(client.put(PUT, json=pending), 503, "account_store_unavailable")
-    assert client.get(GET).json() == original
+    assert without_as_of(client.get(GET).json()) == without_as_of(original)
     _replace(permit, target, "running")
     with ledger._transaction(write=True) as db:
         db.execute("""
@@ -294,6 +302,6 @@ def test_frozen_permit_and_alias_write_failure_leave_account_unchanged(api, stor
         """)
     _assert_error(client.put(PUT, json=deletion), 503, "account_store_unavailable")
     assert ledger.get_account(account_id) == source_row
-    assert client.get(GET).json() == original
+    assert without_as_of(client.get(GET).json()) == without_as_of(original)
     with ledger._transaction() as db:
         assert {alias for alias, in db.execute("SELECT alias FROM aliases")} == _binding_aliases(source_row)

@@ -105,6 +105,14 @@ def test_export_refuses_an_ordinary_reservation(ledger, tmp_path):
     _blocked(ledger, tmp_path, "unrepresentable_sqlite_state:held_aliases,reservations")
 
 
+def test_export_refuses_mismatched_managed_usage_revision(ledger, tmp_path, monkeypatch):
+    row, _ = _managed_row(tmp_path, monkeypatch)
+    ledger.insert_account(row)
+    with ledger._transaction(write=True) as db:
+        db.execute("UPDATE inventory_rows SET usage_revision = usage_revision + 1")
+    _blocked(ledger, tmp_path, "managed_inventory_revision_unavailable")
+
+
 def test_export_refuses_pending_intent_and_settled_attempt_history(ledger, tmp_path):
     attempt = claim_generation(ledger, "ordinary", 20, clock=lambda: 1)
     assert record_submit_intent(ledger, attempt, clock=lambda: 2)
@@ -143,6 +151,8 @@ def test_export_refuses_confirmed_managed_evidence_after_success(ledger, tmp_pat
 ])
 def test_export_refuses_unsupported_or_corrupted_ledger(ledger, tmp_path, change, reason):
     with closing(sqlite3.connect(ledger.path)) as db, db:
+        db.create_function("inventory_account_write", 2, lambda *_: None)
+        db.create_function("inventory_dependency_write", 2, lambda *_: None)
         db.execute(change)
     _blocked(ledger, tmp_path, reason)
 

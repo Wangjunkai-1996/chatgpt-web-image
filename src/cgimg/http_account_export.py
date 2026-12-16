@@ -10,6 +10,8 @@ from cgimg.http_account_migration import _inspect_snapshot
 from cgimg.http_accounts import ID_FIELD, MANAGED_FIELD
 from cgimg.http_managed_schema import _binding_aliases
 from cgimg.http_sqlite_backup import _sync
+from cgimg.http_inventory import validate_row
+from cgimg.http_inventory_sqlite import view as inventory_view
 from cgimg.http_sqlite_ledger import LedgerUnavailable, _decode_account
 
 _MAPPED_COLUMNS = {
@@ -20,6 +22,7 @@ _MAPPED_COLUMNS = {
 _SQLITE_ONLY = {
     "generation_attempts", "managed_generation_evidence", "reservations", "held_aliases",
 }
+_VERSION_TABLES = {"inventory_epoch", "inventory_sources", "inventory_rows"}
 
 
 class SnapshotExportError(RuntimeError):
@@ -29,7 +32,7 @@ class SnapshotExportError(RuntimeError):
 def _representable_rows(ledger):
     with ledger._transaction() as db:
         tables = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")}
-        if tables != _MAPPED_COLUMNS.keys() | _SQLITE_ONLY:
+        if tables != _MAPPED_COLUMNS.keys() | _SQLITE_ONLY | _VERSION_TABLES:
             raise SnapshotExportError("unsupported_ledger_tables")
         for table, expected in _MAPPED_COLUMNS.items():
             found = tuple(name for name, in db.execute("SELECT name FROM pragma_table_xinfo(?)", (table,)))
@@ -54,6 +57,24 @@ def _representable_rows(ledger):
             if (source, source_account) != (managed.get("source_instance"), managed.get("account_id")):
                 raise SnapshotExportError("account_projection_mismatch")
             rows.append(row)
+        usage_revisions = {
+            (managed["source_instance"], managed["account_id"]): managed.get("usage_revision", 0)
+            for row in rows if (managed := row.get(MANAGED_FIELD)) is not None
+        }
+        try:
+            for source, account_id in db.execute("""
+                SELECT source_instance, source_account_id FROM accounts WHERE source_instance IS NOT NULL
+            """):
+                _, counter = inventory_view(db, source, 0)
+                versions = db.execute("""
+                    SELECT row_revision, usage_revision FROM inventory_rows
+                    WHERE source = ? AND account_id = ?
+                """, (source, account_id)).fetchone()
+                validate_row(versions, counter)
+                if usage_revisions.get((source, account_id)) != versions[1]:
+                    raise ValueError("Managed usage revision mismatch")
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            raise SnapshotExportError("managed_inventory_revision_unavailable") from None
         actual_aliases = set(db.execute("SELECT account_id, alias FROM aliases"))
         expected_aliases = {(row[ID_FIELD], alias) for row in rows for alias in _binding_aliases(row)}
         if actual_aliases != expected_aliases:

@@ -95,7 +95,7 @@ async def _read_command(request):
     return managed.validate_command(body)
 
 
-def mount(app, settings, public_key, cancel, *, admit=None, query=None, receive=None):
+def mount(app, settings, public_key, cancel, *, admit=None, query=None, receive=None, statistics=None):
     if len(settings.key) < 24 or secrets.compare_digest(settings.key.encode(), public_key.encode()):
         raise RuntimeError("Management key must be independent and at least 24 characters")
     auth = ("Bearer " + settings.key).encode()
@@ -125,8 +125,10 @@ def mount(app, settings, public_key, cancel, *, admit=None, query=None, receive=
             if command["expected_target_instance"] != settings.target:
                 raise managed.ProtocolError(409, "target_instance_mismatch")
             key = await run_in_threadpool(settings.digest_key)
-            status, row = await run_in_threadpool(receive_command, source, account, command, key, cancel)
-            return _response({"target_instance": settings.target, "row": row}, status)
+            status, result = await run_in_threadpool(
+                receive_command, source, account, command, key, cancel, envelope=True,
+            )
+            return _response({"target_instance": settings.target, **result}, status)
         except managed.ProtocolError as exc:
             return _response({"code": exc.code}, exc.status)
         except (OSError, store.StoreUnavailable, LedgerUnavailable):
@@ -150,6 +152,8 @@ def mount(app, settings, public_key, cancel, *, admit=None, query=None, receive=
                 after = _integer(params["after_account_id"])
                 limit = _integer(params["limit"], minimum=1, maximum=100)
                 result = await run_in_threadpool(read_accounts, source, None, after, limit)
+            elif statistics is not None and params == {"source_instance": source, "report": "statistics"}:
+                result = await run_in_threadpool(statistics, source)
             else:
                 raise managed.ProtocolError(400, "invalid_parameters")
             return _response({"target_instance": settings.target, **result})

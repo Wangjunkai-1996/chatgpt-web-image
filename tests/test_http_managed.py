@@ -50,6 +50,11 @@ def ready():
     return body, work.account_id
 
 
+def without_as_of(body):
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z", body["as_of"])
+    return {key: value for key, value in body.items() if key != "as_of"}
+
+
 def test_private_api_remains_readable_without_digest(tmp_path):
     digest = tmp_path / "digest-key"
     digest.write_bytes(DIGEST)
@@ -66,14 +71,14 @@ def test_private_api_remains_readable_without_digest(tmp_path):
     assert accepted.json()["row"]["active_revision"] == 0
     replay = client.put(PUT, headers=headers, json=body)
     assert replay.status_code == 200
-    assert replay.json() == accepted.json()
+    assert without_as_of(replay.json()) == without_as_of(accepted.json())
     assert FAKE_REFRESH not in replay.text
     invalid = client.put(PUT, headers={**headers, "content-type": "application/json"},
                          content=json.dumps(body)[:-1] + ', "managed_revision": 2}')
     assert invalid.status_code == 400
     digest.unlink()
     assert client.put(PUT, headers=headers, json=body).status_code == 503
-    assert client.get(GET, headers=headers).json() == accepted.json()
+    assert without_as_of(client.get(GET, headers=headers).json()) == without_as_of(accepted.json())
 
 
 def test_private_receipt_queries_use_read_only_snapshot(tmp_path):
@@ -97,8 +102,11 @@ def test_private_receipt_queries_use_read_only_snapshot(tmp_path):
     for response in (point, first_page, last_page):
         assert response.status_code == 200
         assert response.headers["cache-control"] == "no-store"
-    assert point.json() == {"target_instance": "image-test", "row": first}
-    first_body, last_body = first_page.json(), last_page.json()
+    point_body, first_body, last_body = (without_as_of(response.json()) for response in (point, first_page, last_page))
+    inventory_revision = point_body.pop("inventory_revision")
+    assert re.fullmatch(r"[0-9a-f]{32}:[1-9][0-9]*", inventory_revision)
+    assert first_body.pop("inventory_revision") == last_body.pop("inventory_revision") == inventory_revision
+    assert point_body == {"target_instance": "image-test", "row": first}
     revision = first_body.pop("snapshot_revision")
     assert revision == last_body.pop("snapshot_revision")
     assert re.fullmatch("[0-9a-f]{64}", revision)
@@ -106,6 +114,27 @@ def test_private_receipt_queries_use_read_only_snapshot(tmp_path):
     assert last_body == {"target_instance": "image-test", "rows": [second], "next_after_account_id": None}
     assert account_file.read_bytes() == content
     assert list(tmp_path.iterdir()) == [account_file]
+
+
+def test_missing_recheck_deadline_does_not_change_list_revision(monkeypatch):
+    now = 1_800_000_000
+    monkeypatch.setattr(managed.time, "time", lambda: now)
+    ready()
+    rows = store._read_all()
+    rows[0][managed.M].update(state="quota_wait", quota_remaining=None, next_check_at=None)
+    store._save_all(rows)
+    first = managed.query("auth-test")
+    now += 1
+    assert without_as_of(managed.query("auth-test")) == without_as_of(first)
+    assert "quota_recheck_not_before" not in first["rows"][0]
+    assert first["rows"][0]["dispatch_block_reason"] == "quota_unknown"
+
+    scheduled = managed.timestamp(now + 60)
+    rows[0][managed.M]["next_check_at"] = scheduled
+    store._save_all(rows)
+    changed = managed.query("auth-test")
+    assert changed["rows"][0]["quota_recheck_not_before"] == scheduled
+    assert changed["snapshot_revision"] != first["snapshot_revision"]
 
 
 def test_receipt_replay_does_not_roll_back_rotated_credentials():

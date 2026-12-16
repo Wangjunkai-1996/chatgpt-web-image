@@ -3,13 +3,14 @@ from hashlib import sha256
 import json
 import time
 
+from cgimg import http_inventory_sqlite as inventory
 from cgimg.http_accounts import ID_FIELD, account_aliases
 from cgimg.http_managed import (
-    _apply_command, _candidate_credentials, _current_receipt, _digest, _is_command_replay,
+    _apply_command, _candidate_credentials, _check_epoch, _digest, _is_command_replay,
 )
-from cgimg.http_managed_schema import M, ProtocolError, _binding_aliases, receipt, validate_command, validate_records
+from cgimg.http_managed_schema import M, ProtocolError, _binding_aliases, validate_command, validate_records
 from cgimg.http_sqlite_ledger import LedgerUnavailable, _decode_account
-from cgimg.http_sqlite_readonly import _held_alias_reasons
+from cgimg.http_sqlite_readonly import _held_alias_reasons, _query_view
 
 
 def _lookup(db, source, account_id):
@@ -80,7 +81,7 @@ def _apply_active_replacement(db, source, account_id, command, fingerprint, now,
     else:
         db.execute("UPDATE managed_generation_evidence SET account_digest = ? WHERE attempt_id = ?",
                    (digest, attempt_id))
-    return receipt(managed)
+    return True
 
 
 def _apply(db, source, account_id, command, fingerprint, now, row, original_aliases):
@@ -91,7 +92,6 @@ def _apply(db, source, account_id, command, fingerprint, now, row, original_alia
             raise ProtocolError(409, "binding_conflict")
     updated, _ = _apply_command(source, account_id, row, command, fingerprint, now)
     validate_records([updated])
-    result = receipt(updated[M])
     payload = json.dumps(updated, ensure_ascii=True, allow_nan=False)
     if identifier is None:
         db.execute("INSERT INTO accounts (payload) VALUES (?)", (payload,))
@@ -102,7 +102,6 @@ def _apply(db, source, account_id, command, fingerprint, now, row, original_alia
                    ((updated[ID_FIELD], alias) for alias in original_aliases - updated_aliases))
     db.executemany("INSERT INTO aliases (account_id, alias) VALUES (?, ?)",
                    ((updated[ID_FIELD], alias) for alias in updated_aliases - original_aliases))
-    return result
 
 
 def apply_deferred_revoke(db, identifier, payload, fingerprint, now):
@@ -124,7 +123,7 @@ def apply_deferred_revoke(db, identifier, payload, fingerprint, now):
     _apply(db, source, account_id, command, fingerprint, now, row, aliases)
 
 
-def receive(ledger, source, account_id, command, key, cancel=None, *, clock=time.time):
+def receive(ledger, source, account_id, command, key, cancel=None, *, clock=time.time, envelope=False):
     """Use the management HTTP command contract with an explicit SQLite ledger."""
     validate_command(command)
     fingerprint = _digest(source, account_id, command, key)
@@ -134,18 +133,30 @@ def receive(ledger, source, account_id, command, key, cancel=None, *, clock=time
         row, original_aliases = _lookup(db, source, account_id)
         identifier = row[ID_FIELD] if row else None
         held = _held_alias_reasons(db, (identifier,)) if identifier else {}
+        if command.get("expected_inventory_epoch") is not None:
+            try:
+                version, _ = inventory.view(db, source, now)
+            except ValueError:
+                raise LedgerUnavailable("SQLite managed inventory unavailable") from None
+            _check_epoch(command, version["inventory_revision"])
         if _is_command_replay(row, command, fingerprint):
-            return 200, _current_receipt(row, (), now, {}, held_aliases=held)
-        if not identifier or not (held or db.execute(
+            status = 200
+        elif not identifier or not (held or db.execute(
                 "SELECT 1 FROM reservations WHERE account_id = ?", (identifier,)).fetchone()):
-            return 202, _apply(db, source, account_id, command, fingerprint, now, row, original_aliases)
-        if command["desired_state"] == "active":
-            updated = _apply_active_replacement(db, source, account_id, command, fingerprint, now, row)
-            if updated is not None:
-                return 202, updated
+            _apply(db, source, account_id, command, fingerprint, now, row, original_aliases)
+            status = 202
+        elif command["desired_state"] == "active":
+            if not _apply_active_replacement(db, source, account_id, command, fingerprint, now, row):
+                raise ProtocolError(503, "account_store_unavailable")
+            status = 202
         else:
+            status = None
             # Keep the first revoke with its attempt until settlement can apply it atomically.
             fence = _defer_active_revoke(db, identifier, command, fingerprint)
+        if status is not None:
+            db.flush_inventory()
+            result = _query_view(db, source, now, account_id)
+            return status, result if envelope else result["row"]
     if cancel is not None and fence is not None:
         lease_id, submitted, refreshing = fence
         if not submitted and not refreshing:

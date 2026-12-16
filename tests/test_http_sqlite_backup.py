@@ -46,6 +46,8 @@ def test_backup_does_not_publish_broken_foreign_keys(tmp_path):
     source = initialize_isolated(tmp_path / "source", "synthetic-batch")
     with closing(sqlite3.connect(source.path)) as db, db:
         db.execute("PRAGMA foreign_keys=OFF")
+        # Corruption is deliberate. Normal raw SQL writers have no revision hook.
+        db.create_function("inventory_dependency_write", 2, lambda *_: None)
         db.execute("INSERT INTO reservations (account_id, lease_id) VALUES ('missing', 'synthetic-lease')")
     destination = tmp_path / "rejected"
     with pytest.raises(LedgerUnavailable, match="integrity"):

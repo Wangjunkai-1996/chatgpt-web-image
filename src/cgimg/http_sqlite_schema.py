@@ -1,6 +1,8 @@
 """Schema for the isolated account ledger."""
 
-SCHEMA_VERSION = 11
+from cgimg.http_inventory_sqlite import SCHEMA as INVENTORY_SCHEMA
+
+SCHEMA_VERSION = 12
 DISPATCH_CANDIDATE = """(source_instance IS NULL OR (
     json_extract(payload, '$._cgimg_managed.state') = 'ready'
     AND json_extract(payload, '$._cgimg_managed.desired_state') = 'active'
@@ -103,3 +105,5 @@ BEGIN
     SELECT RAISE(ABORT, 'generation attempt has no verified outcome');
 END;
 """
+
+SCHEMA += INVENTORY_SCHEMA

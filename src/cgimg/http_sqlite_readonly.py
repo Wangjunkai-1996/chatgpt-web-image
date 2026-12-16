@@ -4,10 +4,14 @@ from pathlib import Path
 import time
 
 from cgimg.http_account_backend import JSON, SQLITE
-from cgimg.http_managed import _current_receipt, snapshot_revision
-from cgimg.http_managed_schema import M, nonblank
+from cgimg import http_inventory_sqlite as inventory
+from cgimg.http_inventory import validate_row
+from cgimg.http_managed import _current_receipt, _list_page, _versioned_receipt
+from cgimg.http_managed_schema import M, MAX_INT, nonblank, safe_int, timestamp
 from cgimg.http_release import STATE_ENV
-from cgimg.http_sqlite_ledger import LedgerIdentity, SqliteLedger, _decode_account
+from cgimg.http_sqlite_ledger import LedgerIdentity, LedgerUnavailable, SqliteLedger, _decode_account
+
+_STATISTICS_TIMEOUT = 3.0
 
 
 def configured_ledger(backend):
@@ -35,6 +39,34 @@ def verify(ledger):
         pass
 
 
+def statistics(ledger, source):
+    """Aggregate recorded balances in one read snapshot, independent of live eligibility."""
+    deadline = time.monotonic() + _STATISTICS_TIMEOUT
+    with ledger._transaction() as db:
+        as_of = timestamp(timespec="milliseconds")
+        db.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
+        try:
+            accounts, recorded, unknown = db.execute("""
+                WITH balances AS (
+                    SELECT CASE WHEN json_type(payload, '$._cgimg_managed.quota_remaining') = 'integer'
+                               AND json_extract(payload, '$._cgimg_managed.quota_remaining') BETWEEN 0 AND ?
+                               AND coalesce(json_type(payload, '$._cgimg_managed.usage_balance_uncertain'), 'false') = 'false'
+                           THEN json_extract(payload, '$._cgimg_managed.quota_remaining') END AS quota
+                    FROM accounts
+                    WHERE source_instance = ?
+                      AND json_extract(payload, '$._cgimg_managed.state') IS NOT 'removed'
+                      AND json_extract(payload, '$._cgimg_managed.desired_state') IS NOT 'removed'
+                )
+                SELECT count(*), coalesce(sum(quota), 0), count(*) - count(quota) FROM balances
+            """, (MAX_INT, source)).fetchone()
+        finally:
+            db.set_progress_handler(None, 0)
+        if time.monotonic() >= deadline or not safe_int(recorded):
+            raise LedgerUnavailable("SQLite statistics unavailable")
+    return {"source_instance": source, "as_of": as_of, "accounts": accounts,
+            "recorded_quota": recorded, "unknown_quota": unknown}
+
+
 def _held_alias_reasons(db, identifiers):
     if not identifiers:
         return {}
@@ -48,24 +80,34 @@ def _held_alias_reasons(db, identifiers):
     """, identifiers))
 
 
+def _query_view(db, source, now, account=None, after=0, limit=100):
+    try:
+        envelope, counter = inventory.view(db, source, now)
+        condition, args = ("AND a.source_account_id = ?", (source, account)) if account is not None else ("", (source,))
+        rows = db.execute(f"""
+            SELECT a.id, a.payload, r.row_revision, r.usage_revision FROM accounts AS a
+            LEFT JOIN inventory_rows AS r ON r.source = a.source_instance AND r.account_id = a.source_account_id
+            WHERE a.source_instance = ? {condition} ORDER BY a.source_account_id
+        """, args).fetchall()
+        held = _held_alias_reasons(db, tuple(identifier for identifier, *_ in rows))
+        receipts = []
+        for identifier, payload, row_revision, usage_revision in rows:
+            row = _decode_account(payload, identifier)
+            versions = validate_row((row_revision, usage_revision), counter)
+            if row[M].get("usage_revision", 0) != versions[1]:
+                raise ValueError("Managed usage revision mismatch")
+            receipts.append(_versioned_receipt(
+                _current_receipt(row, now, {}, held_aliases=held),
+                versions,
+            ))
+    except ValueError:
+        raise LedgerUnavailable("SQLite managed inventory unavailable") from None
+    if account is not None:
+        return {**envelope, "row": receipts[0] if receipts else None}
+    return _list_page(envelope, source, receipts, after, limit)
+
+
 def query(ledger, source, account=None, after=0, limit=100):
     """Project current receipts from one read transaction and indexed alias lookups."""
     with ledger._transaction() as db:
-        if account is not None:
-            raw = db.execute("""
-                SELECT id, payload FROM accounts WHERE source_instance = ? AND source_account_id = ?
-            """, (source, account)).fetchall()
-        else:
-            raw = db.execute("""
-                SELECT id, payload FROM accounts WHERE source_instance = ? ORDER BY source_account_id
-            """, (source,)).fetchall()
-        held = _held_alias_reasons(db, tuple(identifier for identifier, _ in raw))
-        now = time.time()
-    rows = [_decode_account(payload, identifier) for identifier, payload in raw]
-    receipts = [_current_receipt(row, (), now, {}, held_aliases=held) for row in rows]
-    if account is not None:
-        return {"row": receipts[0] if receipts else None}
-    page = [(row, receipt) for row, receipt in zip(rows, receipts) if row[M]["account_id"] > after]
-    return {"rows": [receipt for _, receipt in page[:limit]],
-            "next_after_account_id": page[limit - 1][0][M]["account_id"] if len(page) > limit else None,
-            "snapshot_revision": snapshot_revision(source, receipts)}
+        return _query_view(db, source, time.time(), account, after, limit)

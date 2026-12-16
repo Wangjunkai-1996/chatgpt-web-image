@@ -93,6 +93,12 @@ def _locked(*, blocking=True, operation=None):
 
 
 def _read_all(*, migrate=True, missing_ok=True) -> list[dict]:
+    return _read_snapshot(migrate=migrate, missing_ok=missing_ok)[0]
+
+
+def _read_snapshot(*, migrate=False, missing_ok=True):
+    from cgimg.http_inventory_json import FIELD
+
     _require_json_backend()
     path = _path()
     try:
@@ -104,7 +110,7 @@ def _read_all(*, migrate=True, missing_ok=True) -> list[dict]:
             accounts = store._migrate_if_legacy(raw)[0]["accounts"]
             if migrate:
                 _save_all(accounts)
-            return accounts
+            return accounts, None
         if type(raw.get("version")) is not int or raw["version"] != store.CURRENT_VERSION:
             raise ValueError
         accounts = raw["accounts"]
@@ -113,33 +119,64 @@ def _read_all(*, migrate=True, missing_ok=True) -> list[dict]:
         if any(MANAGED_FIELD in row for row in accounts):
             from cgimg.http_managed import validate_records
             validate_records(accounts)
-        return accounts
+        return accounts, raw.get(FIELD)
     except FileNotFoundError:
         if missing_ok and configured_gate(path) is None:
-            return []
+            return [], None
         raise StoreUnavailable("HTTP account store unavailable") from None
     except (ValueError, OSError, KeyError, TypeError, RecursionError):
         raise StoreUnavailable("HTTP account store unavailable") from None
 
 
-def _save_all(accounts: list[dict]) -> None:
+def _save_all(accounts: list[dict], *, rotate_epoch=False):
+    from cgimg import http_inventory_json as inventory
     _require_json_backend()
     path = _path()
     gate = configured_gate(path)
     try:
         with gate.write() if gate else nullcontext():
-            _replace_accounts(path, accounts)
-    except WriteDenied:
+            before, metadata = _read_snapshot()
+            if rotate_epoch or (metadata is None and not any(MANAGED_FIELD in row for row in before)):
+                metadata = inventory.fresh()
+                before = []
+            else:
+                inventory.validate(metadata, before)
+            inventory.advance(metadata, before, accounts)
+            _replace_accounts(path, accounts, metadata)
+            return metadata
+    except (ValueError, WriteDenied):
         raise StoreUnavailable("HTTP account store unavailable") from None
 
 
+def rotate_inventory_epoch():
+    """Create a new revision domain after a stopped-service restore or legacy upgrade."""
+    from cgimg import http_inventory_json as inventory
+
+    gate = configured_gate(_path())
+    with (gate.instance(require_existing=True) if gate else nullcontext()), _locked():
+        if gate:
+            with gate._locked(fcntl.LOCK_EX):
+                if gate._read().get("mode") not in {"draining", "frozen"}:
+                    raise StoreUnavailable("Stop and drain the HTTP service before rotating inventory")
+                rows, _ = _read_snapshot()
+                metadata = inventory.fresh()
+                inventory.advance(metadata, [], rows)
+                _replace_accounts(_path(), rows, metadata)
+        else:
+            rows, _ = _read_snapshot()
+            metadata = inventory.fresh()
+            inventory.advance(metadata, [], rows)
+            _replace_accounts(_path(), rows, metadata)
+
+
 @measure_pool_timing("json_save")
-def _replace_accounts(path, accounts):
+def _replace_accounts(path, accounts, inventory_metadata):
+    from cgimg.http_inventory_json import FIELD
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=".auth-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            payload = {"version": store.CURRENT_VERSION, "accounts": accounts}
+            payload = {"version": store.CURRENT_VERSION, "accounts": accounts, FIELD: inventory_metadata}
             handle.write(json.dumps(payload, separators=(",", ":")))
             handle.flush()
             os.fsync(handle.fileno())

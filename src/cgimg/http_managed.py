@@ -9,6 +9,7 @@ import time
 import uuid
 
 from cgimg import http_accounts as store, http_leases as leases, http_managed_usage as usage
+from cgimg import http_inventory_json as inventory
 from cgimg.http_account_lock_timing import measure_pool_timing
 from cgimg.http_image_cooldown import active_until
 from cgimg.http_managed_lease import (can_finish, claim_generation, claim_maintenance, mark_submit,
@@ -20,11 +21,25 @@ from cgimg.http_managed_schema import (INSTANCE, L, M, MAX_INT, OBSERVATION_CODE
                                        _wipe, nonblank, receipt, safe_int, timestamp, validate_command,
                                        validate_records)
 from cgimg.http_quota_freshness import (
-    active_binding, maintenance_due, needs_quota_recheck, quota_checked_at, rate_limit_check_at, stale_since,
+    active_binding, maintenance_due, quota_checked_at, rate_limit_check_at,
 )
 
 
-def _current_receipt(row, rows, now, aliases_to_reasons, *, held_aliases=None):
+def _lease_deadlines(rows, now):
+    deadlines = {}
+    for row in rows:
+        if not leases._active(row, now):
+            continue
+        lease = row.get(L)
+        expires = lease.get("expires") if isinstance(lease, dict) else None
+        valid = type(expires) in (int, float) and math.isfinite(expires)
+        for alias in _binding_aliases(row):
+            previous = deadlines.get(alias, 0)
+            deadlines[alias] = max(previous, expires) if previous is not None and valid else None
+    return deadlines
+
+
+def _current_receipt(row, now, aliases_to_reasons, *, deadlines=None, held_aliases=None):
     from cgimg.http_capacity import dispatch_block_reason
 
     m = row[M]
@@ -41,23 +56,20 @@ def _current_receipt(row, rows, now, aliases_to_reasons, *, held_aliases=None):
     reason = dispatch_block_reason(row, now, aliases_to_reasons) or hold_reason
     if reason:
         result["dispatch_block_reason"] = reason
-    if (reason in {"quota_unknown", "quota_stale"} or needs_quota_recheck(row, now)
-            or stale_since(m, now) is not None):
-        result.update(state="quota_wait", quota_remaining=None)
     due = maintenance_due(row, now)
     if due or result["quota_remaining"] is None:
         # SQLite keeps unresolved reservations held even after their original expiry.
         if hold_reason:
             return result
-        aliases = _binding_aliases(row)
-        for other in rows:
-            if leases._active(other, now) and aliases & _binding_aliases(other):
-                lease = other.get(L)
-                expires = lease.get("expires") if isinstance(lease, dict) else None
-                if type(expires) not in (int, float) or not math.isfinite(expires):
+        if deadlines:
+            for alias in _binding_aliases(row):
+                expires = deadlines.get(alias, 0)
+                if expires is None:
                     return result
                 due = max(due, expires)
-        result["quota_recheck_not_before"] = timestamp(due or now)
+        # An absent deadline must not become a new timestamp on every page read.
+        if due:
+            result["quota_recheck_not_before"] = timestamp(due)
     return result
 
 
@@ -67,28 +79,60 @@ def snapshot_revision(source, receipts):
     return hashlib.sha256(payload).hexdigest()
 
 
+def _versioned_receipt(result, versions):
+    result.update(row_revision=versions[0], usage_revision=versions[1])
+    return result
+
+
+def _json_view(metadata, rows, source, now):
+    try:
+        inventory.validate(metadata, rows)
+        return inventory.view(metadata, source, now)
+    except ValueError:
+        raise store.StoreUnavailable("Managed inventory revision unavailable") from None
+
+
 def query(source, account=None, after=0, limit=100):
     from cgimg.http_capacity import dispatch_lease_reasons
 
     # Atomic replacement gives the reader one complete snapshot without creating a lock file.
     with measure_pool_timing("query_managed_accounts"):
-        rows = store._read_all(migrate=False)
+        rows, metadata = store._read_snapshot()
         now = time.time()
     aliases = dispatch_lease_reasons(rows, now)
+    deadlines = _lease_deadlines(rows, now)
     source_rows = sorted((row for row in rows if M in row and row[M]["source_instance"] == source),
                          key=lambda row: row[M]["account_id"])
+    envelope, versions = _json_view(metadata, rows, source, now)
+
+    def render(row):
+        return _versioned_receipt(_current_receipt(row, now, aliases, deadlines=deadlines),
+                                  versions[str(row[M]["account_id"])])
+
     if account is not None:
         row = next((row for row in source_rows if row[M]["account_id"] == account), None)
-        return {"row": _current_receipt(row, rows, now, aliases) if row else None}
-    receipts = [_current_receipt(row, rows, now, aliases) for row in source_rows]
-    page = [(row, receipt) for row, receipt in zip(source_rows, receipts) if row[M]["account_id"] > after]
-    return {"rows": [receipt for _, receipt in page[:limit]],
-            "next_after_account_id": page[limit - 1][0][M]["account_id"] if len(page) > limit else None,
+        return {**envelope, "row": render(row) if row else None}
+    return _list_page(envelope, source, [render(row) for row in source_rows], after, limit)
+
+
+def _list_page(envelope, source, receipts, after, limit):
+    page = [row for row in receipts if row["account_id"] > after]
+    if after and not page:
+        raise ProtocolError(409, "inventory_page_unavailable")
+    return {**envelope, "rows": page[:limit],
+            "next_after_account_id": page[limit - 1]["account_id"] if len(page) > limit else None,
             "snapshot_revision": snapshot_revision(source, receipts)}
+
+
+def _check_epoch(command, inventory_revision):
+    expected = command.get("expected_inventory_epoch")
+    if expected is not None and expected != inventory_revision.partition(":")[0]:
+        raise ProtocolError(409, "inventory_epoch_changed")
 
 
 def _digest(source, account, command, key):
     try:
+        command = {k: v for k, v in command.items() if k != "expected_inventory_epoch"}
         canonical = json.dumps([source, account, command], sort_keys=True, ensure_ascii=False,
                                separators=(",", ":")).encode()
         return hmac.new(key, canonical, hashlib.sha256).hexdigest()
@@ -155,24 +199,35 @@ def _candidate_credentials(command):
     return {**candidate, "email": candidate["expected_email"].strip()}
 
 
-def receive(source, account_id, command, key, cancel=lambda *_: None):
+def receive(source, account_id, command, key, cancel=lambda *_: None, *, envelope=False):
     from cgimg.http_capacity import dispatch_lease_reasons
 
     fingerprint = _digest(source, account_id, command, key)
+    cancelled = None
     with store._locked(operation="receive_managed_account"):
-        rows = store._read_all()
+        rows, metadata = store._read_snapshot()
+        now = time.time()
+        if command.get("expected_inventory_epoch") is not None:
+            version, _ = _json_view(metadata, rows, source, now)
+            _check_epoch(command, version["inventory_revision"])
         row = next((r for r in rows if M in r and r[M]["source_instance"] == source
                     and r[M]["account_id"] == account_id), None)
         if _is_command_replay(row, command, fingerprint):
-            now = time.time()
-            return 200, _current_receipt(row, rows, now, dispatch_lease_reasons(rows, now))
-        if command["desired_state"] == "active" and _duplicates(rows, row, _candidate_credentials(command)):
-            raise ProtocolError(409, "binding_conflict")
-        updated, cancelled = _apply_command(source, account_id, row, command, fingerprint, time.time())
-        if row is None:
-            rows.append(updated)
-        store._save_all(rows)
-        result = receipt(updated[M])
+            status = 200
+        else:
+            if command["desired_state"] == "active" and _duplicates(rows, row, _candidate_credentials(command)):
+                raise ProtocolError(409, "binding_conflict")
+            updated, cancelled = _apply_command(source, account_id, row, command, fingerprint, now)
+            if row is None:
+                rows.append(updated)
+            row = updated
+            metadata = store._save_all(rows)
+            status = 202
+        version, revisions = _json_view(metadata, rows, source, now)
+        result = _versioned_receipt(
+            _current_receipt(row, now, dispatch_lease_reasons(rows, now), deadlines=_lease_deadlines(rows, now)),
+            revisions[str(account_id)],
+        )
     if cancelled:
         cancel(*cancelled)
-    return 202, result
+    return status, {**version, "row": result} if envelope else result

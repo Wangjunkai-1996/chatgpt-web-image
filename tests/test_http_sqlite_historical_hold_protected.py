@@ -13,7 +13,7 @@ from cgimg.http_managed_schema import L, M, _binding_aliases, timestamp
 from cgimg.http_release import ReleaseGate
 from cgimg.http_sqlite_backup import backup_ledger
 from cgimg.http_sqlite_generation import claim_generation
-from cgimg.http_sqlite_ledger import LedgerIdentity, LedgerUnavailable, SqliteLedger
+from cgimg.http_sqlite_ledger import SCHEMA_VERSION, LedgerIdentity, LedgerUnavailable, SqliteLedger
 from tests.test_http_sqlite_rollback import _publish_fixture_permit
 from tests.test_http_sqlite_usage import scenario
 
@@ -58,7 +58,7 @@ def test_import_freeze_backup_and_runtime_preserve_protected_lease(protected, tm
     assert import_main(args) == 0
     imported = json.loads(capsys.readouterr().out)
     assert imported["protected_leases"] == imported["historical_holds"] == 1
-    assert imported["schema_version"] == 11
+    assert imported["schema_version"] == SCHEMA_VERSION
     identity = LedgerIdentity(imported["ledger_id"], imported["batch_id"], imported["schema_version"])
     ledger = SqliteLedger.open_readonly(tmp_path / "candidate", identity)
     restored = backup_ledger(ledger, tmp_path / "backup")

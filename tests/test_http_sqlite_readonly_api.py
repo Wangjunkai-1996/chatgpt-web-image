@@ -13,7 +13,7 @@ from cgimg import http_accounts, http_api, http_managed
 from cgimg.http_sqlite_ledger import LedgerUnavailable, initialize_isolated
 from tests.test_http_api import HEADERS, KEY
 from tests.test_http_image_v2 import post
-from tests.test_http_managed import DIGEST, GET, PUT, command, ready
+from tests.test_http_managed import DIGEST, GET, PUT, command, ready, without_as_of
 
 
 @pytest.fixture
@@ -81,17 +81,25 @@ def test_factory_reads_sqlite_and_rejects_all_business_writes(acceptance, monkey
         assert client.get(GET, headers=HEADERS).status_code == 401
         point = client.get(GET, headers=management_headers)
         assert point.headers["cache-control"] == "no-store"
-        assert point.json() == {"target_instance": "image-test", "row": expected}
-        assert client.get(GET.replace("account_id=7", "account_id=9"), headers=management_headers).json() == {
-            "target_instance": "image-test", "row": None,
+        point_body = without_as_of(point.json())
+        inventory_revision = point_body.pop("inventory_revision")
+        assert re.fullmatch(r"[0-9a-f]{32}:[1-9][0-9]*", inventory_revision)
+        # Import begins a different revision domain.
+        expected["row_revision"] = point_body["row"]["row_revision"]
+        assert point_body == {"target_instance": "image-test", "row": expected}
+        missing = client.get(GET.replace("account_id=7", "account_id=9"), headers=management_headers)
+        assert without_as_of(missing.json()) == {
+            "target_instance": "image-test", "row": None, "inventory_revision": inventory_revision,
         }
         page = "/internal/accounts?source_instance=auth-test&limit=1&after_account_id="
-        result = client.get(page + "0", headers=management_headers).json()
+        result = without_as_of(client.get(page + "0", headers=management_headers).json())
+        assert result.pop("inventory_revision") == inventory_revision
         revision = result.pop("snapshot_revision")
         assert re.fullmatch("[0-9a-f]{64}", revision)
         assert result == {"target_instance": "image-test", "rows": [expected], "next_after_account_id": 7}
         following = client.get(page + "7", headers=management_headers).json()
         assert following.pop("snapshot_revision") == revision
+        assert following["inventory_revision"] == inventory_revision
         assert following["rows"][0]["state"] == "paused" and following["next_after_account_id"] is None
         assert ledger.path.read_bytes() == original_sqlite
 

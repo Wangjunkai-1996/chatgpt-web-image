@@ -180,7 +180,7 @@ def test_crossed_reset_blocks_existing_worker_and_rechecks_once(clock):
         managed.mark_submit(work)
     row = receipt()
     assert (row["state"], row["quota_remaining"], row["dispatch_block_reason"]) == (
-        "quota_wait", None, "quota_stale")
+        "ready", 2, "quota_stale")
     assert row["quota_recheck_not_before"] == managed.timestamp(clock[0] + 60)
     assert store._read_all()[0][managed.M]["state"] == "ready"
     assert usage.finish(work, "quota_stale", require_unsubmitted=True) == "released"
@@ -203,7 +203,7 @@ def test_same_second_old_writer_invalidates_last_image_quota(clock):
         store._save_all(rows)
     row = receipt()
     assert "quota_checked_at" not in row
-    assert row["quota_remaining"] is None and row["dispatch_block_reason"] == "quota_stale"
+    assert row["quota_remaining"] == 1 and row["dispatch_block_reason"] == "quota_stale"
     assert managed.claim_maintenance().purpose == "maintain"
 
 
@@ -349,7 +349,7 @@ def test_rate_limit_precedes_quota_recheck_without_bypassing_backoff(clock, subm
     managed.record_issue(work, issue)
     assert usage.finish(work, "worker_failed") == ("retained" if submitted else "released")
     row = receipt()
-    assert (row["dispatch_block_reason"], row["quota_remaining"]) == ("upstream_rate_limited", None)
+    assert (row["dispatch_block_reason"], row["quota_remaining"]) == ("upstream_rate_limited", None if submitted else 1)
     assert row["quota_checked_at"] == checked
     assert row["quota_recheck_not_before"] == managed.timestamp(clock[0] + (600 if submitted else 120))
     assert store.load_dispatch_accounts() == []
