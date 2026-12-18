@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import ceil
 import random
 import time
 import uuid
@@ -58,7 +59,8 @@ def _backoff(m, delay=None, *, now=None):
     failures = min(m.get("failures", 0) + 1, 8)
     m["failures"] = failures
     now = time.time() if now is None else now
-    m["next_check_at"] = timestamp(now + (delay or min(60 * 2 ** (failures - 1), 3600)))
+    backoff = min(60 * 2 ** (failures - 1), 3600)
+    m["next_check_at"] = timestamp(ceil(now + max(delay, backoff)) if delay else now + backoff)
 
 
 def _validation_identity(m, proof):

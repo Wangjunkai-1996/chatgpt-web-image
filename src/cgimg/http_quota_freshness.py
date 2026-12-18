@@ -120,6 +120,9 @@ def maintenance_due(row, now):
 
 
 def quota_recheck_priority(row, now):
-    """Put due blocked bindings ahead of routine quota checks."""
+    """Reconcile uncertain balances before other due quota maintenance."""
+    due = maintenance_due(row, now)
+    if needs_quota_recheck(row, now):
+        return (1, due)
     can_dispatch = row[M]["state"] == "ready" and quota_block_reason(row, now) is None
-    return (2 if can_dispatch else 1, maintenance_due(row, now))
+    return (3 if can_dispatch else 2, due)

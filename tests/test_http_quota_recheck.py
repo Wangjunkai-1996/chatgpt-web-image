@@ -543,6 +543,7 @@ def test_staggered_overdue_rechecks_keep_the_single_worker_start_budget(clock, m
     def run(work, *, timeout):
         assert timeout == 210 and work.account_id != account_id
         starts.append((clock[0], work.account_id))
+        clock[0] += 3
         row, m = managed.snapshot(work)
         proof = upstream.Proof(row["user_id"], row["email"], m["workspace_id"], 2, None)
         managed.complete_maintenance(work, proof)

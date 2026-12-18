@@ -1,11 +1,13 @@
 """Verify SQLite quota rechecks with local synthetic account proofs."""
 from copy import deepcopy
+from contextlib import closing
 from dataclasses import replace
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
 
-from cgimg import http_accounts, http_maintenance, http_managed_lease, http_sqlite_maintenance_process
+from cgimg import http_accounts, http_maintenance, http_managed_lease, http_sqlite_ledger, http_sqlite_maintenance_process
 from cgimg.http_account_proof import Proof
 from cgimg.http_accounts import ID_FIELD
 from cgimg.http_managed_schema import M, timestamp
@@ -101,6 +103,26 @@ def test_write_failure_leaves_proof_unpublished_and_hold_intact(scenario):
     assert read_quota_recheck(ledger, lease, clock=lambda: now + 63) is not None
 
 
+def test_completed_quota_proof_survives_brief_writer_contention(scenario, monkeypatch):
+    ledger, row, now = scenario
+    ledger.insert_account(row)
+    work = claim_quota_recheck(ledger, clock=lambda: now + 61)
+    elapsed = 0.0
+    with closing(sqlite3.connect(ledger.path, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+
+        def wait(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            if elapsed >= 0.12:
+                other.commit()
+
+        monkeypatch.setattr(http_sqlite_ledger, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=wait))
+        assert complete_quota_recheck(ledger, work, _proof(now), worker_exited=True, clock=lambda: now + 62)
+    assert ledger.get_account(row[ID_FIELD])[M]["quota_remaining"] == 2
+    assert claim_generation(ledger, row[ID_FIELD], now + 300, clock=lambda: now + 63)
+
+
 def test_changed_account_cannot_supply_credentials_or_apply_proof(scenario):
     ledger, row, now = scenario
     ledger.insert_account(row)
@@ -116,7 +138,7 @@ def test_changed_account_cannot_supply_credentials_or_apply_proof(scenario):
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "json"])
-def test_due_blocked_accounts_precede_overdue_routine_checks(scenario, monkeypatch, backend):
+def test_due_uncertain_balances_precede_other_quota_checks(scenario, monkeypatch, backend):
     ledger, template, now = scenario
     rows = []
     for index, (label, offset, waiting) in enumerate([
@@ -124,6 +146,7 @@ def test_due_blocked_accounts_precede_overdue_routine_checks(scenario, monkeypat
         ("blocked-new", -10, True),
         ("blocked-old", -20, True),
         ("retry-later", 300, True),
+        ("uncertain-due", -5, True),
     ], 1):
         row = deepcopy(template)
         email = f"{label}@example.test"
@@ -133,6 +156,8 @@ def test_due_blocked_accounts_precede_overdue_routine_checks(scenario, monkeypat
                       next_check_at=timestamp(now + offset), quota_reset_at=timestamp(now + 3600))
         if waiting:
             row[M].update(state="quota_wait", quota_remaining=0)
+        if label in {"uncertain-due", "retry-later"}:
+            row[M]["usage_balance_uncertain"] = True
         rows.append(row)
 
     if backend == "sqlite":
@@ -147,23 +172,32 @@ def test_due_blocked_accounts_precede_overdue_routine_checks(scenario, monkeypat
         monkeypatch.setattr(http_managed_lease, "time", SimpleNamespace(time=lambda: now))
         claim = http_managed_lease.claim_maintenance
 
-    assert [claim().account_id for _ in range(3)] == ["blocked-old", "blocked-new", "routine"]
+    assert [claim().account_id for _ in range(4)] == ["uncertain-due", "blocked-old", "blocked-new", "routine"]
     assert claim() is None
 
 
-def test_quota_worker_shortens_success_wait_and_keeps_error_backoff(monkeypatch):
+def test_quota_worker_counts_runtime_toward_success_interval_and_keeps_error_backoff(monkeypatch):
     worker = http_maintenance.Maintenance(sqlite_writer=object())
-    monkeypatch.setattr(http_maintenance, "time", SimpleNamespace(monotonic=lambda: 100))
-    for result, next_start in [(True, 115), (False, 105)]:
-        monkeypatch.setattr(http_sqlite_maintenance_process, "run_quota_recheck",
-                            lambda ledger, *, stop_event: result)
+    clock = [100]
+    monkeypatch.setattr(http_maintenance, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    for result, next_start in [(True, 115), (False, 108)]:
+        clock[0] = 100
+
+        def recheck(ledger, *, stop_event):
+            clock[0] += 3
+            return result
+
+        monkeypatch.setattr(http_sqlite_maintenance_process, "run_quota_recheck", recheck)
         assert worker._maintain_sqlite() == next_start
 
+    clock[0] = 100
+
     def unavailable(*args, **kwargs):
+        clock[0] += 3
         raise LedgerUnavailable("synthetic")
 
     monkeypatch.setattr(http_sqlite_maintenance_process, "run_quota_recheck", unavailable)
-    assert worker._maintain_sqlite() == 160
+    assert worker._maintain_sqlite() == 163
 
 
 def test_stale_ready_account_waits_until_rate_limit_backoff_ends(scenario):

@@ -13,6 +13,7 @@ from cgimg.http_quota_preflight import read_binding_proof
 from cgimg.http_release import WriteDenied
 from cgimg.http_sqlite_ledger import LedgerIdentity, LedgerUnavailable, SqliteLedger
 from cgimg.http_sqlite_maintenance_lease import MaintenanceLease, read_quota_recheck
+from cgimg.http_upstream_transport import _retry_after
 
 
 _QUOTA_READS = {
@@ -69,6 +70,8 @@ def inspect_quota(access_token, expected_identity, deadline):
             kwargs.update(allow_redirects=False, verify=True, timeout=min(kwargs.get("timeout") or remaining, remaining))
             response = request(method, url, **kwargs)
             if issue := _http_issue(route[1], response.status_code):
+                if issue.status in (429, 503):
+                    issue.delay = _retry_after(response.headers.get("Retry-After"))
                 raise issue
             return response
 
@@ -111,6 +114,8 @@ def worker_main(inspect=inspect_quota, args=None):
             evidence = {"code": http_issue.code, "endpoint": http_issue.endpoint}
             if http_issue.status != 401:
                 evidence["status"] = http_issue.status
+            if http_issue.status in (429, 503) and issue.delay is not None:
+                evidence["retry_after"] = issue.delay
             print(json.dumps(evidence))
         return
     if not isinstance(proof, Proof) or time.monotonic() >= deadline:
@@ -129,8 +134,14 @@ def _read_proof(stdout):
         if result.keys() == {"code", "endpoint"} and code == "upstream_401":
             if issue := _http_issue(result["endpoint"], 401):
                 return issue
-        if result.keys() == {"code", "endpoint", "status"}:
+        fields = {"code", "endpoint", "status"}
+        if result.keys() in (fields, fields | {"retry_after"}):
             issue = _http_issue(result["endpoint"], result["status"])
             if issue is not None and issue.status != 401 and issue.code == code:
+                if "retry_after" in result:
+                    delay = result["retry_after"]
+                    if issue.status not in (429, 503) or type(delay) is not int or not 60 <= delay <= 86400:
+                        raise ValueError("Invalid SQLite quota retry delay")
+                    issue.delay = delay
                 return issue
     return Proof(**result)

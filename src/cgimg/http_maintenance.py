@@ -10,7 +10,7 @@ from cgimg import http_dispatch, http_managed
 from cgimg.http_release import maintenance_claim
 
 
-SUCCESS_DELAY = 15
+SUCCESS_START_INTERVAL = 15
 
 
 class Maintenance:
@@ -44,12 +44,13 @@ class Maintenance:
     def _maintain_sqlite(self):
         from cgimg.http_sqlite_maintenance_process import run_quota_recheck
 
+        started = time.monotonic()
         try:
             applied = run_quota_recheck(self.sqlite_writer, stop_event=self.stop_event)
         except Exception:
             logging.getLogger(__name__).warning("sqlite_quota_maintenance_retry")
             return time.monotonic() + 60
-        return time.monotonic() + (SUCCESS_DELAY if applied else 5)
+        return started + SUCCESS_START_INTERVAL if applied else time.monotonic() + 5
 
     def _maintain(self):
         try:
@@ -68,8 +69,9 @@ class Maintenance:
                     http_dispatch.record_settlement_failure()
                     raise
             else:
+                started = time.monotonic()
                 http_dispatch.run_managed(work, timeout=210)
-                next_start = time.monotonic() + SUCCESS_DELAY
+                next_start = started + SUCCESS_START_INTERVAL
         except http_dispatch.PendingExit as pending:
             while not pending.done.done() and not self.stop_event.wait(1):
                 pass

@@ -1,4 +1,5 @@
 """Publish isolated managed account validation and quota rechecks."""
+from contextlib import ExitStack, contextmanager
 import time
 
 from cgimg.http_account_proof import Proof
@@ -9,10 +10,26 @@ from cgimg.http_managed_outcome import (
     _validation_identity,
 )
 from cgimg.http_managed_schema import M, _binding_aliases, _epoch, nonblank, safe_int
-from cgimg.http_sqlite_ledger import LedgerUnavailable
+from cgimg.http_sqlite_ledger import LedgerBusy, LedgerUnavailable
 from cgimg.http_sqlite_maintenance_lease import (
     MaintenanceLease, _current, _other_owner, _validating, _write_account, claim_quota_recheck, read_quota_recheck,
 )
+
+@contextmanager
+def _finish_write(ledger):
+    # Retry only transaction entry. Other writers can take the lock between tries.
+    deadline = time.monotonic() + 1
+    with ExitStack() as transaction:
+        while True:
+            try:
+                db = transaction.enter_context(ledger._transaction(write=True))
+                break
+            except LedgerBusy:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(0.05, remaining))
+        yield db
 
 
 def _delete(db, work):
@@ -47,7 +64,7 @@ def fail_quota_recheck(ledger, work, *, worker_exited, issue=None, clock=time.ti
 
 
 def _finish(ledger, work, evidence, clock):
-    with ledger._transaction(write=True) as db:
+    with _finish_write(ledger) as db:
         now = clock()
         current = _current(db, work, now)
         if current is None:
@@ -95,5 +112,5 @@ def release_quota_recheck(ledger, work, *, worker_exited):
     """Discard a recheck without proof only after the worker has stopped."""
     if worker_exited is not True:
         return False
-    with ledger._transaction(write=True) as db:
+    with _finish_write(ledger) as db:
         return _delete(db, work)

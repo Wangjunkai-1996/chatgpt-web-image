@@ -9,7 +9,7 @@ import pytest
 
 from cgimg import http_sqlite_maintenance_process as runner
 from cgimg.http_accounts import ID_FIELD
-from cgimg.http_managed_schema import M, timestamp
+from cgimg.http_managed_schema import M, _epoch, timestamp
 from cgimg.http_release import worker_options
 from cgimg.http_sqlite_ledger import LedgerUnavailable
 from cgimg.http_sqlite_maintenance import claim_quota_recheck
@@ -81,7 +81,7 @@ def request(self, method, url, **kwargs):
     if mode.startswith('http_'):
         _, target, status = mode.split('_')
         if name == target:
-            return SimpleNamespace(status_code=int(status), text='private-upstream-body')
+            return SimpleNamespace(status_code=int(status), headers={'Retry-After': '900'}, text='private-upstream-body')
     return SimpleNamespace(status_code=200, json=lambda: payload)
 
 account_service.get_account = forbidden
@@ -164,6 +164,9 @@ def test_upstream_http_failure_keeps_safe_account_evidence(
             observation["http_status"]) == (code, endpoint, stage, status)
     assert updated["state"] == "quota_wait"
     assert updated["next_check_at"] > timestamp()
+    if status in {429, 503}:
+        assert 900 <= _epoch(updated["next_check_at"]) - _epoch(updated["checked_at"]) <= 901
+        assert claim_quota_recheck(ledger, clock=lambda: _epoch(updated["next_check_at"]) - 1) is None
     assert (updated["quota_remaining"], updated["usage_revision"]) == (3, 90)
     assert f"reason={code} endpoint={endpoint} http_status={status}" in caplog.text
     assert "private-upstream-body" not in caplog.text
@@ -175,6 +178,9 @@ def test_upstream_http_failure_keeps_safe_account_evidence(
     b'{"code":"upstream_429","endpoint":"web_me","status":429.0}',
     b'{"code":"upstream_429","endpoint":"https://untrusted.invalid/","status":429}',
     b'{"code":"upstream_429","endpoint":"web_me","status":429,"body":"private"}',
+    b'{"code":"upstream_429","endpoint":"web_me","status":429,"retry_after":true}',
+    b'{"code":"upstream_429","endpoint":"web_me","status":429,"retry_after":-60}',
+    b'{"code":"upstream_403","endpoint":"web_me","status":403,"retry_after":900}',
 ])
 def test_quota_worker_rejects_invalid_http_evidence(response):
     with pytest.raises((ValueError, TypeError)):
