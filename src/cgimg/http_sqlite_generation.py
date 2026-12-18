@@ -36,6 +36,7 @@ class GenerationStatus:
     evidence_conflicted: bool
     failure_code: str | None
     refresh_pending: bool
+    closed_unknown_at: float | None
 
 
 def _timestamp(value):
@@ -79,18 +80,18 @@ def generation_status(ledger, attempt):
         row = db.execute("""
             SELECT a.expires_at, a.submit_intent_at, a.submission_blocked, a.outcome, a.delivered, a.finished_at,
                    e.confirmed_at, e.kind, e.conflicted, a.failure_code,
-                   a.refresh_intent_at IS NOT NULL AND a.refresh_completed_at IS NULL
+                   a.refresh_intent_at IS NOT NULL AND a.refresh_completed_at IS NULL, a.closed_unknown_at
             FROM generation_attempts AS a
             LEFT JOIN managed_generation_evidence AS e ON e.attempt_id = a.id
             WHERE a.id = ? AND a.account_id = ? AND a.lease_id = ?
         """, attempt._key()).fetchone()
     if row is None:
         return None
-    expires, intent, blocked, outcome, delivered, finished, confirmed, kind, conflicted, failure, refresh_pending = row
+    expires, intent, blocked, outcome, delivered, finished, confirmed, kind, conflicted, failure, refresh_pending, closed_unknown_at = row
     return GenerationStatus(expires, intent, bool(blocked), outcome,
                             None if delivered is None else bool(delivered), finished,
                             confirmed if kind == "used" else None, confirmed if kind == "rejected" else None,
-                            bool(conflicted), failure, bool(refresh_pending))
+                            bool(conflicted), failure, bool(refresh_pending), closed_unknown_at)
 
 
 def pending_generations(ledger):
@@ -130,7 +131,7 @@ def block_generation_submission(ledger, attempt):
     with ledger._transaction(write=True) as db:
         changed = db.execute("""
             UPDATE generation_attempts SET submission_blocked = 1
-            WHERE id = ? AND account_id = ? AND lease_id = ? AND outcome IS NULL AND submission_blocked = 0
+            WHERE id = ? AND account_id = ? AND lease_id = ? AND outcome IS NULL AND closed_unknown_at IS NULL AND submission_blocked = 0
         """, attempt._key()).rowcount
     return changed == 1
 
@@ -174,14 +175,16 @@ def finish_generation(ledger, attempt, outcome, *, worker_exited, delivered=Fals
         now = _timestamp(clock())
         row = db.execute("""
             SELECT claimed_at, submit_intent_at, outcome, delivered, failure_code, submission_blocked,
-                   refresh_intent_at, refresh_completed_at, deferred_command, deferred_command_digest, account_digest
+                   refresh_intent_at, refresh_completed_at, deferred_command, deferred_command_digest, account_digest, closed_unknown_at
             FROM generation_attempts
             WHERE id = ? AND account_id = ? AND lease_id = ?
         """, attempt._key()).fetchone()
         if row is None:
             return False
         (claimed, intent, previous, previous_delivered, previous_failure, blocked, refresh, refreshed,
-         deferred_command, deferred_fingerprint, account_digest) = row
+         deferred_command, deferred_fingerprint, account_digest, closed_unknown_at) = row
+        if closed_unknown_at is not None:
+            return False
         if previous is not None:
             return (previous, previous_delivered, previous_failure) == (outcome, delivered, failure_code)
         if ((intent is None) != (outcome == "not_sent") or (blocked and delivered)

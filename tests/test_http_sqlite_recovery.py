@@ -1,4 +1,5 @@
 """Retain startup work until the inherited release lock proves worker exit."""
+from copy import deepcopy
 import json
 import subprocess
 import sys
@@ -6,17 +7,19 @@ import time
 
 import pytest
 
+from cgimg.http_account_proof import Proof
 from cgimg.http_accounts import ID_FIELD
 from cgimg.http_event_log import image_event_log
-from cgimg.http_managed_schema import M, receipt
+from cgimg.http_managed_schema import M, receipt, timestamp
 from cgimg.http_release import ReleaseGate
 from cgimg.http_sqlite_generation import (
     block_generation_submission, claim_generation, generation_status, pending_generations, record_managed_debit,
     record_managed_rejection, record_submit_intent,
 )
-from cgimg.http_sqlite_ledger import SqliteLedger
-from cgimg.http_sqlite_maintenance import claim_quota_recheck
-from cgimg.http_sqlite_recovery import RecoverySummary, recover_sqlite_instance
+from cgimg.http_sqlite_ledger import LedgerUnavailable, SqliteLedger
+from cgimg.http_sqlite_maintenance import claim_quota_recheck, complete_quota_recheck
+from cgimg.http_sqlite_recovery import RecoverySummary, close_unknown_generation, recover_sqlite_instance
+from cgimg.http_sqlite_schema import OPEN_ATTEMPT_TRIGGER
 from tests.test_http_sqlite_permit import _replace, stores
 from tests.test_http_sqlite_terminal import _upstream_quota_issue
 from tests.test_http_sqlite_usage import _claim, scenario
@@ -123,7 +126,7 @@ with gate.instance(require_existing=True), gate.enter() as admitted:
     ("used", True, "used", "lease_revoked"),
     ("conflicted", False, None, None),
 ])
-def test_restart_releases_only_a_verified_terminal_attempt(scenario, tmp_path, evidence, blocked, outcome, failure):
+def test_restart_distinguishes_unknown_and_conflicting_evidence(scenario, tmp_path, evidence, blocked, outcome, failure):
     isolated, row, now = scenario
     attempt = _claim(isolated, row, now)
     assert record_submit_intent(isolated, attempt, clock=lambda: now + 2)
@@ -142,15 +145,18 @@ def test_restart_releases_only_a_verified_terminal_attempt(scenario, tmp_path, e
         pass
     _replace(permit, gate._target, "running")
     ledger = SqliteLedger.open_guarded(isolated.path.parent, isolated.identity, permit)
-    still_pending = outcome is None
+    still_pending = evidence == "conflicted"
+    closed_unknown = evidence == "unknown"
     log_dir = tmp_path / "events"
     with image_event_log(str(log_dir)), recover_sqlite_instance(ledger, clock=lambda: now + 121) as summary:
         assert summary == RecoverySummary(not_sent=0, rejected=int(outcome == "rejected"),
-                                          used=int(outcome == "used"), pending=int(still_pending))
+                                          used=int(outcome == "used"), pending=int(still_pending),
+                                          closed_unknown=int(closed_unknown))
         assert pending_generations(ledger) == ([attempt] if still_pending else [])
         status = generation_status(ledger, attempt)
         assert (status.outcome, status.delivered, status.failure_code) == (
-            outcome, None if still_pending else False, failure)
+            outcome, None if outcome is None else False, failure)
+        assert status.closed_unknown_at == (now + 121 if closed_unknown else None)
     if still_pending:
         event = json.loads((log_dir / "events.jsonl").read_text())
         assert event.pop("at")
@@ -167,3 +173,80 @@ def test_restart_releases_only_a_verified_terminal_attempt(scenario, tmp_path, e
         (event,) = state["recent_usage"]
         assert (event["outcome"], event["charge"], event["code"]) == ("failure", "used", failure)
         assert "slot" not in event  # Recovery completed after the original quota cycle.
+
+
+def test_restart_releases_128_legacy_attempts_until_quota_is_verified(scenario, tmp_path):
+    isolated, template, now = scenario
+    attempts = []
+    for i in range(128):
+        row = deepcopy(template)
+        email, user = f"account-{i}@example.test", f"synthetic-user-{i}"
+        row.update({ID_FIELD: f"synthetic-account-{i}", "email": email, "user_id": user})
+        row.update(access_token=f"synthetic-access-{i}", refresh_token=f"synthetic-refresh-{i}")
+        row[M].update(account_id=i + 1, email=email, web_user_id=user)
+        attempt = _claim(isolated, row, now)
+        assert record_submit_intent(isolated, attempt, clock=lambda: now + 2)
+        attempts.append(attempt)
+
+    assert not close_unknown_generation(isolated, attempts[0], worker_exited=False, clock=lambda: now + 121)
+    assert len(pending_generations(isolated)) == 128
+    with isolated._transaction(write=True) as db:
+        db.execute("DROP TRIGGER retain_open_attempt")
+        db.execute("ALTER TABLE generation_attempts DROP COLUMN closed_unknown_at")
+        db.execute(OPEN_ATTEMPT_TRIGGER.replace(" AND closed_unknown_at IS NULL", ""))
+
+    permit = tmp_path / "legacy-release" / "state"
+    permit.parent.mkdir(mode=0o700)
+    gate = ReleaseGate(permit, isolated.path, sqlite_identity=isolated.identity)
+    gate.lock_path.touch(mode=0o600)
+    with gate.instance():
+        pass
+    _replace(permit, gate._target, "running")
+    ledger = SqliteLedger.open_guarded(isolated.path.parent, isolated.identity, permit)
+    with recover_sqlite_instance(ledger, clock=lambda: now + 121) as summary:
+        assert summary.closed_unknown == 128
+        assert summary.pending == 0
+        assert pending_generations(ledger) == []
+        for attempt in attempts:
+            status = generation_status(ledger, attempt)
+            assert status.closed_unknown_at == now + 121
+            assert status.outcome is status.confirmed_debit_at is None
+            managed = ledger.get_account(attempt.account_id)[M]
+            assert managed["quota_remaining"] == 3
+            assert managed["usage_balance_uncertain"]
+            assert managed["successful_images_total"] == 70
+            event, = receipt(managed)["recent_usage"]
+            assert event["charge"] == "unknown"
+        with ledger._transaction() as db:
+            assert db.execute("SELECT count(*) FROM held_aliases").fetchone() == (0,)
+        assert close_unknown_generation(ledger, attempts[0], worker_exited=True, clock=lambda: now + 122)
+        assert not record_managed_debit(ledger, attempts[0], clock=lambda: now + 122)
+        assert ledger.get_account(attempts[0].account_id)[M]["usage_revision"] == 91
+        assert not claim_generation(ledger, attempts[0].account_id, now + 300, clock=lambda: now + 122)
+        maintenance = claim_quota_recheck(ledger, clock=lambda: now + 122)
+        assert maintenance is not None
+        managed = ledger.get_account(maintenance.account_id)[M]
+        proof = Proof(managed["web_user_id"], managed["email"], managed["workspace_id"], 2, timestamp(now + 900), 5)
+        assert complete_quota_recheck(ledger, maintenance, proof, worker_exited=True, clock=lambda: now + 123)
+        assert claim_generation(ledger, maintenance.account_id, now + 240, clock=lambda: now + 124)
+    with recover_sqlite_instance(ledger, clock=lambda: now + 125) as summary:
+        assert summary.closed_unknown == 0
+        assert summary.not_sent == 1
+        assert summary.pending == 0
+
+
+def test_unknown_close_rolls_back_when_reservation_release_fails(scenario):
+    ledger, row, now = scenario
+    attempt = _claim(ledger, row, now)
+    assert record_submit_intent(ledger, attempt, clock=lambda: now + 2)
+    account_before = ledger.get_account(attempt.account_id)
+    with ledger._transaction(write=True) as db:
+        db.execute("""
+            CREATE TRIGGER fail_release BEFORE DELETE ON reservations
+            BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END
+        """)
+    with pytest.raises(LedgerUnavailable):
+        close_unknown_generation(ledger, attempt, worker_exited=True, clock=lambda: now + 121)
+    assert pending_generations(ledger) == [attempt]
+    assert generation_status(ledger, attempt).closed_unknown_at is None
+    assert ledger.get_account(attempt.account_id) == account_before

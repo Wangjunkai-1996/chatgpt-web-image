@@ -82,6 +82,9 @@ def _apply_debit(managed, quota, intent, now):
 
 
 def _apply_rejection(managed, retry_after, now):
+    # Quota rejection changes the inventory usage view. Advance it before
+    # hashing the payload so the inventory flush keeps that evidence digest.
+    usage.advance(managed)
     checked = timestamp(now, timespec="microseconds")
     if quota_checked_at(managed):
         managed["quota_observation_at"] = checked

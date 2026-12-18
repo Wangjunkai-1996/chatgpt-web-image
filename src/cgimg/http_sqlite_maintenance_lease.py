@@ -9,7 +9,7 @@ from uuid import uuid4
 from cgimg import http_managed_usage as usage
 from cgimg.http_accounts import account_aliases
 from cgimg.http_managed_schema import M, _binding_aliases, _epoch, nonblank, validate_records
-from cgimg.http_quota_freshness import MAINTENANCE_PRIORITY, active_binding, maintenance_due, quota_block_reason
+from cgimg.http_quota_freshness import active_binding, quota_recheck_priority
 from cgimg.http_sqlite_ledger import LedgerUnavailable, _Occupied, _decode_account, _reserve_aliases
 
 
@@ -57,12 +57,13 @@ def _priority(account, now):
         return None
     if not active_binding(managed):
         return None
-    due = maintenance_due(account, now)
+    priority = quota_recheck_priority(account, now)
+    _, due = priority
     if due > now:
         return None
     if not nonblank(managed.get("email")):
         raise LedgerUnavailable("SQLite quota recheck has no verified email")
-    return (1, due - (MAINTENANCE_PRIORITY if quota_block_reason(account, now) else 0))
+    return priority
 
 
 def _candidate(ledger, clock):

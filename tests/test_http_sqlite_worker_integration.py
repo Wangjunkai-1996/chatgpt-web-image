@@ -291,7 +291,9 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
     assert (recorded.submit_intent_at is not None) == bool(sends)
     assert recorded.outcome == outcome
     assert recorded.delivered is delivery
-    assert pending_generations(ledger) == ([attempt] if outcome is None else [])
+    closed_unknown = outcome is None and sends > 0
+    assert (recorded.closed_unknown_at is not None) == closed_unknown
+    assert pending_generations(ledger) == ([attempt] if outcome is None and not closed_unknown else [])
     stored = ledger.get_account(row[ID_FIELD])
     refreshed = mode.startswith("refresh-") and mode.endswith("-success")
     assert stored["access_token"] == ("synthetic-renewed" if refreshed else original_token)
@@ -303,6 +305,10 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
         assert stored == expected
         return
     account = stored[M]
+    if closed_unknown:
+        assert account["usage_balance_uncertain"]
+        event, = http_managed_usage.receipt(account)["recent_usage"]
+        assert (event["outcome"], event["charge"]) == ("failure", "unknown")
     if outcome in ('used', 'rejected'):
         usage_before = http_managed_usage.receipt(account)
         event, = usage_before['recent_usage']

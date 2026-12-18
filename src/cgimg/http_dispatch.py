@@ -32,6 +32,7 @@ from cgimg.http_release import worker_options
 from cgimg.http_sqlite_candidates import select_generation_candidates
 from cgimg.http_sqlite_generation import claim_generation, finish_generation, generation_status
 from cgimg.http_sqlite_ledger import LedgerBusy, LedgerUnavailable
+from cgimg.http_sqlite_recovery import close_unknown_generation
 from cgimg.http_sqlite_worker import SQLITE_WORKER_ERRORS
 from cgimg.http_worker_cleanup import (
     Child, PendingExit, cancel_managed, drain_pending, legacy_worker, process_lock as _process_lock,
@@ -172,7 +173,7 @@ def _finish_sqlite(ledger, attempt, work, failure, exit_code):
     work.image_exit_code = exit_code
     work.image_lease = "retained"
     status = generation_status(ledger, attempt)
-    if status is None or status.outcome is not None:
+    if status is None or status.outcome is not None or status.closed_unknown_at is not None:
         raise LedgerUnavailable("SQLite attempt disappeared or settled before worker exit")
     if status.refresh_pending:
         if failure is None:
@@ -191,6 +192,8 @@ def _finish_sqlite(ledger, attempt, work, failure, exit_code):
     elif failure is None or (status.confirmed_debit_at is not None and failure in LOCAL_CODES):
         outcome = "used"
     else:
+        if close_unknown_generation(ledger, attempt, worker_exited=True, failure=failure, work=work):
+            work.image_lease = "released"
         return
     delivered = failure is None and not status.submission_blocked
     failure_code = failure if outcome == "used" and not delivered else None
@@ -244,7 +247,8 @@ def _run_managed(work, payload, timeout, channel_args, *, sqlite=None):
         if sqlite is None:
             return http_managed.can_finish(work)
         status = generation_status(ledger, attempt)
-        return status is not None and status.outcome is None and not status.submission_blocked
+        return (status is not None and status.outcome is None and status.closed_unknown_at is None
+                and not status.submission_blocked)
 
     operation = "managed_worker" if work.purpose == "generate" else "maintenance_worker"
     deadline = None

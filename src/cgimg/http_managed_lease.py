@@ -9,7 +9,7 @@ from cgimg import http_accounts as store, http_leases as leases, http_managed_us
 from cgimg.http_account_lock_timing import measure_pool_timing
 from cgimg.http_managed_schema import CREDENTIAL_FIELDS, L, M, _binding_aliases, _epoch, nonblank, safe_int
 from cgimg.http_quota_freshness import (
-    MAINTENANCE_PRIORITY, maintenance_due, quota_block_reason, quota_checked_at, quota_is_unreported, stale_since,
+    maintenance_due, quota_block_reason, quota_checked_at, quota_is_unreported, quota_recheck_priority, stale_since,
 )
 
 
@@ -91,9 +91,7 @@ def claim_maintenance(duration=240):
                 due = _epoch(row[M]["next_check_at"] or row[M].get("validation_requested_at"))
                 candidates.append((0, due, "validate", row))
             elif _claimable(busy, row, "maintain", now):
-                due = maintenance_due(row, now)
-                priority = MAINTENANCE_PRIORITY if quota_block_reason(row, now) else 0
-                candidates.append((1, due - priority, "maintain", row))
+                candidates.append((*quota_recheck_priority(row, now), "maintain", row))
         if candidates:
             _, _, purpose, row = min(candidates, key=lambda candidate: candidate[:2])
             work = _claim(row, purpose, duration, now)

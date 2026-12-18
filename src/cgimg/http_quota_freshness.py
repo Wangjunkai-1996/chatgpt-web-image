@@ -4,7 +4,6 @@ from cgimg.http_image_cooldown import BLOCK_REASON, active_until
 from cgimg.http_managed_schema import L, M, _epoch, timestamp
 
 LAST_IMAGE_MAX_AGE = 3600
-MAINTENANCE_PRIORITY = 300
 
 
 def quota_checked_at(m):
@@ -108,6 +107,8 @@ def quota_block_reason(row, now):
 def maintenance_due(row, now):
     m = row[M]
     scheduled = _epoch(m["next_check_at"])
+    if rate_limit_check_at(m, now) is not None:
+        return scheduled
     if m["state"] == "ready":
         if needs_quota_recheck(row, now):
             lease = row.get(L)
@@ -116,3 +117,9 @@ def maintenance_due(row, now):
         if stale is not None:
             return min(stale, scheduled)
     return scheduled
+
+
+def quota_recheck_priority(row, now):
+    """Put due blocked bindings ahead of routine quota checks."""
+    can_dispatch = row[M]["state"] == "ready" and quota_block_reason(row, now) is None
+    return (2 if can_dispatch else 1, maintenance_due(row, now))

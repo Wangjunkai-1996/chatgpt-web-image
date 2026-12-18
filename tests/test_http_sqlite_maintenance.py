@@ -1,8 +1,11 @@
 """Verify SQLite quota rechecks with local synthetic account proofs."""
+from copy import deepcopy
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
+from cgimg import http_accounts, http_maintenance, http_managed_lease, http_sqlite_maintenance_process
 from cgimg.http_account_proof import Proof
 from cgimg.http_accounts import ID_FIELD
 from cgimg.http_managed_schema import M, timestamp
@@ -58,7 +61,8 @@ def test_mismatched_proof_marks_review_without_changing_quota(scenario, field):
     managed = ledger.get_account(lease.account_id)[M]
     assert managed["state"] == "review_required"
     assert managed["quota_remaining"] == row[M]["quota_remaining"]
-    assert managed["usage_revision"] == row[M]["usage_revision"]
+    # Review removes the quota proof from the dispatchable usage view.
+    assert managed["usage_revision"] == row[M]["usage_revision"] + 1
     assert managed["observation"]["code"] == "identity_mismatch"
 
 
@@ -109,3 +113,69 @@ def test_changed_account_cannot_supply_credentials_or_apply_proof(scenario):
         complete_quota_recheck(ledger, lease, _proof(now), worker_exited=True, clock=lambda: now + 62)
     assert not ledger.release_reservation(lease.account_id, lease.lease_id)
     assert ledger.get_account(lease.account_id)["access_token"] == "fixture-new-token"
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "json"])
+def test_due_blocked_accounts_precede_overdue_routine_checks(scenario, monkeypatch, backend):
+    ledger, template, now = scenario
+    rows = []
+    for index, (label, offset, waiting) in enumerate([
+        ("routine", -900, False),
+        ("blocked-new", -10, True),
+        ("blocked-old", -20, True),
+        ("retry-later", 300, True),
+    ], 1):
+        row = deepcopy(template)
+        email = f"{label}@example.test"
+        row.update({ID_FIELD: label, "user_id": label, "email": email,
+                    "access_token": f"access-{label}", "refresh_token": f"refresh-{label}"})
+        row[M].update(account_id=index, web_user_id=label, email=email,
+                      next_check_at=timestamp(now + offset), quota_reset_at=timestamp(now + 3600))
+        if waiting:
+            row[M].update(state="quota_wait", quota_remaining=0)
+        rows.append(row)
+
+    if backend == "sqlite":
+        for row in rows:
+            ledger.insert_account(row)
+
+        def claim():
+            return claim_quota_recheck(ledger, clock=lambda: now)
+    else:
+        with http_accounts._locked():
+            http_accounts._save_all(rows)
+        monkeypatch.setattr(http_managed_lease, "time", SimpleNamespace(time=lambda: now))
+        claim = http_managed_lease.claim_maintenance
+
+    assert [claim().account_id for _ in range(3)] == ["blocked-old", "blocked-new", "routine"]
+    assert claim() is None
+
+
+def test_quota_worker_shortens_success_wait_and_keeps_error_backoff(monkeypatch):
+    worker = http_maintenance.Maintenance(sqlite_writer=object())
+    monkeypatch.setattr(http_maintenance, "time", SimpleNamespace(monotonic=lambda: 100))
+    for result, next_start in [(True, 115), (False, 105)]:
+        monkeypatch.setattr(http_sqlite_maintenance_process, "run_quota_recheck",
+                            lambda ledger, *, stop_event: result)
+        assert worker._maintain_sqlite() == next_start
+
+    def unavailable(*args, **kwargs):
+        raise LedgerUnavailable("synthetic")
+
+    monkeypatch.setattr(http_sqlite_maintenance_process, "run_quota_recheck", unavailable)
+    assert worker._maintain_sqlite() == 160
+
+
+def test_stale_ready_account_waits_until_rate_limit_backoff_ends(scenario):
+    ledger, row, now = scenario
+    managed = row[M]
+    managed["next_check_at"] = timestamp(now + 300)
+    managed["observation"] = {
+        "id": managed["operation_id"], "kind": "rate_limit", "stage": "generate",
+        "source_endpoint": "web_generation", "observed_web_user_id": managed["web_user_id"],
+        "http_status": 429, "code": "upstream_429", "managed_revision": managed["active_revision"],
+        "credential_revision": managed["credential_revision"], "checked_at": managed["checked_at"],
+    }
+    ledger.insert_account(row)
+    assert claim_quota_recheck(ledger, clock=lambda: now + 61) is None
+    assert claim_quota_recheck(ledger, clock=lambda: now + 300).account_id == row[ID_FIELD]

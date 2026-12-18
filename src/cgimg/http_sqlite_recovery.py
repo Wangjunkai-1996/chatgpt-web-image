@@ -3,9 +3,14 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import time
 
+from cgimg import http_managed_usage as usage
 from cgimg.http_event_log import retain_image_event
+from cgimg.http_managed_schema import M, timestamp
+from cgimg.http_sqlite_admin import apply_deferred_revoke
 from cgimg.http_sqlite_generation import finish_generation, generation_status, pending_generations
 from cgimg.http_sqlite_ledger import LedgerUnavailable
+from cgimg.http_sqlite_schema import OPEN_ATTEMPT_TRIGGER, UNKNOWN_CLOSE_COLUMN
+from cgimg.http_sqlite_usage import _bound_account, _write_account
 
 
 @dataclass(frozen=True)
@@ -15,6 +20,53 @@ class RecoverySummary:
     used: int
     pending: int
     maintenance_released: int = 0
+    closed_unknown: int = 0
+
+
+def close_unknown_generation(ledger, attempt, *, worker_exited, failure="worker_interrupted",
+                             work=None, clock=time.time):
+    """Close execution and require fresh quota proof without inventing a debit."""
+    if worker_exited is not True:
+        return False
+    with ledger._transaction(write=True) as db:
+        row = db.execute("""
+            SELECT g.submit_intent_at, g.account_digest, g.deferred_command, g.deferred_command_digest,
+                   g.closed_unknown_at
+            FROM generation_attempts g
+            WHERE (g.id, g.account_id, g.lease_id) = (?, ?, ?) AND g.managed = 1 AND g.outcome IS NULL
+              AND g.submit_intent_at IS NOT NULL
+              AND (g.refresh_intent_at IS NULL OR g.refresh_completed_at IS NOT NULL)
+              AND NOT EXISTS (SELECT 1 FROM managed_generation_evidence e WHERE e.attempt_id = g.id)
+        """, attempt._key()).fetchone()
+        if row is None:
+            return False
+        intent, digest, command, fingerprint, closed = row
+        if closed is not None:
+            return True
+        now = clock()
+        if now < intent:
+            return False
+        account = _bound_account(db, attempt, digest)
+        managed = account[M]
+        usage.settle(managed, {"usage_pending": True, "possibly_submitted": True},
+                     failure, ended_at=now, work=work, report_failure=False)
+        if managed["state"] == "draining":
+            managed.update(state="pending_validation", next_check_at=timestamp(now))
+        elif managed["state"] == "quota_wait":
+            managed["next_check_at"] = timestamp(now)
+        _write_account(db, attempt, account)
+        db.execute("""
+            UPDATE generation_attempts SET closed_unknown_at = ?, deferred_command = NULL, deferred_command_digest = NULL
+            WHERE (id, account_id, lease_id) = (?, ?, ?)
+        """, (now, *attempt._key()))
+        if command is not None:
+            apply_deferred_revoke(db, attempt.account_id, command, fingerprint, now)
+        deleted = db.execute("""
+            DELETE FROM reservations WHERE (attempt_id, account_id, lease_id) = (?, ?, ?)
+        """, attempt._key()).rowcount
+        if deleted != 1:
+            raise LedgerUnavailable("Generation reservation is missing")
+    return True
 
 
 @contextmanager
@@ -27,12 +79,18 @@ def recover_sqlite_instance(ledger, *, clock=time.time):
     # An orphaned worker retains the same open file description until exit.
     # The operator must preserve the instance lock inode across replacements.
     with gate.instance(require_existing=True), ledger.keep_wal_open():
-        with gate.write():
-            pass
-        counts = {"not_sent": 0, "rejected": 0, "used": 0, "pending": 0}
+        # Additive for existing v12 ledgers. Older readers still see unknown
+        # accounting and only discover in-flight work through reservations.
+        with ledger._transaction(write=True) as db:
+            if not db.execute("SELECT 1 FROM pragma_table_info('generation_attempts') "
+                              "WHERE name = 'closed_unknown_at'").fetchone():
+                db.execute(f"ALTER TABLE generation_attempts ADD COLUMN {UNKNOWN_CLOSE_COLUMN}")
+                db.execute("DROP TRIGGER retain_open_attempt")
+                db.execute(OPEN_ATTEMPT_TRIGGER)
+        counts = {"not_sent": 0, "rejected": 0, "used": 0, "pending": 0, "closed_unknown": 0}
         for attempt in pending_generations(ledger):
             status = generation_status(ledger, attempt)
-            if status is None or status.finished_at is not None:
+            if status is None or status.finished_at is not None or status.closed_unknown_at is not None:
                 raise LedgerUnavailable("Pending SQLite generation is inconsistent")
             outcome = None
             failure_code = None
@@ -49,6 +107,9 @@ def recover_sqlite_instance(ledger, *, clock=time.time):
             if outcome and finish_generation(ledger, attempt, outcome, worker_exited=True,
                                              failure_code=failure_code, clock=clock):
                 counts[outcome] += 1
+            elif (outcome is None and not status.evidence_conflicted and not status.refresh_pending
+                  and close_unknown_generation(ledger, attempt, worker_exited=True, clock=clock)):
+                counts["closed_unknown"] += 1
             else:
                 counts["pending"] += 1
                 if status.evidence_conflicted:

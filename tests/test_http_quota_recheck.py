@@ -552,4 +552,4 @@ def test_staggered_overdue_rechecks_keep_the_single_worker_start_budget(clock, m
     monkeypatch.setattr(http_maintenance.http_dispatch, "run_managed", run)
     maintenance._run()
     assert [account for _, account in starts] == [f"due-{i}" for i in reversed(range(150))]
-    assert all(next_at - at == 60 for (at, _), (next_at, _) in zip(starts, starts[1:]))
+    assert all(next_at - at == 15 for (at, _), (next_at, _) in zip(starts, starts[1:]))

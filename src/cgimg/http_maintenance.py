@@ -10,6 +10,9 @@ from cgimg import http_dispatch, http_managed
 from cgimg.http_release import maintenance_claim
 
 
+SUCCESS_DELAY = 15
+
+
 class Maintenance:
     def __init__(self, release_gate=None, *, sqlite_writer=None):
         self.release_gate = release_gate
@@ -46,7 +49,7 @@ class Maintenance:
         except Exception:
             logging.getLogger(__name__).warning("sqlite_quota_maintenance_retry")
             return time.monotonic() + 60
-        return time.monotonic() + (60 if applied else 5)
+        return time.monotonic() + (SUCCESS_DELAY if applied else 5)
 
     def _maintain(self):
         try:
@@ -66,6 +69,7 @@ class Maintenance:
                     raise
             else:
                 http_dispatch.run_managed(work, timeout=210)
+                next_start = time.monotonic() + SUCCESS_DELAY
         except http_dispatch.PendingExit as pending:
             while not pending.done.done() and not self.stop_event.wait(1):
                 pass

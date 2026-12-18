@@ -7,6 +7,16 @@ DISPATCH_CANDIDATE = """(source_instance IS NULL OR (
     json_extract(payload, '$._cgimg_managed.state') = 'ready'
     AND json_extract(payload, '$._cgimg_managed.desired_state') = 'active'
 ))"""
+UNKNOWN_CLOSE_COLUMN = """closed_unknown_at REAL CHECK (closed_unknown_at IS NULL OR (
+    managed = 1 AND submit_intent_at IS NOT NULL AND closed_unknown_at >= submit_intent_at
+    AND outcome IS NULL AND deferred_command IS NULL
+))"""
+OPEN_ATTEMPT_TRIGGER = """CREATE TRIGGER retain_open_attempt BEFORE DELETE ON reservations
+WHEN EXISTS (SELECT 1 FROM generation_attempts WHERE id = OLD.attempt_id
+             AND outcome IS NULL AND closed_unknown_at IS NULL)
+BEGIN
+    SELECT RAISE(ABORT, 'generation attempt has no verified outcome or exit record');
+END"""
 SCHEMA = f"""
 CREATE TABLE ledger (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -50,6 +60,7 @@ CREATE TABLE generation_attempts (
     delivered INTEGER CHECK (delivered IN (0, 1) AND (delivered = 0 OR outcome = 'used')),
     failure_code TEXT CHECK (failure_code IS NULL OR (outcome IS 'used' AND delivered IS 0)),
     finished_at REAL CHECK (finished_at >= COALESCE(submit_intent_at, refresh_completed_at, claimed_at)),
+    {UNKNOWN_CLOSE_COLUMN},
     CHECK ((outcome IS NULL AND delivered IS NULL AND finished_at IS NULL)
         OR (outcome IS NOT NULL AND delivered IS NOT NULL AND finished_at IS NOT NULL)),
     CHECK ((outcome IS NULL OR outcome = 'not_sent') OR submit_intent_at IS NOT NULL),
@@ -99,11 +110,7 @@ WHEN OLD.historical_seq IS NOT NULL
 BEGIN
     SELECT RAISE(ABORT, 'historical usage hold requires reconciliation');
 END;
-CREATE TRIGGER retain_open_attempt BEFORE DELETE ON reservations
-WHEN EXISTS (SELECT 1 FROM generation_attempts WHERE id = OLD.attempt_id AND outcome IS NULL)
-BEGIN
-    SELECT RAISE(ABORT, 'generation attempt has no verified outcome');
-END;
+{OPEN_ATTEMPT_TRIGGER};
 """
 
 SCHEMA += INVENTORY_SCHEMA

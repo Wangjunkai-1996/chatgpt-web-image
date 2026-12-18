@@ -137,7 +137,7 @@ def test_real_proof_reader_through_offline_subprocess(runtime, tmp_path, caplog,
     updated = ledger.get_account(row[ID_FIELD])[M]
     assert updated["state"] == state
     assert (updated["quota_remaining"], updated["usage_revision"]) == (
-        (1, 91) if mode == "success" else (3, 90))
+        (1, 91) if mode == "success" else (3, 91 if state == "review_required" else 90))
     assert (updated["observation"] and updated["observation"]["code"]) == observation
     assert "synthetic-access" not in caplog.text
     assert "wrong-user" not in caplog.text
