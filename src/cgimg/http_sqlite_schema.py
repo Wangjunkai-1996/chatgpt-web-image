@@ -3,6 +3,19 @@
 from cgimg.http_inventory_sqlite import SCHEMA as INVENTORY_SCHEMA
 
 SCHEMA_VERSION = 12
+HISTORICAL_HOLD_UPDATE_GUARD = """
+CREATE TRIGGER IF NOT EXISTS retain_unreconciled_historical_hold
+BEFORE UPDATE OF historical_seq ON reservations
+WHEN OLD.historical_seq IS NOT NULL AND NEW.historical_seq IS NOT OLD.historical_seq
+ AND (NEW.historical_seq IS NOT NULL OR NOT EXISTS (
+    SELECT 1 FROM accounts WHERE id = OLD.account_id
+      AND json_extract(payload, '$._cgimg_historical_quota_reconciliation.seq') = OLD.historical_seq
+      AND json_extract(payload, '$._cgimg_historical_quota_reconciliation.lease_id') = OLD.lease_id
+ ))
+BEGIN
+    SELECT RAISE(ABORT, 'historical usage hold requires a reconciliation receipt');
+END;
+"""
 DISPATCH_CANDIDATE = """(source_instance IS NULL OR (
     json_extract(payload, '$._cgimg_managed.state') = 'ready'
     AND json_extract(payload, '$._cgimg_managed.desired_state') = 'active'
@@ -111,6 +124,7 @@ BEGIN
     SELECT RAISE(ABORT, 'historical usage hold requires reconciliation');
 END;
 {OPEN_ATTEMPT_TRIGGER};
+{HISTORICAL_HOLD_UPDATE_GUARD}
 """
 
 SCHEMA += INVENTORY_SCHEMA
