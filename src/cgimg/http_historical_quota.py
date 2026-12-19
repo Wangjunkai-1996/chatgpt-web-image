@@ -4,10 +4,14 @@ import json
 import time
 
 from cgimg.http_account_proof import Proof
-from cgimg.http_managed_outcome import UpstreamIssue, _quota, _same_binding
+from types import SimpleNamespace
+
+from cgimg.http_accounts import account_aliases
+from cgimg.http_managed_outcome import UpstreamIssue, _apply_validation, _quota, _same_binding, _validation_identity
 from cgimg.http_managed_schema import M, _binding_aliases, _epoch, nonblank, safe_int, timestamp
+from cgimg.http_quota_freshness import rate_limit_check_at
 from cgimg.http_sqlite_ledger import LedgerIdentity, LedgerUnavailable, SqliteLedger, _decode_account
-from cgimg.http_sqlite_maintenance_lease import _write_account
+from cgimg.http_sqlite_maintenance_lease import _other_owner, _write_account
 from cgimg.http_sqlite_maintenance_proof import inspect_quota
 from cgimg.http_sqlite_schema import HISTORICAL_HOLD_UPDATE_GUARD
 
@@ -22,8 +26,13 @@ def _read(db, source, account_id):
     """, (source, account_id)).fetchone()
 
 
-def reconcile_historical_quota(ledger, source, account_id, expected_seq, *, inspect=inspect_quota, clock=time.time):
-    """Keep the migration hold until a newer numeric quota cycle is committed."""
+def reconcile_historical_quota(ledger, source, account_id, expected_seq, *, inspect=inspect_quota, clock=time.time,
+                               credentials=None, allow_unreported=False):
+    """Reconcile expired history, retaining its original unknown charge.
+
+    The operator may accept a freshly verified unreported balance after the
+    historical cycle expired. No numeric balance or new reset is inferred.
+    """
     if not nonblank(source) or not safe_int(account_id, 1) or not safe_int(expected_seq, 1):
         raise ValueError("Invalid historical quota binding or sequence")
     with ledger._transaction() as db:
@@ -56,6 +65,14 @@ def reconcile_historical_quota(ledger, source, account_id, expected_seq, *, insp
             return "new_cycle_unconfirmed"
         expected = {"user_id": managed["web_user_id"], "email": managed["email"], "workspace_id": managed["workspace_id"]}
         access_token = account.get("access_token")
+        if rate_limit_check_at(managed, clock()) is not None:
+            return "upstream_rate_limited"
+        if credentials is not None:
+            if (not isinstance(credentials, dict) or credentials.keys() != {"access_token", "refresh_token", "expected_email"}
+                    or not all(nonblank(value) for value in credentials.values())
+                    or credentials["expected_email"].casefold() != managed["email"].casefold()):
+                raise ValueError("Invalid historical recovery credentials")
+            access_token = credentials["access_token"]
         if not nonblank(access_token) or not all(nonblank(value) for value in expected.values()):
             return "hold_identity_missing"
     deadline = time.monotonic() + 20
@@ -70,11 +87,12 @@ def reconcile_historical_quota(ledger, source, account_id, expected_seq, *, insp
     if (not isinstance(proof, Proof) or not all(nonblank(v) for v in (proof.user_id, proof.email, proof.workspace_id))
             or not _same_binding(managed, proof)):
         return "proof_identity_mismatch"
-    if not safe_int(proof.remaining) or proof.total is not None and not safe_int(proof.total, proof.remaining):
+    unreported = allow_unreported is True and proof.remaining is None and proof.reset is None and proof.total is None
+    if not unreported and (not safe_int(proof.remaining) or proof.total is not None and not safe_int(proof.total, proof.remaining)):
         return "numeric_quota_unconfirmed"
     with ledger._transaction(write=True) as db:
         now = clock()
-        if _epoch(proof.reset) <= max(now, previous_reset):
+        if not unreported and _epoch(proof.reset) <= max(now, previous_reset):
             return "new_cycle_unconfirmed"
         current = _read(db, source, account_id)
         if current != original:
@@ -88,12 +106,27 @@ def reconcile_historical_quota(ledger, source, account_id, expected_seq, *, insp
                               AND closed_unknown_at IS NULL LIMIT 1""", (local_id,)).fetchone()):
             return "hold_changed"
         original_event = dict(event)
-        account[RECEIPT] = {"seq": seq, "lease_id": lease, "result": "superseded_unconfirmed",
+        previous_reset_at = managed["quota_reset_at"]
+        if credentials is not None:
+            managed["pending"] = dict(credentials)
+            identity = _validation_identity(managed, proof)
+            candidate_aliases = account_aliases(identity)
+            if (_other_owner(db, "aliases", candidate_aliases, local_id)
+                    or _other_owner(db, "held_aliases", candidate_aliases, local_id)):
+                return "hold_identity_changed"
+            _apply_validation(account, managed, SimpleNamespace(accepted_revision=managed["active_revision"]),
+                              proof, identity, duplicate=False, now=now)
+            updated_aliases = _binding_aliases(account)
+            db.executemany("DELETE FROM aliases WHERE account_id=? AND alias=?", ((local_id, alias) for alias in aliases - updated_aliases))
+            db.executemany("INSERT INTO aliases(account_id,alias) VALUES(?,?)", ((local_id, alias) for alias in updated_aliases - aliases))
+        else:
+            _quota(managed, proof.remaining, proof.reset, proof.total, now=now)
+        account[RECEIPT] = {"seq": seq, "lease_id": lease,
+                            "result": "expired_cycle_unreported" if unreported else "superseded_unconfirmed",
                             "historical_usage": original_event, "reconciled_at": timestamp(now),
-                            "previous_reset_at": managed["quota_reset_at"], "quota_remaining": proof.remaining,
+                            "previous_reset_at": previous_reset_at, "quota_remaining": proof.remaining,
                             "quota_reset_at": proof.reset, "managed_revision": managed["accepted_revision"],
                             "credential_revision": managed["credential_revision"]}
-        _quota(managed, proof.remaining, proof.reset, proof.total, now=now)
         if desired == "paused":
             managed.update(state="paused", next_check_at=None)
         _write_account(db, local_id, account)
