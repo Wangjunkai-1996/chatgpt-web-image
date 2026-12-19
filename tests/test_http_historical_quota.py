@@ -97,3 +97,60 @@ def test_reconcile_ten_imported_holds(scenario):
         assert db.execute("SELECT COUNT(*) FROM reservations").fetchone() == (0,)
         assert db.execute("SELECT COUNT(*) FROM held_aliases").fetchone() == (0,)
     assert _selected(ledger, now) == {f"fixture-{n}" for n in range(7)}
+
+
+@pytest.mark.parametrize("paused", [False, True])
+@pytest.mark.parametrize("unreported", [False, True])
+def test_fresh_credential_reconciles_expired_hold_atomically(scenario, paused, unreported):
+    ledger, row, now = scenario
+    identifier = row[ID_FIELD]
+    event = {"seq": 91, "at": timestamp(now - 300), "outcome": "failure", "charge": "unknown",
+             "stage": "poll", "code": "upstream_timeout"}
+    row[M].update(state="paused" if paused else "quota_wait", desired_state="paused" if paused else "active",
+                  quota_reset_at=timestamp(now - 180), usage_balance_uncertain=True,
+                  recent_usage=[event], usage_revision=91, next_check_at=None if paused else timestamp(now))
+    ledger.insert_account(row)
+    with ledger._transaction(write=True) as db:
+        _reserve_aliases(db, identifier, "historical-lease", historical_seq=91)
+    credentials = {"access_token": "replacement-access", "refresh_token": "replacement-refresh",
+                   "expected_email": row[M]["email"]}
+    proof = Proof(row[M]["web_user_id"], row[M]["email"], "personal",
+                  None if unreported else 2, None if unreported else timestamp(now + 3600),
+                  None if unreported else 5)
+
+    def inspect(token, expected, deadline):
+        assert token == credentials["access_token"]
+        assert expected["user_id"] == proof.user_id and deadline > time.monotonic()
+        return proof
+
+    def reconcile(**kwargs):
+        return reconcile_historical_quota(ledger, "source", 7, 91, inspect=inspect, clock=lambda: now,
+                                          credentials=credentials, **kwargs)
+
+    if unreported:
+        assert reconcile() == "numeric_quota_unconfirmed"
+        assert ledger.get_account(identifier) == row
+    with ledger._transaction(write=True) as db:
+        db.execute("""CREATE TRIGGER reject_historical_release BEFORE DELETE ON reservations
+                      BEGIN SELECT RAISE(ABORT, 'synthetic rollback'); END""")
+    with pytest.raises(LedgerUnavailable):
+        reconcile(allow_unreported=True)
+    assert ledger.get_account(identifier) == row
+    with ledger._transaction(write=True) as db:
+        db.execute("DROP TRIGGER reject_historical_release")
+    assert reconcile(allow_unreported=True) == "reconciled"
+    updated = ledger.get_account(identifier)
+    managed = updated[M]
+    assert updated["access_token"] == credentials["access_token"]
+    assert updated["refresh_token"] == credentials["refresh_token"]
+    assert managed["credential_revision"] == row[M]["credential_revision"] + 1
+    assert managed["state"] == ("paused" if paused else "ready")
+    assert managed["quota_remaining"] == proof.remaining
+    assert managed["quota_reset_at"] == proof.reset
+    assert managed.get("quota_mode") == ("unreported" if unreported else None)
+    assert not managed.get("usage_balance_uncertain") and not managed.get("pending")
+    assert updated[RECEIPT]["historical_usage"] == event
+    assert managed["recent_usage"] == [event] and managed["successful_images_total"] == 70
+    assert _selected(ledger, now) == (set() if paused else {identifier})
+    assert reconcile_historical_quota(ledger, "source", 7, 91,
+                                      inspect=lambda *_: pytest.fail("replayed probe")) == "already_reconciled"
