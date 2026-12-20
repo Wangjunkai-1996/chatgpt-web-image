@@ -135,7 +135,7 @@ def test_obsolete_pending_proof_cannot_publish_new_credentials(scenario):
 @pytest.mark.parametrize(("mode", "requests", "state", "observation"), [
     ("success", ["me", "plan", "quota"], "ready", None),
     ("workspace_mismatch", ["me", "plan"], "review_required", "identity_mismatch"),
-    ("paid_plan", ["me", "plan"], "review_required", "paid_plan"),
+    ("paid_plan", ["me", "plan", "quota"], "ready", None),
     ("auth_invalid", ["me"], "review_required", "upstream_401"),
 ])
 def test_validates_pending_credentials_through_offline_subprocess(
@@ -145,13 +145,14 @@ def test_validates_pending_credentials_through_offline_subprocess(
     command = [*_python(_FAKE_UPSTREAM), str(calls), "pending_" + mode]
     with gate.instance():
         credentials = _pending(ledger, time.time(), replace_existing=True)
-        assert runner.run_quota_recheck(ledger, command, timeout=5) is (mode == "success")
+        assert runner.run_quota_recheck(ledger, command, timeout=5) is (state == "ready")
     assert calls.read_text().splitlines() == requests
     updated = ledger.get_account(row[ID_FIELD])
     managed = updated[M]
     assert managed["state"] == state and "pending" not in managed
     assert (managed["active_revision"], managed["credential_revision"], managed["quota_remaining"]) == (
-        (2, 2, 1) if mode == "success" else (1, 1, 3))
-    assert updated["access_token"] == (credentials["access_token"] if mode == "success" else row["access_token"])
+        (2, 2, 1) if state == "ready" else (1, 1, 3))
+    assert updated["access_token"] == (credentials["access_token"] if state == "ready" else row["access_token"])
+    assert managed["plan_type"] == ("plus" if mode == "paid_plan" else "free")
     assert (managed["observation"] and managed["observation"]["code"]) == observation
     assert credentials["access_token"] not in caplog.text

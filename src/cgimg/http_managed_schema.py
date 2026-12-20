@@ -133,10 +133,14 @@ def validate_records(accounts):
         for field in ("web_user_id", "workspace_id", "plan_type"):
             if m[field] is not None and not nonblank(m[field]):
                 raise ValueError
+        if "personal_workspace" in m and type(m["personal_workspace"]) is not bool:
+            raise ValueError
         if m["quota_remaining"] is not None and not safe_int(m["quota_remaining"]):
             raise ValueError
         if "quota_mode" in m and (m["quota_mode"] != "unreported" or m["quota_remaining"] is not None
                                   or m["plan_type"] != "free"):
+            raise ValueError
+        if "image_quota_unreported" in m and type(m["image_quota_unreported"]) is not bool:
             raise ValueError
         if m["observation"] is not None:
             o = m["observation"]
@@ -177,7 +181,9 @@ def receipt(item):
     from cgimg import http_managed_usage as usage
     result = {key: item[key] for key in RECEIPT_FIELDS}
     result.update(usage.receipt(item))
-    if item.get("quota_mode") == "unreported":
+    if item.get("quota_mode") == "unreported" or (
+            item.get("image_quota_unreported") is True and item["quota_remaining"] is None
+            and item["state"] in {"ready", "quota_wait"}):
         result["quota_mode"] = "unreported"
     if item.get("usage_balance_uncertain"):
         result["quota_uncertain"] = True
@@ -199,6 +205,7 @@ def _clear_quota(m):
     from cgimg import http_managed_usage as usage
     usage.observe_quota(m, None, None, None)
     m.pop("quota_mode", None)
+    m.pop("image_quota_unreported", None)
     m["next_check_at"] = None
 
 

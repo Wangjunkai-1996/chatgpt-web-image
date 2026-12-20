@@ -339,14 +339,58 @@ def test_free_default_account_allows_omitted_structure():
         "user", "person@example.test", "workspace", 3, None,
     )
 
-    for conflict in ({"account_structure": "workspace"}, {"account_id": ""}, {"plan_type": "team"}):
-        with pytest.raises(managed.UpstreamIssue) as issue:
-            upstream.parse_proof(me, free | conflict, quota)
-        assert issue.value.code == "plan_conflict"
+    with pytest.raises(managed.UpstreamIssue) as issue:
+        upstream.parse_proof(me, free | {"account_id": ""}, quota)
+    assert issue.value.code == "plan_conflict"
 
     with pytest.raises(managed.UpstreamIssue) as issue:
         upstream.parse_proof(me, free | {"is_deactivated": True}, quota)
     assert issue.value.code == "deactivated_workspace"
+
+
+@pytest.mark.parametrize("plan,structure", [("plus", None), ("pro", "personal"), ("team", "workspace"), (None, "workspace")])
+@pytest.mark.parametrize("remaining", [0, 3, None])
+def test_validation_uses_image_capability_and_preserves_plan_metadata(plan, structure, remaining):
+    me = {"id": "web-user", "email": "sample@example.test"}
+    account = {"account_id": "workspace", "plan_type": plan, "account_structure": structure}
+    with pytest.raises(managed.UpstreamIssue) as issue:
+        upstream.parse_proof(me, account, {"limits_progress": []})
+    assert issue.value.code == "quota_unknown"
+    quota = {"limits_progress": [{"feature_name": "image_gen", "remaining": remaining}]}
+    proof = upstream.parse_proof(me, account, quota)
+    assert proof.plan_type == plan and proof.remaining == remaining
+    receive(command())
+    work = managed.claim_maintenance()
+    managed.complete_validation(work, proof)
+    row = receipt()
+    assert row["plan_type"] == proof.plan_type and row["quota_remaining"] == remaining
+    if remaining == 0:
+        assert row["state"] == "quota_wait"
+        with pytest.raises(LeaseBusy):
+            managed.claim_generation(work.account_id, 90)
+    else:
+        assert row["state"] == "ready"
+        if remaining is None:
+            assert row["quota_mode"] == "unreported"
+            persisted = store._read_all()[0][managed.M]
+            assert persisted.get("image_quota_unreported") is True
+            assert "quota_mode" not in persisted
+        assert managed.claim_generation(work.account_id, 90)
+
+
+def test_workspace_terminal_observation_does_not_retire_entire_account():
+    me = {"id": "web-user", "email": "sample@example.test"}
+    account = {"account_id": "workspace", "plan_type": "free", "account_structure": "workspace"}
+    quota = {"limits_progress": [{"feature_name": "image_gen", "remaining": 3}]}
+    receive(command())
+    work = managed.claim_maintenance()
+    managed.complete_validation(work, upstream.parse_proof(me, account, quota))
+    active = managed.claim_generation(work.account_id, 90)
+    issue = upstream.classify(401, {"error": {"code": "account_deleted"}}, "identity", "web_me")
+    managed.record_issue(active, issue)
+    row = receipt()
+    assert row["state"] == "review_required" and row["terminal_blocked"] is False
+    assert row["observation"]["kind"] == "workspace_issue"
 
 
 @pytest.mark.parametrize(("verb", "path", "endpoint"), [

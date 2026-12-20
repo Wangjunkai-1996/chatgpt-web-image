@@ -28,6 +28,7 @@ _PROOF_ISSUES = {
     "plan_conflict": ("plan_unconfirmed", "plan", "web_accounts"),
     "paid_plan": ("plan_paid", "plan", "web_accounts"),
     "deactivated_workspace": ("workspace_issue", "plan", "web_accounts"),
+    "quota_unknown": ("transient", "quota", "web_conversation_init"),
 }
 _PROOF_ENDPOINTS = {endpoint: stage for stage, endpoint in _QUOTA_READS.values()}
 

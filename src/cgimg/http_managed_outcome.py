@@ -14,13 +14,19 @@ from cgimg.http_managed_schema import (L, OBSERVATION_CODES, TERMINAL_ENDPOINTS,
 from cgimg.http_quota_freshness import expired_cycle_at, quota_checked_at
 
 
-def _quota(m, remaining, reset, total, *, now=None):
+def _quota(m, proof, *, now=None):
+    remaining, reset, total = proof.remaining, proof.reset, proof.total
+    m.update(plan_type=proof.plan_type, personal_workspace=proof.personal_workspace)
     usage.observe_quota(m, remaining, reset, total, now=now)
     m["state"] = "quota_wait" if remaining == 0 else "ready"
+    m.pop("quota_mode", None)
+    m.pop("image_quota_unreported", None)
     if remaining is None:
-        m["quota_mode"] = "unreported"
-    else:
-        m.pop("quota_mode", None)
+        if proof.plan_type == "free" and proof.personal_workspace:
+            m["quota_mode"] = "unreported"
+        else:
+            # Older releases can read this row and will withhold unknown quota.
+            m["image_quota_unreported"] = True
     now = time.time() if now is None else now
     checked = timestamp(now, timespec="microseconds")
     m.update(checked_at=checked, quota_checked_at=checked, quota_observation_at=checked,
@@ -92,8 +98,8 @@ def _apply_validation(row, m, work, proof, identity, *, duplicate, now=None):
     row.update(identity)
     m.update(active_revision=work.accepted_revision, credential_revision=next_revision,
              email=proof.email, web_user_id=proof.user_id, workspace_id=proof.workspace_id,
-             plan_type="free", observation=None)
-    _quota(m, proof.remaining, proof.reset, proof.total, now=now)
+             observation=None)
+    _quota(m, proof, now=now)
     m.pop("pending")
 
 
@@ -119,7 +125,7 @@ def _apply_maintenance_proof(m, work, proof, *, now=None):
     else:
         if m["observation"] and m["observation"]["kind"] in {"rate_limit", "transient", "integration_error"}:
             m["observation"] = None
-        _quota(m, proof.remaining, proof.reset, proof.total, now=now)
+        _quota(m, proof, now=now)
 
 
 def complete_maintenance(work, proof):
@@ -139,7 +145,7 @@ def complete_generation_preflight(work, proof):
             raise UpstreamIssue("identity_conflict", "identity", "local_validation", "identity_mismatch",
                                 observed_user=proof.user_id)
         m["observation"] = None
-        _quota(m, proof.remaining, proof.reset, proof.total)
+        _quota(m, proof)
         usage.set_quota_slot(m, lease, time.time())
         store._save_all(rows)
 
@@ -182,6 +188,8 @@ def record_issue(work, issue, *, generation_evidence=True, rejected_submit=False
         return
     with store._locked(operation="record_managed_issue"):
         rows, row, m, lease = _locked_work(work)
+        if issue.kind == "official_terminal" and not m.get("personal_workspace", True):
+            issue.kind, issue.personal = "workspace_issue", False
         quota_preflight = hasattr(work, "quota_preflight_issue")
         if quota_preflight:
             _require_quota_preflight(work, m, lease)
@@ -207,7 +215,8 @@ def record_issue(work, issue, *, generation_evidence=True, rejected_submit=False
             if m["state"] == "review_required":
                 row.pop(L)
         elif (issue.kind == "official_terminal" and issue.personal and issue.endpoint in TERMINAL_ENDPOINTS
-                and m["web_user_id"] and m["workspace_id"] and m["plan_type"] == "free"):
+                and m["web_user_id"] and m["workspace_id"] and m["plan_type"] == "free"
+                and m.get("personal_workspace", True)):
             _observe(m, work, issue, m["web_user_id"])
             usage.settle(m, row.get(L), "lease_revoked", work=work)
             _wipe(row)
@@ -232,6 +241,7 @@ def record_issue(work, issue, *, generation_evidence=True, rejected_submit=False
                 if issue.kind == "rate_limit" and issue.code == "quota_exhausted":
                     m["quota_remaining"] = 0
                     m.pop("quota_mode", None)
+                    m.pop("image_quota_unreported", None)
                     m.pop("usage_balance_uncertain", None)
                 _backoff(m, _issue_delay(m, issue))
             else:

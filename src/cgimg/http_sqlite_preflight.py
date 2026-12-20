@@ -58,7 +58,7 @@ def complete_last_image_preflight(ledger, attempt, proof, *, clock=time.time):
         if not _same_binding(managed, proof):
             raise UpstreamIssue("identity_conflict", "identity", "local_validation", "identity_mismatch")
         managed["observation"] = None
-        _quota(managed, proof.remaining, proof.reset, proof.total, now=now)
+        _quota(managed, proof, now=now)
         digest = _write_account(db, attempt, account)
         db.execute("""
             UPDATE generation_attempts SET account_digest = ?, preflight_completed_at = ?

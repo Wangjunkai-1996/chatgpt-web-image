@@ -112,10 +112,10 @@ def test_successful_maintenance_resets_missing_quota_budget(clock, monkeypatch):
 
 @pytest.mark.parametrize("fault,expected_state,expected_kind", [
     ("identity", "review_required", "identity_conflict"),
-    ("paid", "review_required", "plan_paid"),
+    ("paid", "quota_wait", "transient"),
     ("auth", "reauth_required", "auth_invalid"),
 ])
-def test_unknown_quota_does_not_override_identity_plan_or_auth(clock, monkeypatch, fault, expected_state, expected_kind):
+def test_unknown_quota_does_not_override_identity_capability_or_auth(clock, monkeypatch, fault, expected_state, expected_kind):
     ready()
     clock[0] = datetime.fromisoformat(receipt()["next_check_at"]).timestamp()
 
@@ -129,7 +129,10 @@ def test_unknown_quota_does_not_override_identity_plan_or_auth(clock, monkeypatc
     upstream.perform_maintenance(managed.claim_maintenance())
     row = receipt()
     assert row["state"] == expected_state and row["observation"]["kind"] == expected_kind
-    assert row["next_check_at"] is None
+    if fault == "paid":
+        assert row["observation"]["code"] == "quota_unknown" and row["next_check_at"] is not None
+    else:
+        assert row["next_check_at"] is None
     assert managed.claim_maintenance() is None
 
 

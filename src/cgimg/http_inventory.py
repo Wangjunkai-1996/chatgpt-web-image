@@ -13,7 +13,7 @@ INVENTORY_FIELDS = (
 )
 ROW_FIELDS = ("state", "observation", "checked_at", "next_check_at", "image_poll_cooldown_until")
 USAGE_FIELDS = (
-    "quota_mode", "quota_remaining", "quota_total", "quota_reset_at", "last_used_at",
+    "quota_mode", "image_quota_unreported", "quota_remaining", "quota_total", "quota_reset_at", "last_used_at",
 )
 
 

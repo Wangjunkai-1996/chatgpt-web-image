@@ -120,7 +120,7 @@ def reconcile_historical_quota(ledger, source, account_id, expected_seq, *, insp
             db.executemany("DELETE FROM aliases WHERE account_id=? AND alias=?", ((local_id, alias) for alias in aliases - updated_aliases))
             db.executemany("INSERT INTO aliases(account_id,alias) VALUES(?,?)", ((local_id, alias) for alias in updated_aliases - aliases))
         else:
-            _quota(managed, proof.remaining, proof.reset, proof.total, now=now)
+            _quota(managed, proof, now=now)
         account[RECEIPT] = {"seq": seq, "lease_id": lease,
                             "result": "expired_cycle_unreported" if unreported else "superseded_unconfirmed",
                             "historical_usage": original_event, "reconciled_at": timestamp(now),

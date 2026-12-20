@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import re
 import time
 
 from cgimg import http_managed as managed
@@ -17,6 +18,8 @@ class Proof:
     remaining: int | None
     reset: str | None
     total: int | None = None
+    plan_type: str | None = "free"
+    personal_workspace: bool = True
 
 
 def validate_identity(me, expected_identity=None):
@@ -38,20 +41,11 @@ def validate_account(account, expected_identity=None, *, observed_user=None):
         if not managed.nonblank(workspace) or workspace.strip() != expected_identity["workspace_id"]:
             raise managed.UpstreamIssue("identity_conflict", "identity", "local_validation", "identity_mismatch",
                                         observed_user=observed_user)
-    if not isinstance(account, dict) or not managed.nonblank(account.get("plan_type")):
+    if not isinstance(account, dict):
         raise managed.UpstreamIssue("plan_unconfirmed", "plan", "web_accounts", "plan_missing")
     if account.get("is_deactivated") is True:
         raise managed.UpstreamIssue("workspace_issue", "plan", "web_accounts", "deactivated_workspace")
-    plan = account["plan_type"].lower()
-    # A verified Free default account can omit account_structure. Reject an
-    # explicit conflict and keep the personal marker required for paid evidence.
-    default_structure = "personal" if plan == "free" else None
-    if (account.get("account_structure", default_structure) != "personal"
-            or not managed.nonblank(account.get("account_id"))):
-        raise managed.UpstreamIssue("plan_unconfirmed", "plan", "web_accounts", "plan_conflict")
-    if plan != "free":
-        if plan in {"plus", "pro", "team", "business", "enterprise", "edu"}:
-            raise managed.UpstreamIssue("plan_paid", "plan", "web_accounts", "paid_plan")
+    if not managed.nonblank(account.get("account_id")):
         raise managed.UpstreamIssue("plan_unconfirmed", "plan", "web_accounts", "plan_conflict")
     return account["account_id"].strip()
 
@@ -59,15 +53,23 @@ def validate_account(account, expected_identity=None, *, observed_user=None):
 def parse_proof(me, account, init, *, expected_identity=None):
     user_id, email = validate_identity(me, expected_identity)
     workspace_id = validate_account(account, expected_identity, observed_user=user_id)
+    plan = account.get("plan_type")
+    plan = plan.strip().lower() if isinstance(plan, str) else ""
+    plan = plan if re.fullmatch(r"[a-z0-9_-]{1,32}", plan) else None
+    personal = account.get("account_structure", "personal" if plan == "free" else None) == "personal"
     entries = init.get("limits_progress") if isinstance(init, dict) else None
     quotas = [entry for entry in entries if isinstance(entry, dict) and entry.get("feature_name") == "image_gen"] if isinstance(entries, list) else []
     remaining = quotas[0].get("remaining") if len(quotas) == 1 else None
     if not managed.safe_int(remaining):
-        return Proof(user_id, email, workspace_id, None, None)
+        # Keep the existing personal Free behavior. Other accounts must at
+        # least report the image-generation feature even if its balance is unknown.
+        if (plan != "free" or not personal) and len(quotas) != 1:
+            raise managed.UpstreamIssue("transient", "quota", "web_conversation_init", "quota_unknown")
+        return Proof(user_id, email, workspace_id, None, None, plan_type=plan, personal_workspace=personal)
     now = time.time()
     reset = reset_at._parse(quotas[0].get("reset_after"), now)
     reset = managed.timestamp(reset) if reset is not None and math.isfinite(reset) and reset <= now + 7 * 86400 else None
     total = quotas[0].get("total")
     if not managed.safe_int(total, remaining):
         total = None
-    return Proof(user_id, email, workspace_id, remaining, reset, total)
+    return Proof(user_id, email, workspace_id, remaining, reset, total, plan, personal)

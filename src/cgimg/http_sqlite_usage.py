@@ -100,6 +100,7 @@ def _apply_rejection(managed, retry_after, now):
                                 "managed_revision": managed["active_revision"],
                                 "credential_revision": managed["credential_revision"], "checked_at": checked})
     managed.pop("quota_mode", None)
+    managed.pop("image_quota_unreported", None)
     managed.pop("usage_balance_uncertain", None)
 
 

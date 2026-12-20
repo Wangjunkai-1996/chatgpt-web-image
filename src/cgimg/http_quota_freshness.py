@@ -20,8 +20,9 @@ def quota_checked_at(m):
 
 
 def quota_is_unreported(m):
-    return (m.get("quota_mode") == "unreported" and m.get("quota_remaining") is None
-            and m.get("plan_type") == "free" and bool(m.get("web_user_id")) and bool(m.get("workspace_id"))
+    return ((m.get("quota_mode") == "unreported" or m.get("image_quota_unreported") is True)
+            and m.get("quota_remaining") is None
+            and bool(m.get("web_user_id")) and bool(m.get("workspace_id"))
             and quota_checked_at(m) is not None and not m.get("usage_balance_uncertain"))
 
 
