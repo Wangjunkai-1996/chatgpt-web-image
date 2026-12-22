@@ -241,6 +241,24 @@ docker run --rm --pull=never --network none --read-only --user 10030:10030 \
 完成[容器启动检查](#容器启动检查)后，上传该目录内的归档并校验 SHA-256、镜像身份和源码版本，
 再按下文排空并切换。上传或连接失败后复用同一份已校验的归档。
 
+### sys1 发布与回滚记录
+
+在 `/srv/kkai/chatgpt-web-image` 下按本次 `release-id` 新建 root 专用的
+`evidence/image-release-<发布编号>/`（0700）。正式切换把该目录下尚未创建的
+`switch` 绝对路径传给 `--evidence`。预演另用 `check-only`。即时和延迟验收均指向
+同一份正式记录。保留原始目录、前版配置、镜像和账本备份，勿随上传包删除。
+
+在切换工具释放发布锁后，从本次制品目录读取预期标签，在 sys1 上执行以下只读检查。
+
+```sh
+sudo -n /usr/bin/python3 -B /usr/local/libexec/openai-login/prune-image-tags.py --verify-release "$(cat image-tag)"
+```
+
+只有退出 0 且返回 `verified=true` 才通过。工具核对当前容器、两代镜像标签与 ID，以及
+`preflight.json`、`published.json`、`rollback.json`、`result.json`。锁忙时等释放后重试。
+校验失败须保留现场，停止清理，查明记录与现场的差异。不要手工改写历史记录。
+历史 `ops/image-release-*/switch` 也能直接识别。继续执行原有的账本、健康和延迟验收。
+
 ## HTTP 账号池配置
 
 | `CGIMG_HTTP_ACCOUNT_BACKEND` | 用途 |
