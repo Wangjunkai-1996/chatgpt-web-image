@@ -5,6 +5,10 @@ on this repo. `CLAUDE.md` just points here. Read this before editing.
 
 ## What this is
 
+This repository is maintained for personal learning, engineering research, and
+self-testing. The [engineering study notes](docs/specs/2026-12-13-image-refactor/README.md)
+trace changes through the code, offline tests, deployment checks, and rollback.
+
 `chatgpt-web-image` generates images through the **ChatGPT web backend**. The
 `cgimg` CLI and `cgimg-mcp` stdio server also assemble full-bleed PowerPoint decks.
 The private HTTP service exposes Images v2 routes for Sub2API. See the

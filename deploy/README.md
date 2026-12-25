@@ -147,7 +147,16 @@ curl -N "$IMAGE_API_BASE/v2/images/edits" \
 连接保持时，批次提前停止会返回已经成功生成的图片，以实际 `data` 数组长度为准。
 图服收到断连信号后结束容量等待并停止派发剩余批次。已派发任务仍按原流程完成收尾。经网关访问时，图服须收到网关转发的断连信号。
 不编造 token usage。托管任务提交后，查询同一任务结果遇到符合条件的瞬时故障时，
-适配器在原截止时间内最多补查一次。生图提交保持一次，429 继续遵循原有处理规则。
+适配器在原截止时间内最多补查一次。生图提交保持一次。
+
+SQLite 记录已出图用量和提交后结算时，进入事务前最多等锁 500 毫秒，事务内容与提交不会重放。
+领取前或已确认未提交的锁冲突可返回 `429 server_busy`。已提交、状态不明或同批存在其他未确认失败时，
+锁冲突且无可交付图片会返回 `503 account_store_unavailable`，不带 `Retry-After`。此时不要自动重提。
+结算异常可查 `image_worker_timing.outcome=settlement_failed`，已扣用量与最终交付须分开核对。
+
+编辑接口的参考图校验保持单槽，最多等待 250 毫秒，等待人数上限为并发槽数和 8 中较小者。
+等位计入整单期限，获准后的 `image_edit_upload_timing.wait_ms` 单列等位耗时。队列满或等位超时返回 429，
+整单先到期返回 504。编辑参数 `input_fidelity` 可省略或传 `auto`，不支持显式指定高低保真。
 
 AUTH 托管账号在参考图上传或 prepare 阶段发生可信 401，且持久化租约与观测确认
 尚未提交、未扣额时，账号进入 `reauth_required`，调度器排除它的所有别名后补派。
@@ -411,6 +420,8 @@ docker exec kkai-chatgpt-web-image /app/.venv/bin/python -m cgimg.http_error_rep
   `stream_events` 统计解析出的事件，排除 `[DONE]`。`first_event_ms`、`last_event_ms` 和
   `first_ref_ms` 分别是首次事件、末次事件和首次非参考图引用相对开始读取上游响应流的耗时。
   `stream_elapsed_ms` 截止最后一次记录或读取结束，`stream_limit_ms` 是上游 SSE 读取上限。
+  提交的流式传输从发起请求起受 curl 总时限约束，取配置的轮询上限、整单剩余时间及已有传输上限中的最小值。
+  `close_start_ms` 和 `close_end_ms` 记录首次显式关闭响应的起止时间，相对于流读取开始计时。
   工作进程被强制终止时保留最近写入的快照。排查超时时，将该快照与请求和阶段耗时对照。
 - `events` 包含完整的留存证据。优先按异常或重试的观察时刻 `observed_at` 排序，
   其他事件按父进程记录时刻 `at` 排序。两种时间均为 UTC。未找到案例时 `diagnosis` 为 null。

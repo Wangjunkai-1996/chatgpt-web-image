@@ -1,5 +1,9 @@
 # chatgpt-web-image
 
+**Personal learning, engineering research, and self-testing project.** The offline
+tests and deployment notes cover HTTP API design, concurrent request handling,
+SQLite persistence, and release verification.
+
 Generate images through the ChatGPT web backend with logged-in (free) ChatGPT accounts, no API key, and assemble them into full-bleed PowerPoint decks (brand-aware and reference-styled). Ships a CLI (`cgimg`) and an MCP server (`cgimg-mcp`).
 
 ## ⚠️ Disclaimer
