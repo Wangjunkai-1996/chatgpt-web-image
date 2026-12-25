@@ -40,6 +40,18 @@ from services.openai_backend_api import OpenAIBackendAPI
 from services.protocol import conversation
 
 mode = os.environ['CGIMG_TEST_UPSTREAM']
+if mode in ('busy-submit', 'busy-debit'):
+    from cgimg import http_sqlite_worker
+    from cgimg.http_sqlite_ledger import LedgerBusy
+
+    def busy(*args, **kwargs):
+        raise LedgerBusy('synthetic private storage detail')
+
+    if mode == 'busy-submit':
+        http_sqlite_worker.record_submit_intent = busy
+    else:
+        http_sqlite_worker.record_generation_debit = busy
+
 submitted_user = {'id': '79426548-427d-42b7-9533-10da43efa958', 'author': {'role': 'user'}}
 
 def local_request(self, method, url, **kwargs):
@@ -142,6 +154,9 @@ conversation.conversation_events = local_events
     ("rejected", "rejected", 1, False, 502),
     ("zero", "not_sent", 0, False, 502),
     ("blocked-write", "not_sent", 0, False, 503),
+    ("busy-submit", "not_sent", 0, False, 429),
+    ("busy-debit", None, 1, None, 503),
+    ("busy-settle", None, 1, None, 503),
     ("crash", None, 1, None, 502),
     ("turn-error", None, 1, None, 502),
     ("unbound", None, 1, None, 502),
@@ -199,6 +214,11 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
     image = base64.b64encode(image_bytes()).decode("ascii")
     monkeypatch.setenv("CGIMG_TEST_IMAGE", image)
     json_before = _path().read_bytes()
+    if mode == "busy-settle":
+        def busy(*args, **kwargs):
+            raise http_dispatch.LedgerBusy("synthetic private storage detail")
+
+        monkeypatch.setattr(http_dispatch, "finish_generation", busy)
     if mode == "revoked":
         settle = http_dispatch.finish_generation
 
@@ -219,6 +239,15 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
                                 files={'image': ('reference.png', image_bytes(), 'image/png')})
                     if mode in ('edit', 'turn-error') else post(client))
     assert response.status_code == status, response.text
+    if mode.startswith("busy-"):
+        assert response.headers.get("Retry-After") == ("10" if not sends else None)
+        assert response.json()["error"]["code"] == ("account_store_unavailable" if sends else "server_busy")
+        assert "private storage detail" not in response.text
+        if mode == "busy-settle":
+            rows = [json.loads(line) for line in (events / "errors.jsonl").read_text().splitlines()]
+            timing, = [r for r in rows if r["event"] == "image_worker_timing"]
+            assert timing["outcome"] == "settlement_failed"
+            assert any(r.get("code") == "settlement_failed" and r.get("exception") == "LedgerBusy" for r in rows)
     assert submit_trace not in response.text
     if delivery or mode == "replacement":
         assert response.json()["data"][0]["b64_json"] == image
@@ -291,14 +320,14 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
     assert (recorded.submit_intent_at is not None) == bool(sends)
     assert recorded.outcome == outcome
     assert recorded.delivered is delivery
-    closed_unknown = outcome is None and sends > 0
+    closed_unknown = outcome is None and sends > 0 and mode != "busy-settle"
     assert (recorded.closed_unknown_at is not None) == closed_unknown
     assert pending_generations(ledger) == ([attempt] if outcome is None and not closed_unknown else [])
     stored = ledger.get_account(row[ID_FIELD])
     refreshed = mode.startswith("refresh-") and mode.endswith("-success")
     assert stored["access_token"] == ("synthetic-renewed" if refreshed else original_token)
     assert recorded.refresh_pending == (mode.startswith("refresh-") and not refreshed)
-    assert (recorded.confirmed_debit_at is not None) == (outcome == "used")
+    assert (recorded.confirmed_debit_at is not None) == (outcome == "used" or mode == "busy-settle")
     if "ordinary" in mode:
         expected = {**row, "access_token": "synthetic-renewed", "refresh_token": "synthetic-renewed-refresh",
                     "saved_at": stored["saved_at"], "refresh_error_at": None} if refreshed else row
@@ -316,7 +345,8 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
         assert finish_generation(ledger, attempt, outcome, worker_exited=True, delivered=delivery,
                                  failure_code=recorded.failure_code)
         assert http_managed_usage.receipt(ledger.get_account(row[ID_FIELD])[M]) == usage_before
-    assert account["quota_remaining"] == (2 if outcome == "used" else 0 if mode in ("rejected", "zero") else 3)
+    assert account["quota_remaining"] == (2 if recorded.confirmed_debit_at is not None
+                                          else 0 if mode in ("rejected", "zero") else 3)
     assert account["successful_images_total"] == (71 if delivery else 70)
     if mode == "local-failure":
         assert recorded.failure_code == "upscale_failed"

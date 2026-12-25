@@ -37,6 +37,27 @@ def flow(ledger):
     )
 
 
+def test_debit_and_settlement_wait_for_writer_without_replaying_work(ledger, flow, monkeypatch):
+    from cgimg import http_sqlite_ledger
+    from types import SimpleNamespace
+
+    claim, submit, finish = flow
+    attempt = claim("a")
+    assert submit(attempt)
+    rival = sqlite3.connect(ledger.path, isolation_level=None)
+    try:
+        monkeypatch.setattr(http_sqlite_ledger, "_SQLITE_WAIT_SECONDS", 0)
+        monkeypatch.setattr(http_sqlite_ledger, "time", SimpleNamespace(
+            monotonic=time.monotonic, sleep=lambda _: rival.rollback()))
+        rival.execute("BEGIN IMMEDIATE")
+        assert record_generation_debit(ledger, attempt, clock=lambda: 111)
+        rival.execute("BEGIN IMMEDIATE")
+        assert finish(attempt, "used", delivered=True)
+        assert generation_status(ledger, attempt).delivered
+    finally:
+        rival.close()
+
+
 def test_atomic_claim_and_idempotent_terminal_evidence(ledger, flow):
     claim, submit, finish = flow
     attempt = claim("a")

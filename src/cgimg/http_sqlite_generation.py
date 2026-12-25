@@ -138,7 +138,8 @@ def block_generation_submission(ledger, attempt):
 
 def record_generation_debit(ledger, attempt, *, clock=time.time):
     """Persist verified upstream use independently of parent-observed delivery."""
-    with measure_pool_timing("sqlite_confirm_debit", busy_error=LedgerBusy), ledger._transaction(write=True) as db:
+    with measure_pool_timing("sqlite_confirm_debit", busy_error=LedgerBusy), ledger._transaction(
+            write=True, settlement=True) as db:
         return _record_evidence(db, attempt, _timestamp(clock()))
 
 
@@ -171,7 +172,8 @@ def finish_generation(ledger, attempt, outcome, *, worker_exited, delivered=Fals
         raise ValueError("Invalid generation result")
     if not worker_exited or outcome is None:
         return False
-    with measure_pool_timing("sqlite_finish_generation", busy_error=LedgerBusy), ledger._transaction(write=True) as db:
+    with measure_pool_timing("sqlite_finish_generation", busy_error=LedgerBusy), ledger._transaction(
+            write=True, settlement=outcome != "not_sent") as db:
         now = _timestamp(clock())
         row = db.execute("""
             SELECT claimed_at, submit_intent_at, outcome, delivered, failure_code, submission_blocked,

@@ -225,6 +225,28 @@ def test_store_failures_keep_their_http_classification(guarded, monkeypatch, sta
     assert dispatcher.active_count == 0 and not pending_generations(guarded)
 
 
+def test_busy_claim_cannot_make_submitted_sibling_retryable(guarded, monkeypatch):
+    claim = http_dispatch.claim_generation
+
+    def claim_one(ledger, account_id, *args, **kwargs):
+        if account_id == "1":
+            raise LedgerBusy()
+        return claim(ledger, account_id, *args, **kwargs)
+
+    def run(attempt, _request):
+        assert record_submit_intent(guarded, attempt)
+        raise RuntimeError("unconfirmed result")
+
+    monkeypatch.setattr(http_dispatch, "claim_generation", claim_one)
+    dispatcher = http_dispatch.Dispatcher(sqlite_ledger=guarded, run_claimed=run)
+    monkeypatch.setattr(http_api, "Dispatcher", lambda **_: dispatcher)
+    with TestClient(http_api.create_app(KEY)) as client:
+        response = client.post("/v2/images/generations", headers=HEADERS, json={"prompt": "fixture", "n": 2})
+    assert response.status_code == 503 and "Retry-After" not in response.headers
+    attempt, = pending_generations(guarded)
+    assert generation_status(guarded, attempt).submit_intent_at is not None
+
+
 def test_batch_preserves_delivery_when_sibling_claim_fails(guarded, monkeypatch, tmp_path):
     claim = http_dispatch.claim_generation
 

@@ -129,6 +129,11 @@ def run_managed(work, payload=None, timeout=240, *, sqlite=None):
             except PendingExit as exc:
                 # Save ownership before either diagnostic context can fail on exit.
                 pending = exc
+            except LedgerBusy as exc:
+                # The gateway may replay a 429. Only a committed not_sent proves that is safe.
+                if sqlite is not None and not getattr(work, "sqlite_not_sent", False):
+                    raise LedgerUnavailable("SQLite generation outcome is uncertain") from exc
+                raise
             finally:
                 # The SQLite ledger may retain an attempt without settling it.
                 # Archive worker evidence here while the diagnostic channel is open.
@@ -211,6 +216,7 @@ def _finish_sqlite(ledger, attempt, work, failure, exit_code):
                 raise LedgerUnavailable("SQLite generation settlement was rejected")
             delivered = False
     work.image_lease = "quota_rejected" if outcome == "rejected" else "released"
+    work.sqlite_not_sent = outcome == "not_sent"
     if failure is None and not delivered:
         work.image_outcome = "lease_revoked"
         raise RuntimeError("SQLite generation was revoked")
@@ -355,8 +361,11 @@ def _run_managed(work, payload, timeout, channel_args, *, sqlite=None):
             finish(failure, exit_code)
         except PreSubmissionRejection:
             raise
-        except Exception:
+        except Exception as exc:
             record_settlement_failure()
+            if sqlite is not None and getattr(work, "image_outcome", None) != "lease_revoked":
+                work.image_outcome = "settlement_failed"
+                diag.capture(work, exc, code="settlement_failed")
             raise
         finally:
             if child is not None:
@@ -878,7 +887,9 @@ class Dispatcher:
                     except Exception:
                         other_failures.add("worker_failed")
                 if store_failure is not None:
-                    busy = isinstance(store_failure, LedgerBusy)
+                    # A sibling may have submitted even if this claim did not.
+                    busy = isinstance(store_failure, LedgerBusy) and not (
+                        other_failures or result_errors or upscale_error or deadline_error)
                     stop_reason = "pool_lock_busy" if busy else "account_store_unavailable"
                     if data:
                         return data

@@ -10,7 +10,7 @@ LOCAL_CODES = {"worker_timeout", "worker_failed", "lease_revoked", "invalid_imag
 CODES = LOCAL_CODES | OBSERVATION_CODES | {
     "upstream_connection_error", "upstream_stream_error", "upstream_response_invalid",
     "upstream_transport_error", "upstream_http_error", "local_processing_error",
-    "worker_start_failed", "worker_protocol_error", *RESULT_ERROR_CODES.values(),
+    "worker_start_failed", "worker_protocol_error", "settlement_failed", *RESULT_ERROR_CODES.values(),
 }
 STAGES = OBSERVATION_STAGES | {"unknown", "prepare", "upload", "stream", "process"}
 TIMING_PHASES = {"formatter", "validate", "upscale_wait", "upscale", "encode", "worker_io", "result_recovery"}

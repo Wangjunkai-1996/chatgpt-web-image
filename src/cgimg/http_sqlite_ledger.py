@@ -21,6 +21,7 @@ from cgimg.http_sqlite_schema import SCHEMA, SCHEMA_VERSION
 
 _DATABASE = "accounts.sqlite3"
 _SQLITE_WAIT_SECONDS = 0.05
+_SETTLEMENT_WAIT_SECONDS = 0.5
 
 
 class LedgerUnavailable(RuntimeError):
@@ -173,11 +174,12 @@ class SqliteLedger:
             yield
 
     @contextmanager
-    def _transaction(self, *, write=False):
+    def _transaction(self, *, write=False, settlement=False):
         gate = self._write_gate if write else None
         if write and not (self._isolated_writer or gate):
             raise LedgerUnavailable("SQLite ledger is read-only")
-        retry_until = time.monotonic() + _SQLITE_WAIT_SECONDS
+        # Give already-submitted work longer to enter the transaction. Never replay its body.
+        retry_until = time.monotonic() + (_SETTLEMENT_WAIT_SECONDS if settlement else _SQLITE_WAIT_SECONDS)
         with defer_pool_timings():
             turn = _writer_turn(gate.ledger if gate else self.path.resolve(), retry_until) if write else nullcontext()
             with turn:

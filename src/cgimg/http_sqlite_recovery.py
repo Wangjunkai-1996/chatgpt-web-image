@@ -28,7 +28,7 @@ def close_unknown_generation(ledger, attempt, *, worker_exited, failure="worker_
     """Close execution and require fresh quota proof without inventing a debit."""
     if worker_exited is not True:
         return False
-    with ledger._transaction(write=True) as db:
+    with ledger._transaction(write=True, settlement=True) as db:
         row = db.execute("""
             SELECT g.submit_intent_at, g.account_digest, g.deferred_command, g.deferred_command_digest,
                    g.closed_unknown_at
