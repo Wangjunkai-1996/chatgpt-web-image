@@ -163,6 +163,11 @@ def test_restart_distinguishes_unknown_and_conflicting_evidence(scenario, tmp_pa
         reason = "evidence_conflict" if evidence == "conflicted" else "submission_outcome_unknown"
         assert event == {"event": "image_attempt_recovery_hold", "attempt_id": attempt.attempt_id,
                          "hold_reason": reason}
+    elif outcome:
+        event = json.loads((log_dir / "events.jsonl").read_text())
+        assert event.pop("at")
+        assert event == {"event": "image_worker_settlement_recovered", "attempt_id": attempt.attempt_id,
+                         "settlement": outcome}
     else:
         assert not (log_dir / "events.jsonl").read_text()
     with recover_sqlite_instance(ledger, clock=lambda: now + 122) as summary:

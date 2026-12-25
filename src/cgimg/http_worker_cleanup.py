@@ -10,6 +10,7 @@ import time
 from cgimg.http_account_lock_timing import measure_pool_timing
 from cgimg.http_capacity import PreSubmissionRejection
 from cgimg.http_release import admitted_context
+from cgimg.http_settlement import settlement_event
 
 _log = logging.getLogger(__name__)
 _TERMINATE_GRACE = 0.1
@@ -114,11 +115,15 @@ def legacy_worker():
             _legacy_workers -= 1
 
 
-def record_settlement_failure():
+def record_settlement_failure(sqlite=None):
     global _settlement_failures
+    if sqlite is not None:
+        ledger, attempt = sqlite
+        ledger.settlements.record(attempt)
+        return
     with process_lock:
         _settlement_failures += 1
-    _log.error("image_worker_settlement_failed")
+    settlement_event("image_worker_settlement_failed")
 
 
 def _report_pending():
@@ -130,7 +135,8 @@ def _report_pending():
 class PendingExit(RuntimeError):
     """The request may finish, but the child and reservation still have an owner."""
 
-    def __init__(self, key, child, finish):
+    def __init__(self, key, child, finish, *, sqlite=None):
+        self.sqlite = sqlite
         super().__init__("Worker exit not confirmed")
         self.done = Future()
         self.key = key
@@ -145,13 +151,13 @@ class PendingExit(RuntimeError):
         _report_pending()
         try:
             # Keep the exception traceback and the original request out of the thread.
-            args = (_reap, self.key, self.child, self.finish, self.done)
+            args = (_reap, self.key, self.child, self.finish, self.done, self.sqlite)
             threading.Thread(target=admitted_context().run, args=args, name="image-worker-reap", daemon=True).start()
         except RuntimeError:
             _log.error("image_worker_reaper_unavailable")
 
 
-def _reap(key, child, finish, done):
+def _reap(key, child, finish, done, sqlite):
     process = child.process
     with measure_pool_timing(child.timing_operation, phase="deferred_exit_wait"):
         while not _wait(process, 1.0):
@@ -166,7 +172,7 @@ def _reap(key, child, finish, done):
     except PreSubmissionRejection:
         pass
     except Exception:
-        record_settlement_failure()
+        record_settlement_failure(sqlite)
         _log.error("image_worker_deferred_finish_failed")
     finally:
         try:

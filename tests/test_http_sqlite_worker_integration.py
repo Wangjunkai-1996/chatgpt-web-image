@@ -265,6 +265,8 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
                                 data={'model': 'gpt-image-2', 'prompt': 'Make the image red'},
                                 files={'image': ('reference.png', image_bytes(), 'image/png')})
                     if mode in ('edit', 'turn-error') else post(client))
+    if mode in ("revoked", "busy-settle"):
+        assert ledger.settlements.counts() == ((0, 0) if mode == "revoked" else (1, 1))
     assert response.status_code == status, response.text
     if mode.startswith("busy-"):
         assert response.headers.get("Retry-After") == ("10" if not sends else None)

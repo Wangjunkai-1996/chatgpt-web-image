@@ -30,7 +30,8 @@ def is_incident(row):
     if event == "image_edit_upload_timing":
         return row.get("outcome") == "failed"
     return bool(row.get("stop_reason")) or event in (
-        "image_worker_failure", "image_admission_rejected", "image_admission_reselection", "image_poll_retry",
+        "image_worker_failure", "image_worker_settlement_failed",
+        "image_admission_rejected", "image_admission_reselection", "image_poll_retry",
     )
 
 

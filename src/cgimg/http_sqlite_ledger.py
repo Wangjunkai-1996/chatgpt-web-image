@@ -17,6 +17,7 @@ from cgimg.http_accounts import ID_FIELD, _unique_object
 from cgimg.http_managed_schema import L, _binding_aliases, nonblank, validate_records
 from cgimg.http_release import ReleaseGate, WriteDenied
 from cgimg.http_sqlite_schema import SCHEMA, SCHEMA_VERSION
+from cgimg.http_settlement import SettlementFailures
 
 
 _DATABASE = "accounts.sqlite3"
@@ -145,6 +146,7 @@ def _connect(path, *, writable):
 class SqliteLedger:
     path: Path
     identity: LedgerIdentity
+    settlements: SettlementFailures = field(default_factory=SettlementFailures, init=False, repr=False, compare=False)
     _isolated_writer: bool = field(default=False, init=False, repr=False)
     _write_gate: ReleaseGate | None = field(default=None, init=False, repr=False)
 

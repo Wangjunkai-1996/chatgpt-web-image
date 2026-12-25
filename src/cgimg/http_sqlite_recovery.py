@@ -6,6 +6,8 @@ import time
 from cgimg import http_managed_usage as usage
 from cgimg.http_event_log import retain_image_event
 from cgimg.http_managed_schema import M, timestamp
+from cgimg.http_release import WriteDenied
+from cgimg.http_settlement import settlement_event
 from cgimg.http_sqlite_admin import apply_deferred_revoke
 from cgimg.http_sqlite_generation import finish_generation, generation_status, pending_generations
 from cgimg.http_sqlite_ledger import LedgerUnavailable
@@ -69,6 +71,38 @@ def close_unknown_generation(ledger, attempt, *, worker_exited, failure="worker_
     return True
 
 
+def _confirmed_outcome(status):
+    if status.evidence_conflicted or status.refresh_pending:
+        return None
+    if status.submit_intent_at is None:
+        if status.confirmed_rejection_at is None and status.confirmed_debit_at is None:
+            return "not_sent"
+    elif status.confirmed_rejection_at is not None:
+        return "rejected"
+    elif status.confirmed_debit_at is not None:
+        return "used"
+    return None
+
+
+def _finish_undelivered(ledger, attempt, status, outcome, clock):
+    # There is no confirmation of parent delivery, even with a durable debit.
+    failure = None
+    if outcome == "used":
+        failure = "lease_revoked" if status.submission_blocked else "worker_interrupted"
+    return finish_generation(ledger, attempt, outcome, worker_exited=True, failure_code=failure, clock=clock)
+
+
+def reconcile_exited_generation(ledger, attempt):
+    """Retry only an owner-reported finalizer. Never infer exit from lease age."""
+    status = generation_status(ledger, attempt)
+    if status is None or status.closed_unknown_at is not None or status.delivered:
+        return None
+    outcome = _confirmed_outcome(status)
+    if outcome and _finish_undelivered(ledger, attempt, status, outcome, time.time):
+        return outcome
+    return None
+
+
 @contextmanager
 def recover_sqlite_instance(ledger, *, clock=time.time):
     """Keep the instance lock active after recovery so new workers inherit it."""
@@ -79,6 +113,9 @@ def recover_sqlite_instance(ledger, *, clock=time.time):
     # An orphaned worker retains the same open file description until exit.
     # The operator must preserve the instance lock inode across replacements.
     with gate.instance(require_existing=True), ledger.keep_wal_open():
+        # Starting a new instance is never a continuation of an admitted request.
+        if gate.snapshot()["mode"] != "running":
+            raise WriteDenied("SQLite startup is frozen")
         # Additive for existing v12 ledgers. Older readers still see unknown
         # accounting and only discover in-flight work through reservations.
         with ledger._transaction(write=True) as db:
@@ -92,21 +129,10 @@ def recover_sqlite_instance(ledger, *, clock=time.time):
             status = generation_status(ledger, attempt)
             if status is None or status.finished_at is not None or status.closed_unknown_at is not None:
                 raise LedgerUnavailable("Pending SQLite generation is inconsistent")
-            outcome = None
-            failure_code = None
-            if not status.evidence_conflicted and not status.refresh_pending:
-                if status.submit_intent_at is None:
-                    if status.confirmed_rejection_at is None and status.confirmed_debit_at is None:
-                        outcome = "not_sent"
-                elif status.confirmed_rejection_at is not None:
-                    outcome = "rejected"
-                elif status.confirmed_debit_at is not None:
-                    outcome = "used"
-                    # A pending attempt contains no confirmation of parent delivery.
-                    failure_code = "lease_revoked" if status.submission_blocked else "worker_interrupted"
-            if outcome and finish_generation(ledger, attempt, outcome, worker_exited=True,
-                                             failure_code=failure_code, clock=clock):
+            outcome = _confirmed_outcome(status)
+            if outcome and _finish_undelivered(ledger, attempt, status, outcome, clock):
                 counts[outcome] += 1
+                settlement_event("image_worker_settlement_recovered", attempt, settlement=outcome)
             elif (outcome is None and not status.evidence_conflicted and not status.refresh_pending
                   and close_unknown_generation(ledger, attempt, worker_exited=True, clock=clock)):
                 counts["closed_unknown"] += 1

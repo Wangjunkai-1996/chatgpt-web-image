@@ -368,6 +368,43 @@ jq -cs --arg rid "$REQUEST_ID" 'map(select(.sub2api_request_id == $rid)) | sort_
 `notice_fingerprint` 仅根据提示类别和字符类别序列生成，不同文案可能具有相同指纹。
 两者只供复盘，均不决定审核、计费或重试。
 
+### SQLite 结算告警与恢复
+
+结算失败立即向容器日志输出 ERROR 事件 `image_worker_settlement_failed`。
+SQLite 写入实例约每 30 秒检查一次，未收尾数、过期生成占用数、证据冲突数或账本可读性变化时，
+输出 `image_settlement_alert`。异常解除时输出 INFO。可按事件名接入日志告警，服务本身不外发通知。
+
+每轮最多复核 4 笔由本进程确认子进程已退出或未启动的失败记录，沿用原请求的写入许可。
+仅在账本能确认未提交、明确拒绝或已使用时收尾。已使用按未确认交付处理，不重新扣减或重发。
+刷新未决、证据冲突、已提交但缺少凭证的记录都留待核查。过期时间只用于告警。
+关闭事件文件或后台维护不影响 SQLite 结算检查。
+
+1. 用匹配账本的 `http_release_control status` 检查 `settlement_failures`（当前阻塞数）与
+   `settlement_failures_total`（本进程累计次数）。排空仍要求当前阻塞数为零。
+2. 在私有 `events.jsonl*` 按 `attempt_id` 对照失败和 `image_worker_settlement_recovered`。
+   启动恢复同样会记录收尾事件，未决原因见 `image_attempt_recovery_hold`。
+3. 如阻塞持续，暂停发布，核对存储可用性、账本凭证和子进程退出情况。
+   对照 `ledger.expired_generation_reservations`、`ledger.uncertain_refreshes` 和
+   `ledger.evidence_conflicts` 的变化。这些计数可重叠。保留备份和证据，禁止手工清零或按过期时间释放。
+
+### 运行日报
+
+启用私有事件日志后，进程启动约 30 秒及北京时间跨日后首次检查时，
+容器日志输出上一自然日的 `image_daily_report`。重启可能重复输出同一天，按 `start` 和 `end` 去重。
+自动报告中的 `ledger_now` 和 `settlement_failures_now` 是出报时的 SQLite 快照。
+下面的命令只读取事件文件，可单独查询昨天或滚动 24 小时。
+
+```sh
+docker exec kkai-chatgpt-web-image /app/.venv/bin/python -m cgimg.http_daily_report --yesterday
+docker exec kkai-chatgpt-web-image /app/.venv/bin/python -m cgimg.http_daily_report --hours 24
+```
+
+按 `image_request_result` 的记录时间统计，包含起点、排除终点。按生成和编辑、单图和多图分组。
+未解析到请求张数的请求归为 `unknown`。整单完整率按请求计算，按张返回率只统计已知请求张数。
+P95/P99 包含失败请求，单位毫秒。统计反映图服准备的响应，无法证明客户端已收到图片。
+`incidents` 统计事件次数，包括上游流超时后补查的次数。日志轮转可能截断窗口，
+需先看 `archive.first_at`、`last_at`、`starts_late` 和 `skipped_lines`，缺少数据时不推断全天表现。
+
 ### 定期复盘生图错误
 
 启用上述日志目录后，已鉴权的生图和编辑请求会自动分配图服本地 `case_id`。

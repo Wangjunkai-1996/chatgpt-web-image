@@ -352,7 +352,7 @@ def _run_managed(work, payload, timeout, channel_args, *, sqlite=None):
                 with measure_pool_timing(operation, phase="cleanup_wait"):
                     if not stop_child(process, force=failure == "worker_timeout"):
                         work.image_outcome = failure
-                        raise PendingExit(key, child, partial(finish, failure))
+                        raise PendingExit(key, child, partial(finish, failure), sqlite=sqlite)
                 exit_code = process.returncode
             with _process_lock:
                 child.exited.set()
@@ -362,8 +362,11 @@ def _run_managed(work, payload, timeout, channel_args, *, sqlite=None):
         except PreSubmissionRejection:
             raise
         except Exception as exc:
-            record_settlement_failure()
-            if sqlite is not None and getattr(work, "image_outcome", None) != "lease_revoked":
+            # A revoke after a committed undelivered settlement rejects only the response.
+            if sqlite is not None and work.image_outcome == "lease_revoked" and work.image_lease == "released":
+                raise
+            record_settlement_failure(sqlite)
+            if sqlite is not None:
                 work.image_outcome = "settlement_failed"
                 diag.capture(work, exc, code="settlement_failed")
             raise
@@ -737,7 +740,7 @@ class Dispatcher:
             except LedgerUnavailable:
                 settled = False
             if not settled:
-                record_settlement_failure()
+                record_settlement_failure((ledger, attempt))
             raise
         # The runner owns launch, confirmed exit, and settlement from this point.
         return self._run_claimed(attempt, payload)

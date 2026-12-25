@@ -31,6 +31,7 @@ from cgimg.http_image_stream import completed_image_response
 from cgimg.http_image_summary import completed_summary, failed_summary
 from cgimg.http_image_trace import ImageResultError, REQUEST_ID_HEADER, request_id
 from cgimg.http_image_validation import ImageOptionError, ImageQuality, ImageStream, invalid_image_fields, safe_field_name
+from cgimg.http_operations import monitoring
 from cgimg.http_protocol_stats import IMAGE_ROUTES, MODELS_PATH, ProtocolStats
 from cgimg.http_release_control import ReleaseControl, service_gate
 from cgimg.http_result_errors import GENERATION_FAILED, RESULT_ERRORS, ResultErrorSpec
@@ -199,7 +200,8 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         limiter.total_tokens = max_concurrency + dispatcher.admission_waiters + 8
         try:
             async with AsyncExitStack() as exits:
-                exits.enter_context(image_event_log(os.environ.get("CGIMG_IMAGE_EVENT_LOG_DIR")))
+                event_log = image_event_log(os.environ.get("CGIMG_IMAGE_EVENT_LOG_DIR"))
+                event_directory = exits.enter_context(event_log)
                 await exits.enter_async_context(stats.reporting())
                 if sqlite_writer is not None:
                     exits.enter_context(recover_sqlite_instance(sqlite_writer))
@@ -207,6 +209,8 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
                     control = (ReleaseControl(release_gate, dispatcher, sqlite_ledger=sqlite_writer)
                                if sqlite_writer is not None else ReleaseControl(release_gate, dispatcher))
                     await exits.enter_async_context(control.serve())
+                if sqlite_writer is not None or event_directory:
+                    await exits.enter_async_context(monitoring(sqlite_writer, event_directory))
                 exits.callback(shutdown)
                 if maintenance:
                     maintenance.start()

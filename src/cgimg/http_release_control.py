@@ -63,6 +63,10 @@ class ReleaseControl:
     def _status(self):
         state = self.gate.snapshot()
         activity = {**self.dispatcher.activity(), **worker_activity()}
+        if self.sqlite_ledger is not None:
+            pending, total = self.sqlite_ledger.settlements.counts()
+            total += activity["settlement_failures"]
+            activity["settlement_failures"] += pending
         try:
             ledger = _ledger_activity() if self.sqlite_ledger is None else ledger_activity(self.sqlite_ledger)
         except (OSError, OverflowError, http_accounts.StoreUnavailable, LedgerUnavailable):
@@ -72,7 +76,7 @@ class ReleaseControl:
                 and ledger is not None)
         report = {**state, **activity, "ledger": ledger, "drain_started_by_this_process": verified_drain}
         if self.sqlite_ledger is not None:
-            report.update(can_freeze=False,
+            report.update(can_freeze=False, settlement_failures_total=total,
                           drain_complete=idle and not (ledger["maintenance_reservations"]
                                                        or ledger["unclassified_reservations"]))
         else:

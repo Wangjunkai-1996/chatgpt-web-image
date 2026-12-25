@@ -18,6 +18,7 @@ _file_log = logging.getLogger("cgimg.image_events")
 _file_log.propagate = False
 _file_log.setLevel(logging.INFO)
 _MAX_BYTES = 10 * 1024 * 1024
+EVENT_BACKUPS = 3
 ERROR_BACKUPS = 9
 _ATTEMPTS = ("initial_attempts", "initial_conflicts", "retry_attempts", "retry_successes",
              "retry_unavailable", "pool_lock_wait_ms")
@@ -38,6 +39,8 @@ _FIELDS = {
     ),
     "image_worker_timing": ("route", "outcome", "upscale", "child_timing_missing", "timing_ms"),
     "image_worker_failure": ("stage", "code", "http_status", "terminal_reason", "attribution", "exit_code"),
+    "image_worker_settlement_failed": ("pending",),
+    "image_worker_settlement_recovered": ("settlement",),
     "image_attempt_recovery_hold": ("hold_reason",),
 }
 _TIMINGS = TIMING_PHASES | {"worker"} | {"stage_" + stage for stage in STAGES}
@@ -69,6 +72,7 @@ _ENUMS = {
                     "partial_images", "reference_images", "background", "input_fidelity", "style", "markup",
                     "moderation", "output_compression"},
     "reason": {"edit_upload_busy", "worker_limit", "no_eligible_accounts", "eligibility_changed", "pool_lock_busy", "unknown"},
+    "settlement": {"used", "rejected", "not_sent"},
     "hold_reason": {"refresh_outcome_unknown", "submission_outcome_unknown", "evidence_conflict",
                     "settlement_not_confirmed"},
     "stop_reason": {"worker_limit", "pool_lock_busy", "no_eligible_accounts", "request_deadline", "no_accounts_configured",
@@ -96,7 +100,7 @@ def image_event_log(directory: str | None):
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
         if path.stat().st_mode & 0o077:
             raise PermissionError("Image event directory must be private")
-        handler = RotatingFileHandler(path / "events.jsonl", maxBytes=_MAX_BYTES, backupCount=3,
+        handler = RotatingFileHandler(path / "events.jsonl", maxBytes=_MAX_BYTES, backupCount=EVENT_BACKUPS,
                                       encoding="utf-8")
     except OSError as exc:
         _log.warning("image_event_log_unavailable (%s)", type(exc).__name__)
@@ -107,7 +111,7 @@ def image_event_log(directory: str | None):
     _file_log.addHandler(handler)
     error_log.addHandler(errors)
     try:
-        yield
+        yield path
     finally:
         error_log.removeHandler(errors)
         errors.close()
