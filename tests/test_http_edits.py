@@ -79,7 +79,8 @@ def test_edit_accepts_size_preset(api):
 
 def test_forwarded_default_options_are_accepted(api):
     _, client, seen = api
-    assert post(client, fields={"background": "auto", "moderation": "auto"}).status_code == 200
+    assert post(client, fields={"background": "auto", "moderation": "auto", "input_fidelity": "auto"}).status_code == 200
+    assert "input_fidelity" not in seen[0].model_dump()
     assert "background" not in seen[0].model_dump()
     assert "moderation" not in seen[0].model_dump()
 
@@ -97,6 +98,9 @@ def test_unsupported_fields_never_dispatch(api, fields):
     response = post(client, fields=fields)
     assert response.status_code == 400
     assert response.json()["error"]["type"] == "invalid_request_error"
+    if "input_fidelity" in fields:
+        assert response.json()["error"]["param"] == "input_fidelity"
+        assert "'auto'" in response.json()["error"]["message"]
     assert seen == []
 
 

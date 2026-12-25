@@ -227,10 +227,11 @@ def _log_timing(work, fd):
         _retain_attempt(work, entry)
 
 
-def edit_upload_timing(correlation, started, reference_count, bytes_read, *, reference_failure=None):
+def edit_upload_timing(correlation, started, reference_count, bytes_read, *, reference_failure=None, wait_ms=0):
     entry = {"event": "image_edit_upload_timing",
              "outcome": "validated" if reference_count else "failed",
              "reference_count": reference_count, "bytes_read": bytes_read,
+             "wait_ms": wait_ms,
              "duration_ms": round((time.monotonic() - started) * 1000, 2)}
     if correlation := request_id(correlation):
         entry["sub2api_request_id"] = correlation

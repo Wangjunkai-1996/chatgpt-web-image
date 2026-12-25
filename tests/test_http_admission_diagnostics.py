@@ -64,6 +64,44 @@ def test_http_busy_snapshot_explains_filtered_rows_without_disclosing_accounts(c
                                        "refresh_cooldown": 1, "quota_cooldown": 1, "other_lease": 1}}
 
 
+def test_short_edit_overlap_waits_without_parallel_validation(monkeypatch, tmp_path):
+    from tests.test_http_edits import post
+
+    entered, finish = threading.Event(), threading.Event()
+    original = http_api.read_edit_request
+    durations = []
+
+    async def hold_first(request, model):
+        if not entered.is_set():
+            entered.set()
+            assert await anyio.to_thread.run_sync(finish.wait, 3)
+        else:
+            assert finish.is_set()
+        return await original(request, model)
+
+    def wait_for_slot(seconds):
+        durations.append(seconds)
+        if seconds <= 0.25:
+            finish.set()
+        return move_on_after(seconds)
+
+    move_on_after = anyio.move_on_after
+    monkeypatch.setattr(http_api, "read_edit_request", hold_first)
+    monkeypatch.setattr(anyio, "move_on_after", wait_for_slot)
+    monkeypatch.setenv("CGIMG_IMAGE_EVENT_LOG_DIR", str(tmp_path))
+    app = http_api.create_app(KEY)
+    app.state.accounts = lambda: [{}]
+    app.state.generate = lambda _: [{"b64_json": "fixture"}]
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as callers:
+        first = callers.submit(post, client, headers=HEADERS)
+        assert entered.wait(2)
+        second = post(client, headers=HEADERS)
+        assert first.result(timeout=3).status_code == second.status_code == 200
+    assert 0.25 in durations
+    rows = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+    assert len([r for r in rows if r["event"] == "image_edit_upload_timing" and r["wait_ms"] >= 0]) == 2
+
+
 def test_busy_edit_validation_excludes_unread_accounts_and_untrusted_request_id(monkeypatch, caplog):
     entered, finish = threading.Event(), threading.Event()
     caplog.set_level("INFO", logger="uvicorn.error")

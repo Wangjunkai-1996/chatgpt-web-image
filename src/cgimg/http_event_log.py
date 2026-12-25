@@ -30,7 +30,7 @@ _FIELDS = {
     "image_admission_rejected": ("reason",),
     "image_admission_reselection": _ATTEMPTS,
     "image_admission_attempts": _ATTEMPTS,
-    "image_edit_upload_timing": ("outcome", "reference_count", "bytes_read", "duration_ms", "reference_failure"),
+    "image_edit_upload_timing": ("outcome", "reference_count", "bytes_read", "duration_ms", "wait_ms", "reference_failure"),
     "image_poll_retry": ("stage", "code", "http_status"),
     "image_request_result": (
         "route", "requested_images", "response_images", "outcome", "http_status",

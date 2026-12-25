@@ -27,7 +27,7 @@ _MIME_TYPES = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
 _DIAGNOSTIC_MIME_TYPES = {**_MIME_TYPES, "GIF": "image/gif", "BMP": "image/bmp", "TIFF": "image/tiff",
                           "AVIF": "image/avif", "HEIF": "image/heif", "ICO": "image/x-icon"}
 _INTEGER_FIELDS = {"n", "frame_count", "frame_duration_ms"}
-_NOOP_FIELDS = {"background": "auto", "moderation": "auto"}
+_NOOP_FIELDS = {"background": "auto", "moderation": "auto", "input_fidelity": "auto"}
 
 
 class _ReferenceImageError(HTTPException):

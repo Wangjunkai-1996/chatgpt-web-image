@@ -222,6 +222,7 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
     app.state.generate = dispatcher.generate
     app.state.accounts = read_dispatch_pool
     edit_uploads = anyio.CapacityLimiter(1)
+    edit_waiters = anyio.CapacityLimiter(min(max_concurrency, 8))
     disconnect_notifications = anyio.CapacityLimiter(1)
 
     def admit(request: Request):
@@ -414,9 +415,28 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
             raise error
         return response
 
-    async def edit(request: Request):
+    async def acquire_edit_slot(deadline):
         try:
             edit_uploads.acquire_nowait()
+        except anyio.WouldBlock:
+            edit_waiters.acquire_nowait()
+            try:
+                with anyio.move_on_after(min(0.25, deadline - time.monotonic())) as wait:
+                    await edit_uploads.acquire()
+                if wait.cancelled_caught:
+                    if time.monotonic() >= deadline:
+                        raise _request_timeout()
+                    raise anyio.WouldBlock
+            finally:
+                edit_waiters.release()
+
+    async def edit(request: Request):
+        deadline = request.state.image_deadline
+        queued = time.monotonic()
+        if queued >= deadline:
+            raise _request_timeout()
+        try:
+            await acquire_edit_slot(deadline)
         except anyio.WouldBlock:
             CapacityError("Reference upload validation is busy.", reason="edit_upload_busy",
                           max_workers=max_concurrency).log_rejection(request.headers.get(REQUEST_ID_HEADER))
@@ -426,7 +446,6 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
         request.state.image_stage = "edit_upload"
         reference_count = 0
         try:
-            deadline = request.state.image_deadline
             remaining = deadline - started
             if remaining <= 0:
                 raise _request_timeout()
@@ -439,6 +458,7 @@ def create_app(api_key: str, max_concurrency: int = 4, *, management=None, batch
             edit_uploads.release()
             diag.edit_upload_timing(request.headers.get(REQUEST_ID_HEADER), started, reference_count,
                                     getattr(request.state, "image_upload_bytes", 0),
+                                    wait_ms=round((started - queued) * 1000, 2),
                                     reference_failure=getattr(request.state, "image_reference_failure", None))
         return await generate(payload, request)
 
