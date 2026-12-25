@@ -1,4 +1,4 @@
-"""Collect a late result from the managed submission that just finished streaming."""
+"""Collect a late result from the managed submission's own turn."""
 import base64
 import time
 
@@ -9,9 +9,11 @@ from cgimg.http_managed import may_have_submitted
 from cgimg.http_poll_trace import checkpoint
 from cgimg.http_sqlite_worker import SqliteTransportWork
 from cgimg.http_turn_failure import check_empty_turn
+from cgimg.http_upstream_errors import RECOVERY_READ_ERRORS, transport_code
 
 
-def recover_image_result(work, backend, last_output, *, timed_out_conversation=None, model=None):
+def recover_image_result(work, backend, last_output, *, timed_out_conversation=None,
+                         after_stream_timeout=False, model=None):
     from services.config import config
     from services.openai_backend_api import ImageContentPolicyError
     from services.protocol.conversation import ImageOutput
@@ -20,11 +22,14 @@ def recover_image_result(work, backend, last_output, *, timed_out_conversation=N
     conversation_id = getattr(work, "stream_conversation_id", None)
     message_id = getattr(work, "submitted_message_id", None)
     after_poll = timed_out_conversation is not None
-    if (not conversation_id or not message_id or not evidence.get("saw_done") or evidence.get("saw_image_ref")
-            or evidence.get("moderation_blocked") or evidence.get("stream_error")):
+    single_read = after_poll or after_stream_timeout
+    if (not conversation_id or not message_id or evidence.get("moderation_blocked") or evidence.get("stream_error")):
         return None
-    if after_poll:
-        if conversation_id != timed_out_conversation:
+    # A stream reference alone cannot rule out a finished output on the submitted turn.
+    if not after_stream_timeout and (not evidence.get("saw_done") or evidence.get("saw_image_ref")):
+        return None
+    if single_read:
+        if after_poll and conversation_id != timed_out_conversation:
             return None
         quota_notice = False
     else:
@@ -32,12 +37,12 @@ def recover_image_result(work, backend, last_output, *, timed_out_conversation=N
                 or is_policy_refusal(last_output.text) or needs_local_file(evidence, last_output.text)):
             return None
         quota_notice = is_image_quota_reply(last_output.text)
-    if not quota_notice and not evidence.get("tool_invoked"):
+    if not after_stream_timeout and not quota_notice and not evidence.get("tool_invoked"):
         return None
 
     now = time.monotonic()
     # One last read can recover late output without adding another polling window.
-    deadline = min(work.deadline, now + (3 if after_poll else config.image_poll_timeout_secs))
+    deadline = min(work.deadline, now + (3 if single_read else config.image_poll_timeout_secs))
     if deadline <= now:
         return None
     submitted = work.snapshot(backend.access_token) if isinstance(work, SqliteTransportWork) else may_have_submitted(work)
@@ -48,13 +53,15 @@ def recover_image_result(work, backend, last_output, *, timed_out_conversation=N
     work.image_recovery_deadline = deadline
     try:
         with diag.measure(work, "result_recovery"):
-            delay = 0 if quota_notice or after_poll else config.image_poll_initial_wait_secs
+            if after_stream_timeout:
+                diag.poll_retry(work, "upstream_timeout", None, stage="stream")
+            delay = 0 if quota_notice or single_read else config.image_poll_initial_wait_secs
             # Leave the worker time to settle when another poll can no longer start.
             while time.monotonic() + delay < deadline:
                 time.sleep(delay)
                 if time.monotonic() >= deadline:
                     break
-                if not after_poll:
+                if not single_read:
                     work.result_poll = (f"https://chatgpt.com/backend-api/conversation/{conversation_id}", deadline)
                 try:
                     diag.enter(work, "poll")
@@ -65,6 +72,7 @@ def recover_image_result(work, backend, last_output, *, timed_out_conversation=N
                 try:
                     files, sediments = recovery_image_ids(
                         backend, document, conversation_id, message_id, output_format=getattr(work, "image_format", "png"),
+                        require_finished_tool=after_stream_timeout,
                     )
                 except ImageContentPolicyError:
                     checkpoint(work, refusal_seen=True)
@@ -85,9 +93,9 @@ def recover_image_result(work, backend, last_output, *, timed_out_conversation=N
                     images = backend.download_image_bytes(urls[:1]) if urls else []
                     if images and images[0] and time.monotonic() < deadline:
                         checkpoint(work, recovery="recovered")
-                        return ImageOutput(kind="result", model=model if after_poll else last_output.model,
-                                           index=1 if after_poll else last_output.index,
-                                           total=1 if after_poll else last_output.total,
+                        return ImageOutput(kind="result", model=model if single_read else last_output.model,
+                                           index=1 if single_read else last_output.index,
+                                           total=1 if single_read else last_output.total,
                                            conversation_id=conversation_id,
                                            data=[{"b64_json": base64.b64encode(images[0]).decode("ascii")}])
                     if urls:
@@ -98,9 +106,14 @@ def recover_image_result(work, backend, last_output, *, timed_out_conversation=N
                         raise error
                 else:
                     check_empty_turn(work, document, conversation_id)
-                if after_poll or not evidence.get("tool_invoked"):
+                if single_read or not evidence.get("tool_invoked"):
                     break
                 delay = config.image_poll_interval_secs
+    except Exception as exc:
+        code = transport_code(exc)
+        if not after_stream_timeout or code not in RECOVERY_READ_ERRORS:
+            raise
+        checkpoint(work, recovery="read_error", read_error=code)
     finally:
         work.image_recovery_deadline = None
     return None

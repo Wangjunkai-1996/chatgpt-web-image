@@ -23,7 +23,7 @@ _STREAM = ("saw_event", "saw_done", "saw_conversation", "saw_image_ref", "modera
            "tool_invoked", "image_turn", "stream_error", "source_validated", "source_correlated")
 _STREAM_STATES = ("reading", "done", "eof", "hard_timeout", "read_error", "stopped")
 _STREAM_NUMBERS = ("stream_events", "first_event_ms", "last_event_ms", "first_ref_ms",
-                   "stream_elapsed_ms", "stream_limit_ms")
+                   "stream_elapsed_ms", "stream_limit_ms", "close_start_ms", "close_end_ms")
 _FLAGS = ("task_error_seen", "task_image_seen", "turn_error_seen", "turn_image_seen", "turn_pending",
           "end_turn", "hidden", "is_error", "policy_match", "refusal_seen", "tool_failure",
           "timeout_with_task_error", "branch_error_image_tool", "branch_error_hidden")
@@ -99,7 +99,7 @@ def safe_change(source, fields):
     summary = _poll_fields(fields)
     result = {k: summary[k] for k in _CHANGE_KEYS[source] if k in summary}
     error, status = fields.get("read_error"), fields.get("http_status")
-    if source in ("task", "turn") and isinstance(error, str) and error in _READ_ERRORS:
+    if source in ("task", "turn", "recovery") and isinstance(error, str) and error in _READ_ERRORS:
         result["read_error"] = error
         if type(status) is int and 100 <= status <= 599:
             result["http_status"] = status

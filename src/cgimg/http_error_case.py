@@ -116,6 +116,11 @@ def _failure(row, timings):
         detail.update(_select(timing, "timing_ms", "child_timing_missing"))
     if poll := row.get("poll"):
         detail["poll"] = {key: value for key, value in poll.items() if key != "changes"}
+        recovery_errors = [_select(change, "read_error", "http_status", "at_ms")
+                           for change in poll.get("changes", [])
+                           if change.get("source") == "recovery" and "read_error" in change]
+        if recovery_errors:
+            detail["poll"]["recovery_errors"] = recovery_errors
     return detail
 
 
@@ -161,7 +166,8 @@ def explain_case(rows, reason, outcome):
         elif event == "image_worker_failure":
             failures.append(_failure(row, timings))
         elif event == "image_poll_retry":
-            retries.append(dict(_select(row, "attempt_id", "code", "http_status"), at=row.get("observed_at", row["at"])))
+            retries.append(dict(_select(row, "attempt_id", "stage", "code", "http_status"),
+                                at=row.get("observed_at", row["at"])))
 
     policy_match = any(f.get("upstream", {}).get("moderation_blocked") or f.get("poll", {}).get("policy_match")
                        for f in failures if not rejected_attempt(f))

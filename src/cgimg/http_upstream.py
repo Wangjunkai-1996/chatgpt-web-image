@@ -249,6 +249,16 @@ def outputs(work, request):
                 raise
             last_id = last_id or exc.conversation_id
             raise terminal_result from None
+        except ImageStreamHardTimeoutError:
+            if not success and not polled and deadline is not None:
+                recovered = recover_image_result(work, backend, last_output,
+                                                 after_stream_timeout=True, model=request.model)
+                if recovered is not None:
+                    success = True
+                    last_id = recovered.conversation_id
+                    yield recovered
+                    return
+            raise
         except ImagePollTimeoutError as exc:
             last_id = last_id or exc.conversation_id
             if terminal_result is not None:

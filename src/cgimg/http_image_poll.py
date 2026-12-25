@@ -235,7 +235,8 @@ def _is_recovery_output_message(message):
              isinstance(metadata, dict) and metadata.get("async_task_type") == "image_gen"))
 
 
-def recovery_image_ids(backend, document, conversation_id, message_id, *, output_format="png"):
+def recovery_image_ids(backend, document, conversation_id, message_id, *, output_format="png",
+                       require_finished_tool=False):
     """Find a final output on this submission's active turn during bounded recovery."""
     from services.openai_backend_api import ImageContentPolicyError
 
@@ -251,6 +252,8 @@ def recovery_image_ids(backend, document, conversation_id, message_id, *, output
     for node in nodes.values():
         message = node["message"]
         if message.get("status") not in (None, "finished_successfully") or not _is_recovery_output_message(message):
+            continue
+        if require_finished_tool and (message.get("status") != "finished_successfully" or not _image_tool(message)):
             continue
         for scheme, identifier in _output_pointers(message, output_format):
             target = files if scheme == "file-service" else sediments

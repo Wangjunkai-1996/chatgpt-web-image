@@ -80,6 +80,64 @@ def test_recovery_budget_spans_result_read_resolution_and_download(monkeypatch, 
     assert len(calls) == 3
 
 
+def test_stalled_stream_ends_at_curl_deadline_without_a_second_submit(monkeypatch, backend):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Event, Thread
+    import time
+
+    from curl_cffi.requests import Session
+    from services.openai_backend_api import ImageStreamHardTimeoutError
+
+    release = Event()
+    sends = []
+
+    class Stalled(BaseHTTPRequestHandler):
+        def do_POST(self):
+            sends.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b"data: start\n\n")
+            self.wfile.flush()
+            release.wait(4)
+
+        def log_message(self, *_):
+            pass
+
+    work = SimpleNamespace(purpose="generate", upstream_evidence={})
+    monkeypatch.setattr(transport.managed, "snapshot", lambda _: None)
+    monkeypatch.setattr(transport.managed, "mark_submit", lambda _: None)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Stalled) as server, Session(trust_env=False) as session:
+        thread = Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        try:
+            backend.session = session
+            session.headers["Authorization"] = "Bearer synthetic-access"
+            original_request = session.request
+            options = session.curl_options
+
+            def local_request(method, url, **kwargs):
+                assert 0 < session.curl_options[CurlOpt.TIMEOUT_MS] <= 750
+                return original_request(method, f"http://127.0.0.1:{server.server_port}/fixture", **kwargs)
+
+            session.request = local_request
+            transport.install_hooks(backend, work)
+            work.deadline = time.monotonic() + 0.75
+            response = session.post(backend.base_url + "/backend-api/f/conversation", stream=True, timeout=5)
+            assert session.curl_options is options
+            stream = backend._iter_sse_payloads_capped(response, 5)
+            assert next(stream) == "start"
+            with pytest.raises(ImageStreamHardTimeoutError):
+                next(stream)
+            assert sends == ["/fixture"]
+            evidence = work.upstream_evidence
+            assert 0 <= evidence["close_start_ms"] <= evidence["close_end_ms"] < 3000
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join()
+
+
 @pytest.mark.parametrize("budget,expected", [(5, [5, 3]), (2, [2])])
 def test_poll_retry_respects_earlier_recovery_deadline(monkeypatch, backend, budget, expected):
     url = backend.base_url + "/backend-api/conversation/case"

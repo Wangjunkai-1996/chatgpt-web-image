@@ -10,6 +10,12 @@ from services.openai_backend_api import ImagePollTimeoutError, ImageStreamHardTi
 from utils.helper import UpstreamHTTPError
 
 
+RECOVERY_READ_ERRORS = {
+    "upstream_timeout", "upstream_connection_error", "upstream_stream_error",
+    "upstream_response_invalid", "upstream_transport_error",
+}
+
+
 def transport_code(exc, fallback="worker_failed"):
     error_type = type(exc)
     # curl_cffi's streaming worker sometimes returns the base exception with

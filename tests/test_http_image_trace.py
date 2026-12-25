@@ -171,7 +171,7 @@ def test_stream_error_fields_only_keep_recognized_upstream_details():
     assert safe_stream({"stream_error_code": "private-code", "stream_error_type": []}) == {}
 
 
-@pytest.mark.parametrize("state", ["done", "eof", "hard_timeout", "read_error", "stopped"])
+@pytest.mark.parametrize("state", ["done", "eof", "deadline_eof", "hard_timeout", "read_error", "stopped"])
 def test_stream_observations_distinguish_hard_timeout_and_last_event(monkeypatch, state):
     from cgimg import http_image_trace, http_upstream_transport
     from services.openai_backend_api import ImageStreamHardTimeoutError
@@ -188,7 +188,7 @@ def test_stream_observations_distinguish_hard_timeout_and_last_event(monkeypatch
         yield {"text": "private message"}
         now[0] += 2
         yield {"file_ids": ["fixture-image"]}
-        now[0] += 7
+        now[0] += 6 if state == "eof" else 7
         if state == "hard_timeout":
             raise ImageStreamHardTimeoutError()
         if state == "read_error":
@@ -210,16 +210,17 @@ def test_stream_observations_distinguish_hard_timeout_and_last_event(monkeypatch
             with pytest.raises(ConnectionError) as error:
                 list(events)
             assert error.value is account_error
-        elif state == "hard_timeout":
+        elif state in ("hard_timeout", "deadline_eof"):
             with pytest.raises(ImageStreamHardTimeoutError):
                 list(events)
         else:
             list(events)
     evidence = work.upstream_evidence
-    assert evidence["stream_state"] == state and evidence["stream_events"] == 2
+    assert evidence["stream_state"] == ("hard_timeout" if state == "deadline_eof" else state)
+    assert evidence["stream_events"] == 2
     assert evidence["first_event_ms"] == 1_000
     assert evidence["last_event_ms"] == evidence["first_ref_ms"] == 3_000
-    assert evidence["stream_elapsed_ms"] == (3_000 if state == "stopped" else 10_000)
+    assert evidence["stream_elapsed_ms"] == {"stopped": 3_000, "eof": 9_000}.get(state, 10_000)
     assert evidence["stream_limit_ms"] == 10_000 and "private" not in json.dumps(evidence)
 
 

@@ -21,7 +21,10 @@ def test_explain_timeout_uses_only_matching_attempt_and_distinguishes_task_hints
                     terminal_reason="result_poll_timeout", code="upstream_timeout", observed_at=observed,
                     upstream={"saw_done": True, "tool_invoked": True, "moderation_blocked": False},
                     poll={"reads": 8, "matched_reads": 7, "turn": "matched", "status": "in_progress",
-                          "task_error_seen": True, "accepted": 0, "recovery": "no_output"},
+                          "task_error_seen": True, "accepted": 0, "recovery": "read_error", "changes": [
+                              {"source": "recovery", "read_error": "upstream_timeout", "recovery": "read_error",
+                               "at_ms": 379, "last_ms": 379, "count": 1},
+                          ]},
                     frames=[["http_upstream.py", "outputs", 192]], revision="a" * 40)
     failure["attribution"] = attribution(failure)
     write(tmp_path / "errors.jsonl",
@@ -51,7 +54,8 @@ def test_explain_timeout_uses_only_matching_attempt_and_distinguishes_task_hints
     assert late["at"] == observed and late["revision"] == "a" * 40
     assert late["timing_ms"]["stage_stream"] == 18375 and late["timing_ms"]["result_recovery"] == 379
     assert late["location"] == ["http_upstream.py", "outputs", 192]
-    assert late["poll"]["matched_reads"] == 7 and late["poll"]["recovery"] == "no_output"
+    assert late["poll"]["matched_reads"] == 7 and late["poll"]["recovery"] == "read_error"
+    assert late["poll"]["recovery_errors"] == [{"read_error": "upstream_timeout", "at_ms": 379}]
 
 
 def test_unverified_poll_and_missing_timings_are_not_inferred_by_proximity(tmp_path):

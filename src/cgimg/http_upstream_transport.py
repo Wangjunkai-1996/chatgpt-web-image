@@ -14,7 +14,8 @@ from cgimg import http_diagnostics as diag, http_managed as managed
 from cgimg.http_accounts import _unique_object
 from cgimg.http_image_trace import ImageResultError, request_id
 from cgimg.http_managed_schema import _uuid
-from cgimg.http_upstream_errors import transport_code
+from cgimg.http_poll_trace import checkpoint
+from cgimg.http_upstream_errors import RECOVERY_READ_ERRORS, transport_code
 
 Issue = managed.UpstreamIssue
 
@@ -214,10 +215,22 @@ def install_hooks(backend, work, *, sqlite_worker=False):
 
     def report(issue, cause=None, *, cleanup=False, rejected_submit=False):
         nonlocal halted
+
+        def capture_issue():
+            if (getattr(work, "image_recovery_deadline", None) is not None
+                    and getattr(work, "upstream_evidence", {}).get("stream_state") == "hard_timeout"
+                    and cause is not None and transport_code(cause) in RECOVERY_READ_ERRORS):
+                # The optional read can fail while the original stream timeout remains decisive.
+                if diag.current_stage(work) == "download":
+                    # The URL resolver may swallow this transport error.
+                    checkpoint(work, recovery="read_error", read_error=issue.code)
+                return
+            diag.capture(work, issue if cause is None else cause, code=issue.code, status=issue.status)
+
         if sqlite_worker:
             halted = True
             if not cleanup:
-                diag.capture(work, issue if cause is None else cause, code=issue.code, status=issue.status)
+                capture_issue()
                 work.record_issue(issue, rejected_submit=rejected_submit)
             return
         # Acceptance and maintenance still publish their existing account contract.
@@ -227,7 +240,7 @@ def install_hooks(backend, work, *, sqlite_worker=False):
         if cleanup:
             managed.record_issue(work, issue, generation_evidence=False)
         else:
-            diag.capture(work, issue if cause is None else cause, code=issue.code, status=issue.status)
+            capture_issue()
             if rejected_submit:
                 managed.record_issue(work, issue, rejected_submit=True)
             else:
@@ -274,7 +287,7 @@ def install_hooks(backend, work, *, sqlite_worker=False):
                 work.mark_submit(expected.removeprefix("Bearer "))
             else:
                 managed.mark_submit(work)
-            if work.purpose == "generate":
+            if getattr(work, "purpose", None) == "generate":
                 work.upstream_submit_trace_id = request_id(headers.get("x-oai-turn-trace-id"))
                 if work.upstream_submit_trace_id:
                     diag.checkpoint_stream(work)
@@ -283,6 +296,7 @@ def install_hooks(backend, work, *, sqlite_worker=False):
                     work.submitted_message_id = message_id
         while True:
             original_options = None
+            stream_timeout = None
             if recovery_deadline is not None:
                 remaining = recovery_deadline - time.monotonic()
                 timeout = min(kwargs.get("timeout") or remaining, remaining)
@@ -290,14 +304,23 @@ def install_hooks(backend, work, *, sqlite_worker=False):
                     raise TimeoutError("Image result recovery deadline expired")
                 kwargs["timeout"] = timeout
                 if kwargs.get("stream"):
-                    # curl_cffi's stream timeout only bounds connection and low speed.
-                    # The per-work session copies curl_options to the transfer at start.
-                    original_options = backend.session.curl_options
-                    timeout_ms = int(timeout * 1000)
-                    backend.session.curl_options = {
-                        **original_options,
-                        CurlOpt.TIMEOUT_MS: min(original_options.get(CurlOpt.TIMEOUT_MS) or timeout_ms, timeout_ms),
-                    }
+                    stream_timeout = timeout
+            elif submit and kwargs.get("stream") and hasattr(backend.session, "curl_options"):
+                from services.config import config
+
+                stream_timeout = config.image_poll_timeout_secs
+                if (deadline := getattr(work, "deadline", None)) is not None:
+                    stream_timeout = min(stream_timeout, deadline - time.monotonic())
+                    if stream_timeout < 0.001:
+                        raise TimeoutError("Image request deadline expired before transfer")
+            if stream_timeout is not None:
+                # close() can wait for the transfer thread. Bound curl itself, including stalled bodies.
+                original_options = backend.session.curl_options
+                timeout_ms = max(1, int(stream_timeout * 1000))
+                backend.session.curl_options = {
+                    **original_options,
+                    CurlOpt.TIMEOUT_MS: min(original_options.get(CurlOpt.TIMEOUT_MS) or timeout_ms, timeout_ms),
+                }
             try:
                 response = request(method, url, **kwargs)
             except Exception as exc:
@@ -367,6 +390,8 @@ def install_hooks(backend, work, *, sqlite_worker=False):
     backend.session.request = guarded_request
     backend._stream_picture_conversation = guarded_stream
     if callable(read_stream) and getattr(work, "purpose", None) == "generate":
+        from services.openai_backend_api import ImageStreamHardTimeoutError
+
         def observed_read(response, hard_cap_secs):
             evidence = getattr(work, "upstream_evidence", None)
             if evidence is not None:
@@ -374,7 +399,35 @@ def install_hooks(backend, work, *, sqlite_worker=False):
                 evidence.update(stream_state="reading", stream_events=0, stream_elapsed_ms=0,
                                 stream_limit_ms=round(hard_cap_secs * 1000))
                 diag.checkpoint_stream(work)
-            return read_stream(response, hard_cap_secs)
+                close = getattr(response, "close", None)
+                if callable(close):
+                    def observed_close():
+                        # Both the watchdog and the reader can close the same response.
+                        response.close = close
+                        if "close_start_ms" in evidence:
+                            return close()
+                        evidence["close_start_ms"] = round((time.monotonic() - work.stream_read_started) * 1000)
+                        diag.checkpoint_stream(work)
+                        try:
+                            return close()
+                        finally:
+                            evidence["close_end_ms"] = round((time.monotonic() - work.stream_read_started) * 1000)
+                            diag.checkpoint_stream(work)
+
+                    response.close = observed_close
+            deadline = time.monotonic() + hard_cap_secs
+            try:
+                yield from read_stream(response, hard_cap_secs)
+            except ImageStreamHardTimeoutError:
+                raise
+            except Exception as exc:
+                # The transfer clock starts before the first response headers.
+                if transport_code(exc) == "upstream_timeout":
+                    raise ImageStreamHardTimeoutError("Image stream transfer timed out") from exc
+                raise
+            # Closing a stalled transport at its deadline can surface as EOF.
+            if time.monotonic() >= deadline and evidence is not None and not evidence.get("saw_done"):
+                raise ImageStreamHardTimeoutError("Image event stream ended at its read deadline")
 
         backend._iter_sse_payloads_capped = observed_read
     return backend

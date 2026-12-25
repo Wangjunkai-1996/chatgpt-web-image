@@ -162,10 +162,10 @@ def checkpoint_stream(work):
             _write(fd, data, _STREAM_OFFSET)
 
 
-def poll_retry(work, code, status):
+def poll_retry(work, code, status, *, stage="poll"):
     if code not in CODES:
         return
-    entry = {"event": "image_poll_retry", "stage": "poll", "code": code, "observed_at": _observed_at()}
+    entry = {"event": "image_poll_retry", "stage": stage, "code": code, "observed_at": _observed_at()}
     if type(status) is int:
         entry["http_status"] = status
     if correlation := request_id(getattr(work, "sub2api_request_id", None)):

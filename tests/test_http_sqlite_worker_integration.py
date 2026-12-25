@@ -25,6 +25,7 @@ from tests.test_http_sqlite_usage import scenario  # noqa: F401
 
 
 LOCAL_UPSTREAM = """
+import base64
 import json
 import os
 from pathlib import Path
@@ -36,7 +37,7 @@ from cgimg import http_diagnostics as diag, http_generate, http_upstream
 from cgimg.http_image_trace import ImageResultError
 from cgimg.super_resolution import SuperResolutionError
 from curl_cffi.requests import Session
-from services.openai_backend_api import OpenAIBackendAPI
+from services.openai_backend_api import ImageStreamHardTimeoutError, OpenAIBackendAPI
 from services.protocol import conversation
 
 mode = os.environ['CGIMG_TEST_UPSTREAM']
@@ -77,6 +78,28 @@ def local_request(self, method, url, **kwargs):
                     'error': {'message': 'private refresh response'}}))
             body = {'accounts': {'default': {'account': {'account_id': 'personal', 'plan_type': 'free'}}}}
         return SimpleNamespace(status_code=200, json=lambda: body)
+    if method == 'GET' and mode.startswith('stream-'):
+        assert 0 < kwargs['timeout'] <= 3
+        headers = {key.lower(): value for key, value in kwargs['headers'].items()}
+        if url == 'https://files.example.test/result':
+            assert headers['authorization'] == ''
+            return SimpleNamespace(status_code=200, content=base64.b64decode(os.environ['CGIMG_TEST_IMAGE']))
+        assert headers['authorization'] == 'Bearer synthetic-access'
+        if url == 'https://chatgpt.com/backend-api/conversation/fixture/attachment/result/download':
+            body = {'download_url': 'https://files.example.test/result'}
+        else:
+            assert url == 'https://chatgpt.com/backend-api/conversation/fixture'
+            user_id = submitted_user['id']
+            mapping = {user_id: {'message': submitted_user}}
+            body = {'id': 'fixture', 'current_node': user_id, 'mapping': mapping}
+            if mode == 'stream-recovered':
+                body['current_node'] = 'output'
+                mapping['output'] = {'parent': user_id, 'message': {
+                    'author': {'role': 'tool', 'name': 'image_gen.text2im'}, 'status': 'finished_successfully',
+                    'content': {'content_type': 'multimodal_text', 'parts': [
+                        {'content_type': 'image_asset_pointer', 'asset_pointer': 'sediment://result'}]},
+                }}
+        return SimpleNamespace(status_code=200, headers={}, json=lambda: body)
     assert method == 'POST' and url == 'https://chatgpt.com/backend-api/f/conversation'
     with Path(os.environ['CGIMG_TEST_SENDS']).open('a') as sends:
         sends.write('send\\n')
@@ -112,6 +135,8 @@ def local_events(backend, request):
         error = {'code': 'internal_error', 'type': 'server_error', 'message': 'private-stream-body'}
         message = {'author': {'role': 'assistant'}, 'metadata': {'is_error': True, 'error': error}}
         yield {'raw': {'conversation_id': 'fixture', 'v': {'message': message}}}
+    if mode.startswith('stream-'):
+        raise ImageStreamHardTimeoutError('fixture stream timeout')
 
 if mode == 'local-failure':
     http_generate.checked_image = fail_after_validation
@@ -159,6 +184,8 @@ conversation.conversation_events = local_events
     ("busy-settle", None, 1, None, 503),
     ("crash", None, 1, None, 502),
     ("turn-error", None, 1, None, 502),
+    ("stream-recovered", "used", 1, True, 200),
+    ("stream-no-output", None, 1, None, 502),
     ("unbound", None, 1, None, 502),
     ("revoked", "used", 1, False, 502),
     ("replacement", "not_sent", 1, False, 200),
@@ -280,6 +307,17 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
         case_id, = report(events, gateway_id=correlation)["case_ids"]
         failure, = report(events, case_id=case_id)["diagnosis"]["failures"]
         assert failure["upstream"]["submit_trace_id"] == submit_trace
+    if mode.startswith("stream-"):
+        case_id, = report(events, gateway_id=correlation)["case_ids"]
+        diagnosis = report(events, case_id=case_id)["diagnosis"]
+        retry, = diagnosis["poll_retries"]
+        assert (retry["stage"], retry["code"]) == ("stream", "upstream_timeout")
+        if mode == "stream-recovered":
+            assert diagnosis["outcome"] == "recovered" and diagnosis["failures"] == []
+        else:
+            failure, = diagnosis["failures"]
+            assert failure["exception"] == "ImageStreamHardTimeoutError"
+            assert failure["poll"]["recovery"] == "no_output"
     if mode == "rejected":
         case_id, = report(events, gateway_id=correlation)["case_ids"]
         failure, = report(events, case_id=case_id)["diagnosis"]["failures"]
