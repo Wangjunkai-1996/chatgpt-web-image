@@ -42,6 +42,37 @@ def test_aggregate_rotations_and_outcomes_without_identifiers(tmp_path):
     assert "private" not in repr(data) and "a" * 32 not in repr(data)
 
 
+def test_report_separates_attempts_recovery_and_actual_upscale_across_files(tmp_path):
+    def event(kind, attempt, **fields):
+        return json.dumps({"event": "image_" + kind, "at": START.isoformat(), "attempt_id": attempt * 32,
+                           "prompt": "private", **fields}) + "\n"
+
+    (tmp_path / "events.jsonl.1").write_text(
+        "".join(event("poll_retry", a, stage="stream", code="upstream_timeout") for a in "abc")
+        + event("worker_failure", "d", stage="upload", code="token_revoked", pre_submission_rejected=True)
+        + event("worker_failure", "b", code="upstream_timeout", attribution="upstream_timeout")
+        + event("admission_reselection", "d", rejected={"auth_invalid": 1, "private": 4},
+                retry_attempts=1, retry_successes=1, retry_unavailable=0)
+        + event("admission_rejected", "e", reason="edit_upload_busy"))
+    (tmp_path / "events.jsonl").write_text(
+        event("worker_timing", "a", route="edit", outcome="success", child_timing_missing=False,
+              timing_ms={"worker": 900, "upscale": 700, "upscale_wait": 40})
+        + event("worker_timing", "b", route="edit", outcome="worker_failed", timing_ms={"worker": 120000})
+        + event("worker_timing", "f", route="generate", outcome="success", upscale="auto",
+                child_timing_missing=False, timing_ms={"worker": 123})
+        + event("worker_timing", "g", route="generate", outcome="success", child_timing_missing=True,
+                timing_ms={"worker": 999}) + json.dumps(result()))
+    data = report(tmp_path, end=END)
+    assert data["overall"]["requests"] == 1
+    assert data["worker_failures"] == {"token_revoked": 1, "upstream_timeout": 1}
+    assert data["admission_rejections"] == {"edit_upload_busy": 1}
+    assert data["stream_recovery"] == {"success": 1, "failed": 1, "unknown": 1, "success_rate": 0.5}
+    assert data["reselection"] == {"auth_invalid": 1, "retry_attempts": 1, "retry_successes": 1, "retry_unavailable": 0}
+    assert {key: value["p95_ms"] for key, value in data["worker_latency"].items()} == {
+        "edit_upscaled": 900, "generate_native": 123, "upscale": 700, "upscale_wait": 40}
+    assert "private" not in repr(data) and "a" * 32 not in repr(data)
+
+
 def test_percentiles_use_nearest_rank_and_flag_truncated_history(tmp_path):
     rows = [result(START + timedelta(seconds=i), duration_ms=i) for i in range(1, 101)]
     path = tmp_path / "events.jsonl"

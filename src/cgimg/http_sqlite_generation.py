@@ -10,7 +10,9 @@ from cgimg.http_managed_outcome import UpstreamIssue
 from cgimg.http_sqlite_admin import apply_deferred_revoke
 from cgimg.http_sqlite_candidates import eligible_account_digest
 from cgimg.http_sqlite_ledger import LedgerBusy, LedgerUnavailable, _Occupied, _reserve_aliases
-from cgimg.http_sqlite_usage import _finish_unsubmitted_drain, _record_evidence, _settle_evidence
+from cgimg.http_sqlite_usage import (
+    _finish_unsubmitted_drain, _record_evidence, _reject_upload_token, _settle_evidence,
+)
 
 
 @dataclass(frozen=True)
@@ -172,6 +174,7 @@ def finish_generation(ledger, attempt, outcome, *, worker_exited, delivered=Fals
         raise ValueError("Invalid generation result")
     if not worker_exited or outcome is None:
         return False
+    auth_rejected = False
     with measure_pool_timing("sqlite_finish_generation", busy_error=LedgerBusy), ledger._transaction(
             write=True, settlement=outcome != "not_sent") as db:
         now = _timestamp(clock())
@@ -195,7 +198,10 @@ def finish_generation(ledger, attempt, outcome, *, worker_exited, delivered=Fals
         if now < (intent if intent is not None else refreshed if refreshed is not None else claimed):
             return False
         if outcome == "not_sent":
-            _finish_unsubmitted_drain(db, attempt, account_digest)
+            if not blocked and getattr(work, "upload_token_revoked", False):
+                auth_rejected = _reject_upload_token(db, attempt, account_digest, now)
+            if not auth_rejected:
+                _finish_unsubmitted_drain(db, attempt, account_digest)
         elif not _settle_evidence(db, attempt, outcome, delivered, failure_code, now, work=work):
             return False
         db.execute("""
@@ -210,4 +216,7 @@ def finish_generation(ledger, attempt, outcome, *, worker_exited, delivered=Fals
         """, attempt._key()).rowcount
         if deleted != 1:
             raise LedgerUnavailable("Generation reservation is missing")
+    # A failed commit must never grant a replacement.
+    if auth_rejected:
+        work.image_lease = "auth_rejected"
     return True

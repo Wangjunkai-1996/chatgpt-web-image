@@ -8,7 +8,7 @@ from PIL import Image
 
 _MODEL = Path(__file__).with_name("models") / "realesr-general-x4v3.onnx"
 _SHA256 = "09b757accd747d7e423c1d352b3e8f23e77cc5742d04bae958d4eb8082b76fa4"
-_TILE = 192
+_TILE = 384
 # Include the convolutional receptive field and the Lanczos filter on each side.
 _HALO = 40
 MAX_OUTPUT_PIXELS = 20_000_000

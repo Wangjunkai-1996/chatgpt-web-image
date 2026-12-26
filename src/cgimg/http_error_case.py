@@ -166,7 +166,7 @@ def explain_case(rows, reason, outcome):
         elif event == "image_worker_failure":
             failures.append(_failure(row, timings))
         elif event == "image_poll_retry":
-            retries.append(dict(_select(row, "attempt_id", "stage", "code", "http_status"),
+            retries.append(dict(_select(row, "attempt_id", "stage", "code", "http_status", "poll"),
                                 at=row.get("observed_at", row["at"])))
 
     policy_match = any(f.get("upstream", {}).get("moderation_blocked") or f.get("poll", {}).get("policy_match")

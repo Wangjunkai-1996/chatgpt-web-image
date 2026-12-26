@@ -26,6 +26,13 @@ class SettlementFailures:
         self._pending = {}
         self._total = 0
 
+    def __reduce__(self):
+        # Spawned processes need their own lock. Never transfer or discard finalizer ownership.
+        with self._lock:
+            if self._total:
+                raise TypeError("Settlement history belongs to its original process")
+            return type(self), ()
+
     def record(self, attempt):
         # Called only by the owner after confirmed exit or confirmed no-start.
         with self._lock:

@@ -5,6 +5,8 @@ import time
 
 from cgimg import http_inventory_sqlite as inventory
 from cgimg.http_accounts import ID_FIELD, account_aliases
+from cgimg.http_inventory import changes
+from cgimg.http_managed_usage import advance
 from cgimg.http_managed import (
     _apply_command, _candidate_credentials, _check_epoch, _digest, _is_command_replay,
 )
@@ -72,6 +74,10 @@ def _apply_active_replacement(db, source, account_id, command, fingerprint, now,
     if evidence_kind == "rejected":
         # The old attempt still needs this evidence during settlement.
         managed["observation"] = previous_observation
+    # Draining can hide a quota proof. Apply its revision before hashing so the
+    # inventory flush cannot rewrite the payload under the in-flight attempt.
+    if changes(json.loads(original), updated)[2]:
+        advance(managed)
     validate_records([updated])
     payload = json.dumps(updated, ensure_ascii=True, allow_nan=False)
     digest = sha256(payload.encode()).hexdigest()

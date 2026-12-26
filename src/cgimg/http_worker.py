@@ -128,6 +128,9 @@ if __name__ == "__main__":
         from cgimg.super_resolution import SuperResolutionError
         if isinstance(exc, PreSubmissionRejection) and exc.reason in {"quota_zero", "quota_stale"}:
             print(exc.reason)
+        elif (sys.argv[1:2] == ["--sqlite-generation"] and isinstance(exc, PreSubmissionRejection)
+              and exc.reason == "upload_token_revoked"):
+            print(exc.reason)
         elif isinstance(exc, InvalidImageOutput):
             print("invalid_image")
         elif isinstance(exc, SuperResolutionError):

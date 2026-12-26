@@ -56,6 +56,10 @@ if mode in ('busy-submit', 'busy-debit'):
 submitted_user = {'id': '79426548-427d-42b7-9533-10da43efa958', 'author': {'role': 'user'}}
 
 def local_request(self, method, url, **kwargs):
+    if url == 'https://chatgpt.com/backend-api/files':
+        assert method == 'POST'
+        code = 'other' if mode == 'upload-untyped' else 'token_revoked'
+        return SimpleNamespace(status_code=401, headers={}, text=json.dumps({'error': {'code': code}}))
     if url == 'https://auth.openai.com/oauth/token':
         assert method == 'POST' and kwargs['data']['refresh_token'] == 'synthetic-refresh'
         with Path(os.environ['CGIMG_TEST_REFRESHES']).open('a') as refreshes:
@@ -78,13 +82,14 @@ def local_request(self, method, url, **kwargs):
                     'error': {'message': 'private refresh response'}}))
             body = {'accounts': {'default': {'account': {'account_id': 'personal', 'plan_type': 'free'}}}}
         return SimpleNamespace(status_code=200, json=lambda: body)
-    if method == 'GET' and mode.startswith('stream-'):
+    if method == 'GET' and (mode.startswith('stream-') or mode == 'upload-delayed'):
         assert 0 < kwargs['timeout'] <= 3
         headers = {key.lower(): value for key, value in kwargs['headers'].items()}
         if url == 'https://files.example.test/result':
             assert headers['authorization'] == ''
             return SimpleNamespace(status_code=200, content=base64.b64decode(os.environ['CGIMG_TEST_IMAGE']))
-        assert headers['authorization'] == 'Bearer synthetic-access'
+        token = 'synthetic-replacement' if mode == 'upload-delayed' else 'synthetic-access'
+        assert headers['authorization'] == 'Bearer ' + token
         if url == 'https://chatgpt.com/backend-api/conversation/fixture/attachment/result/download':
             body = {'download_url': 'https://files.example.test/result'}
         else:
@@ -92,7 +97,15 @@ def local_request(self, method, url, **kwargs):
             user_id = submitted_user['id']
             mapping = {user_id: {'message': submitted_user}}
             body = {'id': 'fixture', 'current_node': user_id, 'mapping': mapping}
-            if mode == 'stream-recovered':
+            reads = Path(os.environ['CGIMG_TEST_SENDS']).with_name('reads')
+            with reads.open('a') as log:
+                log.write('read\\n')
+            if mode == 'upload-delayed':
+                body['current_node'] = 'waiting'
+                mapping['waiting'] = {'parent': user_id, 'message': {
+                    'author': {'role': 'assistant'}, 'channel': 'commentary',
+                    'end_turn': False, 'status': 'finished_successfully'}}
+            if mode == 'stream-recovered' or (mode.endswith('-delayed') and len(reads.read_text().splitlines()) == 3):
                 body['current_node'] = 'output'
                 mapping['output'] = {'parent': user_id, 'message': {
                     'author': {'role': 'tool', 'name': 'image_gen.text2im'}, 'status': 'finished_successfully',
@@ -116,7 +129,10 @@ def fail_after_validation(*args, **kwargs):
 
 def local_outputs(backend, request):
     assert backend.account['access_token'] in ('synthetic-access', 'synthetic-replacement', 'synthetic-renewed')
-    if mode == 'edit':
+    if mode.startswith('upload-') and mode != 'upload-after-submit':
+        if mode not in ('upload-replace', 'upload-delayed') or backend.account['access_token'] == 'synthetic-access':
+            backend.session.request('POST', 'https://chatgpt.com/backend-api/files')
+    if mode == 'edit' or mode.startswith('upload-'):
         assert len(request.images) == 1 and request.images[0].startswith('data:image/png;base64,')
     assert backend.find_conversation_by_prompt('fixture', 0) == ''
     list(conversation.conversation_events(backend, request))
@@ -130,12 +146,14 @@ def local_events(backend, request):
     trace = 'private-invalid-trace' if mode == 'rejected' else os.environ['CGIMG_TEST_SUBMIT_TRACE'].upper()
     backend.session.request('POST', 'https://chatgpt.com/backend-api/f/conversation',
                             headers={'X-Oai-Turn-Trace-Id': trace}, json={'messages': [submitted_user]})
+    if mode == 'upload-after-submit':
+        backend.session.request('POST', 'https://chatgpt.com/backend-api/files')
     yield {'raw': {'conversation_id': 'other' if mode == 'unbound' else 'fixture'}}
     if mode == 'turn-error':
         error = {'code': 'internal_error', 'type': 'server_error', 'message': 'private-stream-body'}
         message = {'author': {'role': 'assistant'}, 'metadata': {'is_error': True, 'error': error}}
         yield {'raw': {'conversation_id': 'fixture', 'v': {'message': message}}}
-    if mode.startswith('stream-'):
+    if mode.startswith('stream-') or mode == 'upload-delayed':
         raise ImageStreamHardTimeoutError('fixture stream timeout')
 
 if mode == 'local-failure':
@@ -185,6 +203,13 @@ conversation.conversation_events = local_events
     ("crash", None, 1, None, 502),
     ("turn-error", None, 1, None, 502),
     ("stream-recovered", "used", 1, True, 200),
+    ("stream-delayed", "used", 1, True, 200),
+    ("upload-replace", "not_sent", 1, False, 200),
+    ("upload-delayed", "not_sent", 1, False, 200),
+    ("upload-twice", "not_sent", 0, False, 502),
+    ("upload-untyped", "not_sent", 0, False, 502),
+    ("upload-after-submit", None, 1, None, 502),
+    ("upload-rollback", None, 0, None, 503),
     ("stream-no-output", None, 1, None, 502),
     ("unbound", None, 1, None, 502),
     ("revoked", "used", 1, False, 502),
@@ -211,6 +236,19 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
     isolated.insert_account(row)
     if mode == "replacement":
         isolated.insert_account({ID_FIELD: "second", "access_token": "synthetic-replacement"})
+    if mode.startswith("upload-"):
+        second = {ID_FIELD: "second", "access_token": "synthetic-replacement", "refresh_token": "new-refresh",
+                  M: dict(row[M], account_id=8, web_user_id="second", email="second@example.test",
+                          operation_id=str(uuid4()))}
+        isolated.insert_account(second)
+        if mode == "upload-twice":
+            isolated.insert_account({ID_FIELD: "third", "access_token": "unused"})
+        if mode == "upload-rollback":
+            with isolated._transaction(write=True) as db:
+                db.execute("""
+                    CREATE TRIGGER fail_close BEFORE UPDATE OF outcome ON generation_attempts
+                    BEGIN SELECT RAISE(ABORT, 'synthetic settlement failure'); END
+                """)
     if mode == "blocked-write":
         with isolated._transaction(write=True) as db:
             db.execute("""
@@ -260,11 +298,12 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
     with TestClient(create_app(KEY, sqlite_writer=ledger)) as client:
         client.headers['X-KKai-Image-Request-Id'] = correlation
         ready = client.get("/readyz", headers=HEADERS)
-        assert ready.status_code == 200 and ready.json()["accounts"] == (2 if mode == "replacement" else 1)
+        count = 1 + (mode == "replacement" or mode.startswith("upload-")) + (mode == "upload-twice")
+        assert ready.status_code == 200 and ready.json()["accounts"] == count
         response = (client.post('/v2/images/edits', headers=HEADERS,
                                 data={'model': 'gpt-image-2', 'prompt': 'Make the image red'},
                                 files={'image': ('reference.png', image_bytes(), 'image/png')})
-                    if mode in ('edit', 'turn-error') else post(client))
+                    if mode in ('edit', 'turn-error') or mode.startswith("upload-") else post(client))
     if mode in ("revoked", "busy-settle"):
         assert ledger.settlements.counts() == ((0, 0) if mode == "revoked" else (1, 1))
     assert response.status_code == status, response.text
@@ -314,7 +353,11 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
         diagnosis = report(events, case_id=case_id)["diagnosis"]
         retry, = diagnosis["poll_retries"]
         assert (retry["stage"], retry["code"]) == ("stream", "upstream_timeout")
-        if mode == "stream-recovered":
+        reads = (tmp_path / "reads").read_text().splitlines()
+        assert reads == ["read"] * (1 if mode == "stream-recovered" else 3)
+        assert retry["poll"]["reads"] == len(reads)
+        if mode in ("stream-recovered", "stream-delayed"):
+            assert retry["poll"]["recovery"] == "recovered"
             assert diagnosis["outcome"] == "recovered" and diagnosis["failures"] == []
         else:
             failure, = diagnosis["failures"]
@@ -346,6 +389,42 @@ def test_real_worker_settles_only_with_durable_evidence(scenario, tmp_path, monk
 
     with ledger._transaction() as db:
         keys = db.execute("SELECT id, account_id, lease_id FROM generation_attempts ORDER BY claimed_at").fetchall()
+    if mode.startswith("upload-"):
+        attempts = [generation_status(ledger, GenerationAttempt(*key)) for key in keys]
+        replaced = mode in ("upload-replace", "upload-delayed")
+        if mode == "upload-delayed":
+            from datetime import datetime, UTC
+            from cgimg.http_daily_report import report as daily_report
+
+            assert (tmp_path / "reads").read_text().splitlines() == ["read"] * 3
+            daily = daily_report(events, end=datetime.now(UTC))
+            assert daily["overall"]["complete"] == 1
+            assert daily["reselection"]["auth_invalid"] == daily["reselection"]["retry_successes"] == 1
+            assert daily["stream_recovery"] == {"success": 1, "success_rate": 1.0}
+            assert daily["worker_failures"] == {"token_revoked": 1}
+        assert len(keys) == (2 if replaced or mode == "upload-twice" else 1)
+        assert sum(a.submit_intent_at is not None for a in attempts) == sends
+        assert sum(a.confirmed_debit_at is not None for a in attempts) == int(replaced)
+        assert attempts[0].outcome == outcome
+        first = ledger.get_account(row[ID_FIELD])[M]
+        other = ledger.get_account("second")[M]
+        assert first["quota_remaining"] == 3 and other["quota_remaining"] == 3 - int(replaced)
+        if replaced or mode == "upload-twice":
+            assert first["state"] == "reauth_required" and first["observation"]["code"] == "token_revoked"
+            assert not pending_generations(ledger)
+            assert keys[1][1] == "second"
+            if replaced:
+                assert attempts[1].delivered and response.json()["data"][0]["b64_json"] == image
+                assert finish_generation(ledger, GenerationAttempt(*keys[1]), "used", worker_exited=True, delivered=True)
+                assert ledger.get_account("second")[M] == other
+                assert other["successful_images_total"] == 71
+            else:
+                assert attempts[1].outcome == "not_sent" and other["state"] == "reauth_required"
+        elif mode == "upload-after-submit":
+            assert attempts[0].closed_unknown_at and first["usage_balance_uncertain"]
+        else:
+            assert first["state"] == "ready"
+        return
     if mode == "replacement":
         first, second = map(lambda key: GenerationAttempt(*key), keys)
         denied = generation_status(ledger, first)

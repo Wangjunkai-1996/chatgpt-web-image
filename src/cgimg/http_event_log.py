@@ -174,6 +174,9 @@ def safe_record(entry):
                 record[field] = value
         elif value is None or type(value) in (int, float, bool) and -1_000_000 <= value <= 1_000_000_000:
             record[field] = value
+    if event == "image_poll_retry" and record.get("stage") == "stream":
+        if poll := safe_poll(entry.get("poll")):
+            record["poll"] = {k: poll[k] for k in ("reads", "read_errors", "recovery", "changes") if k in poll}
     if event == "image_worker_failure":
         _failure_source(entry, record)
         if isinstance(identifier := entry.get("id"), str) and re.fullmatch("[a-f0-9]{32}", identifier):

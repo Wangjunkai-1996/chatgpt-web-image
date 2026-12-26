@@ -215,8 +215,10 @@ def _finish_sqlite(ledger, attempt, work, failure, exit_code):
                                              delivered=False, failure_code="lease_revoked", work=work)):
                 raise LedgerUnavailable("SQLite generation settlement was rejected")
             delivered = False
-    work.image_lease = "quota_rejected" if outcome == "rejected" else "released"
     work.sqlite_not_sent = outcome == "not_sent"
+    if work.sqlite_not_sent and work.image_lease == "auth_rejected":
+        raise PreSubmissionRejection("auth_invalid")
+    work.image_lease = "quota_rejected" if outcome == "rejected" else "released"
     if failure is None and not delivered:
         work.image_outcome = "lease_revoked"
         raise RuntimeError("SQLite generation was revoked")
@@ -317,6 +319,8 @@ def _run_managed(work, payload, timeout, channel_args, *, sqlite=None):
                 raise SuperResolutionError("Local AI upscaling failed")
             elif exit_code == 1 and stdout.strip() in _QUOTA_REJECTIONS:
                 failure = stdout.strip()
+            elif sqlite is not None and exit_code == 1 and stdout.strip() == "upload_token_revoked":
+                work.upload_token_revoked = work.image_route == "edit"
             elif sqlite is not None and exit_code == 1 and (error := SQLITE_WORKER_ERRORS.get(stdout.strip())):
                 if error is RequestDeadlineExceeded:
                     failure = "worker_timeout"
@@ -918,7 +922,8 @@ class Dispatcher:
                         raise ImageResultError(next(iter(result_errors)))
                     raise RuntimeError("No image worker succeeded") from submit_error
                 if rejected:
-                    if retry_rounds >= _MAX_RESELECTION_ROUNDS:
+                    auth_retry = self._sqlite_ledger is not None and rejection_counts["auth_invalid"]
+                    if retry_rounds >= (1 if auth_retry else _MAX_RESELECTION_ROUNDS):
                         stop_reason = "reselection_exhausted"
                         if data:
                             return data

@@ -4,9 +4,10 @@ import json
 from uuid import uuid4
 
 from cgimg import http_managed_usage as usage
-from cgimg.http_managed_outcome import _zero_balance_check
+from cgimg.http_managed_lease import Work
+from cgimg.http_managed_outcome import UpstreamIssue, _observe, _zero_balance_check
 from cgimg.http_managed_schema import M, _epoch, timestamp
-from cgimg.http_quota_freshness import expired_cycle_at, quota_checked_at
+from cgimg.http_quota_freshness import active_binding, expired_cycle_at, quota_checked_at
 from cgimg.http_sqlite_ledger import LedgerUnavailable, _decode_account
 
 
@@ -23,6 +24,20 @@ def _write_account(db, attempt, account):
     payload = json.dumps(account, ensure_ascii=True, allow_nan=False)
     db.execute("UPDATE accounts SET payload = ? WHERE id = ?", (payload, attempt.account_id))
     return sha256(payload.encode()).hexdigest()
+
+
+def _reject_upload_token(db, attempt, digest, now):
+    account = _bound_account(db, attempt, digest)
+    managed = account.get(M)
+    if not managed or not active_binding(managed):
+        return False
+    work = Work(attempt.account_id, attempt.lease_id, managed["active_revision"],
+                managed["credential_revision"], "generate", managed["accepted_revision"], managed["operation_id"])
+    issue = UpstreamIssue("auth_invalid", "generate", "web_generation", "token_revoked", 401)
+    _observe(managed, work, issue, managed["web_user_id"], now=now)
+    managed.update(state="reauth_required", next_check_at=None)
+    _write_account(db, attempt, account)
+    return True
 
 
 def _finish_unsubmitted_drain(db, attempt, digest):

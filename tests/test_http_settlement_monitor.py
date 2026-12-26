@@ -1,6 +1,7 @@
 """Offline recovery, drain, alert and ownership checks."""
 from contextlib import closing
 import json
+import pickle
 import sqlite3
 import time
 from types import SimpleNamespace
@@ -39,6 +40,8 @@ def test_confirmed_debit_recovers_once_after_contention(scenario, tmp_path, capl
     with image_event_log(str(directory)), caplog.at_level("INFO", logger="uvicorn.error"):
         record_settlement_failure((ledger, attempt))
         assert ledger.settlements.counts() == (1, 1)
+        with pytest.raises(TypeError, match="original process"):
+            pickle.dumps(ledger)
         with closing(sqlite3.connect(ledger.path)) as db:
             db.execute("BEGIN IMMEDIATE")
             monitor.tick()

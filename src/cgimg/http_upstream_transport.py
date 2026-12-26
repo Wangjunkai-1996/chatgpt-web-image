@@ -12,6 +12,7 @@ from curl_cffi import CurlOpt
 
 from cgimg import http_diagnostics as diag, http_managed as managed
 from cgimg.http_accounts import _unique_object
+from cgimg.http_capacity import PreSubmissionRejection
 from cgimg.http_image_trace import ImageResultError, request_id
 from cgimg.http_managed_schema import _uuid
 from cgimg.http_poll_trace import checkpoint
@@ -341,7 +342,8 @@ def install_hooks(backend, work, *, sqlite_worker=False):
             if submit and status == 429:
                 payload = _rejected_submit_json(response, work)
             else:
-                payload = _safe_json(response) if status >= 400 and not submit else {}
+                payload = (_safe_json(response, reject_duplicates=sqlite_worker and status == 401)
+                           if status >= 400 and not submit else {})
             retry_after = response.headers.get("Retry-After")
             issue = classify(status, payload, *endpoint, retry_after)
             if issue:
@@ -361,6 +363,11 @@ def install_hooks(backend, work, *, sqlite_worker=False):
                 if kwargs.get("stream"):
                     _close_rejected_stream(response)
                 report(issue, cleanup=cleanup)
+                # Only a trusted upload response can identify this credential as revoked.
+                if (sqlite_worker and not cleanup and stage == "upload" and status == 401
+                        and issue.code == "token_revoked" and isinstance(payload.get("error"), dict)
+                        and payload["error"].get("code") == "token_revoked"):
+                    raise PreSubmissionRejection("upload_token_revoked") from issue
                 raise issue
             if status >= 300:
                 if kwargs.get("stream"):

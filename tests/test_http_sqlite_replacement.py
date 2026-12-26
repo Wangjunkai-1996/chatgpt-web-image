@@ -1,5 +1,6 @@
 """Exercise credential replacement while the previous binding owns an attempt."""
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -141,6 +142,18 @@ def test_draining_old_last_image_keeps_required_preflight(api, verified_first):
     if not verified_first:
         assert finish_generation(ledger, attempt, "not_sent", worker_exited=True)
         assert ledger.get_account(attempt.account_id)[M]["state"] == "pending_validation"
+
+
+def test_old_upload_rejection_does_not_quarantine_replacement(api):
+    client, ledger = api
+    _, _, attempt, _ = _claimed(ledger)
+    assert client.put(PUT, json=_replacement()).status_code == 202
+    work = SimpleNamespace(upload_token_revoked=True, image_lease="retained")
+    assert finish_generation(ledger, attempt, "not_sent", worker_exited=True, work=work)
+    managed = ledger.get_account(attempt.account_id)[M]
+    assert managed["state"] == "pending_validation" and managed["quota_remaining"] == 2
+    assert work.image_lease != "auth_rejected"
+    assert not record_submit_intent(ledger, attempt)
 
 
 def test_uncertain_generation_keeps_both_revisions_isolated(api):

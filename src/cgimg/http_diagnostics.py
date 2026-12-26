@@ -102,7 +102,10 @@ def _flush_channel(work, fd):
     if len(retry) == 2:
         _timing_log.info("%s", retry[0].decode("ascii", "replace"))
         with suppress(ValueError):
-            _retain_attempt(work, json.loads(retry[0]))
+            entry = json.loads(retry[0])
+            if entry.get("stage") == "stream":
+                entry["poll"] = _read_record(fd, _POLL_BYTES, _POLL_OFFSET)
+            _retain_attempt(work, entry)
     _retain_parent_failure(work)
     _log_timing(work, fd)
 
